@@ -21,8 +21,9 @@ from ._validation import (
     validate_optional_int,
 )
 from .effects import Effect, EffectInfo, parse_effect_text
+from .timing import TimingEvent, TimingSetup, simulate
 from .types import Cell, OrderMatrix, Subsong, Track
-from .views import CellView, EffectView, RowView, SongView, SubsongView
+from .views import CellView, EffectView, PlaybackRowView, RowView, SongView, SubsongView
 
 __all__ = ["Song", "UNSET"]
 
@@ -770,9 +771,84 @@ class Song(ABC):
 
         return sorted(seen) if order == "sorted" else seen
 
+    def _timing_setup(self, subsong_idx: int) -> TimingSetup:
+        """Build a :class:`TimingSetup` for ``subsong_idx`` (override in format subclasses)."""
+        sub = self.subsongs[subsong_idx]
+
+        def _rows_for(order_idx: int) -> int:
+            tracks = [sub.get_track_at(order_idx, ch) for ch in range(sub.n_channels)]
+            return max((tr.n_rows for tr in tracks if tr is not None), default=sub.n_rows)
+
+        def _no_events(order_idx: int, row: int) -> tuple[TimingEvent, ...]:
+            return ()
+
+        return TimingSetup(
+            n_orders=sub.n_orders,
+            n_rows_for_order=_rows_for,
+            row_events=_no_events,
+            tick_hz=sub.tick_hz,
+            speeds=tuple(sub.speeds),
+            start_order=sub.start_order,
+            restart_order=sub.restart_order,
+        )
+
+    def iter_playback_rows(
+        self,
+        *,
+        subsong: int | None = None,
+        include_cells: bool = False,
+        max_steps: int = 250_000,
+    ) -> Iterator[PlaybackRowView]:
+        """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
+        idx, sub = self._resolve_subsong(subsong)
+        want_cells = validate_bool(include_cells, name="include_cells")
+        setup = self._timing_setup(idx)
+        for played in simulate(setup, max_steps=max_steps):
+            cells: tuple[CellView, ...] = ()
+            if want_cells:
+                row_cells: list[CellView] = []
+                for ch in range(sub.n_channels):
+                    tid = sub.orders.get(played.order_idx, ch)
+                    tr = sub.get_track(ch, tid)
+                    if tr is None or played.row >= tr.n_rows:
+                        row_cells.append(CellView(played.order_idx, played.row, ch, tid, "", None, None, ()))
+                    else:
+                        cell = tr.peek_cell(played.row)
+                        row_cells.append(
+                            CellView(
+                                played.order_idx,
+                                played.row,
+                                ch,
+                                tid,
+                                cell.note,
+                                cell.instrument,
+                                cell.volume,
+                                cell.effects,
+                            )
+                        )
+                cells = tuple(row_cells)
+            yield PlaybackRowView(
+                visit_idx=played.visit_idx,
+                subsong_idx=idx,
+                order_idx=played.order_idx,
+                row=played.row,
+                start_sec=played.start_sec,
+                end_sec=played.end_sec,
+                ticks=played.ticks,
+                tick_hz=played.tick_hz,
+                cells=cells,
+            )
+
+    def get_duration(self, *, subsong: int | None = None, max_steps: int = 250_000) -> float:
+        """Compute total playback duration of ``subsong`` in seconds up to halt or first loop."""
+        end = 0.0
+        for row in self.iter_playback_rows(subsong=subsong, include_cells=False, max_steps=max_steps):
+            end = row.end_sec
+        return end
+
     def _iter_reachable_rows_for_used(self, subsong: int | None) -> Iterator[RowView]:
-        """Hook overridden once playback timing is attached; falls back to order rows."""
-        return self.iter_rows(order_only=True, subsong=subsong)
+        for played in self.iter_playback_rows(subsong=subsong, include_cells=True):
+            yield RowView(played.order_idx, played.row, played.cells)
 
     def subsong_view(self, subsong: int | None = None) -> SubsongView:
         idx, sub = self._resolve_subsong(subsong)

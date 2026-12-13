@@ -10,6 +10,7 @@ from .errors import (
     UnsupportedFormatError,
 )
 from .song import UNSET, Song
+from .timing import EventKind, LoopRules, PlayedRow, TimingEvent, TimingSetup, simulate
 from .types import Cell, OrderMatrix, Subsong, Track
 from .views import (
     CellView,
@@ -27,9 +28,12 @@ __all__ = [
     "Effect",
     "EffectInfo",
     "EffectView",
+    "EventKind",
     "FormatError",
+    "LoopRules",
     "OrderMatrix",
     "PlaybackRowView",
+    "PlayedRow",
     "PulserollError",
     "RowView",
     "Song",
@@ -37,6 +41,8 @@ __all__ = [
     "SongView",
     "Subsong",
     "SubsongView",
+    "TimingEvent",
+    "TimingSetup",
     "Track",
     "TruncatedDataError",
     "UNSET",
@@ -44,6 +50,7 @@ __all__ = [
     "__version__",
     "merge_xy",
     "parse_effect_text",
+    "simulate",
     "split_xy",
 ]
 

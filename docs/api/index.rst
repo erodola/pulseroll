@@ -15,6 +15,12 @@ Core Data Model
 .. automodule:: pulseroll.song
    :members:
 
+Timing Engine
+-------------
+
+.. automodule:: pulseroll.timing
+   :members:
+
 Views
 -----
 
