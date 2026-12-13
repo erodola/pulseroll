@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, BinaryIO, Literal, TypeVar
 
-from . import _io
+from . import _diff, _io
 from ._validation import (
     SPECIAL_NOTES,
     note_to_semitone,
@@ -23,7 +23,7 @@ from ._validation import (
 from .effects import Effect, EffectInfo, parse_effect_text
 from .timing import TimingEvent, TimingSetup, simulate
 from .types import Cell, OrderMatrix, Subsong, Track
-from .views import CellView, EffectView, PlaybackRowView, RowView, SongView, SubsongView
+from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
 
 __all__ = ["Song", "UNSET"]
 
@@ -1047,6 +1047,16 @@ class Song(ABC):
     # ------------------------------------------------------------------
     # Copy & binary I/O
     # ------------------------------------------------------------------
+
+    def diff(
+        self,
+        other: Song,
+        *,
+        buffers: bool = True,
+        max_differences: int | None = None,
+    ) -> list[SongDifference]:
+        """Compare this song against ``other`` and return structural differences."""
+        return _diff.diff_songs(self, other, buffers=buffers, max_differences=max_differences)
 
     def copy(self: TSong) -> TSong:
         """Return a deep copy of this song."""

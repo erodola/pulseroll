@@ -3,6 +3,15 @@ API Reference
 
 Public symbols exported by :mod:`pulseroll`.
 
+Loading & Probing
+-----------------
+
+.. automodule:: pulseroll.loader
+   :members:
+
+.. automodule:: pulseroll.probe
+   :members:
+
 Core Data Model
 ---------------
 
@@ -19,6 +28,12 @@ Timing Engine
 -------------
 
 .. automodule:: pulseroll.timing
+   :members:
+
+PCM & Wavetables
+----------------
+
+.. automodule:: pulseroll.pcm
    :members:
 
 Views

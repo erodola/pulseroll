@@ -15,22 +15,31 @@ from pulseroll import (
     Effect,
     EffectInfo,
     EffectView,
+    EventKind,
     FormatError,
+    LoopRules,
     OrderMatrix,
     PlaybackRowView,
+    PlayedRow,
+    ProbeResult,
     PulserollError,
     RowView,
+    SampleBuffer,
     Song,
     SongDifference,
     SongView,
     Subsong,
     SubsongView,
+    TimingEvent,
+    TimingSetup,
     Track,
     TruncatedDataError,
     UnsupportedFormatError,
+    Wavetable,
 )
 
 if TYPE_CHECKING:
+    import array  # noqa: F401
     from typing_extensions import assert_type
 else:
 
@@ -62,7 +71,28 @@ def check_core_types() -> None:
     assert_type(orders[0], "tuple[int, ...]")
     sub = assert_type(Subsong(4), Subsong)
     assert_type(sub.n_channels, int)
-    _ = (CellView, EffectInfo, EffectView, PlaybackRowView, RowView, Song, SongDifference, SongView, SubsongView)
+    pcm = assert_type(pulseroll.floats_to_pcm([0.0, 0.5], 2), "array.array[int]")
+    assert_type(pulseroll.pcm_to_floats(pcm), "list[float]")
+    assert_type(pulseroll.probe_bytes(b"unknown"), ProbeResult)
+    assert_type(pulseroll.detect_format_from_bytes(b"unknown"), "str | None")
+    _ = (
+        CellView,
+        EffectInfo,
+        EffectView,
+        EventKind,
+        LoopRules,
+        PlaybackRowView,
+        PlayedRow,
+        RowView,
+        SampleBuffer,
+        Song,
+        SongDifference,
+        SongView,
+        SubsongView,
+        TimingEvent,
+        TimingSetup,
+        Wavetable,
+    )
 
 
 def main() -> None:
