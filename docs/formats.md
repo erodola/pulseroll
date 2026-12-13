@@ -7,7 +7,7 @@
 | Format | Class | Extensions | Channels | FX Columns | Subsongs | Status |
 |---|---|---|---|---|---|---|
 | Furnace | `FurnaceSong` | `.fur` | 50+ chips (dynamic) | 1–8 per channel | Yes | Supported (`v0.1.0`) |
-| FamiTracker / 0CC / Dn-FamiTracker | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | 2A03 + 6 expansion chips | 1–4 per channel | Yes | Planned (`v0.2.0`) |
+| FamiTracker / 0CC / Dn-FamiTracker | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | 2A03 + 6 expansion chips | 1–4 per channel | Yes | Supported (`v0.2.0`) |
 | AHX / HivelyTracker | `AHXSong`, `HVLSong` | `.ahx`, `.hvl` | 4 (AHX) / 4–16 (HVL) | 1 (AHX) / 2 (HVL) | Yes | Planned (`v0.3.0`) |
 
 ### Furnace (`.fur`)

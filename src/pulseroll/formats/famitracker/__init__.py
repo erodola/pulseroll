@@ -1,0 +1,70 @@
+"""FamiTracker / 0CC-FamiTracker / Dn-FamiTracker (.ftm, .0cc, .dnm) format package."""
+
+from __future__ import annotations
+
+from ...probe import _FormatSpec, _register_format
+from .blocks import (
+    EXP_FDS,
+    EXP_MMC5,
+    EXP_N163,
+    EXP_S5B,
+    EXP_VRC6,
+    EXP_VRC7,
+    FTMSubsong,
+    is_damaged_ftm,
+    is_valid_ftm,
+    probe_ftm,
+)
+from .effects import FTM_EFFECT_NAMES, decode_ftm_effect
+from .instruments import (
+    INST_2A03,
+    INST_FDS,
+    INST_N163,
+    INST_S5B,
+    INST_VRC6,
+    INST_VRC7,
+    FTMBookmark,
+    FTMDPCMSample,
+    FTMInstrument,
+    FTMSequence,
+)
+from .song import FTMSong
+
+__all__ = [
+    "EXP_FDS",
+    "EXP_MMC5",
+    "EXP_N163",
+    "EXP_S5B",
+    "EXP_VRC6",
+    "EXP_VRC7",
+    "FTMBookmark",
+    "FTMDPCMSample",
+    "FTMInstrument",
+    "FTMSequence",
+    "FTMSong",
+    "FTMSubsong",
+    "FTM_EFFECT_NAMES",
+    "INST_2A03",
+    "INST_FDS",
+    "INST_N163",
+    "INST_S5B",
+    "INST_VRC6",
+    "INST_VRC7",
+    "decode_ftm_effect",
+    "register",
+]
+
+
+def register() -> None:
+    """Register the FamiTracker (.ftm/.0cc/.dnm) format with ``pulseroll.probe``."""
+    _register_format(
+        _FormatSpec(
+            name="ftm",
+            loader_name="FTMSong",
+            extensions=(".ftm", ".0cc", ".dnm"),
+            check_valid=is_valid_ftm,
+            check_damaged=is_damaged_ftm,
+            probe=probe_ftm,
+            factory=FTMSong,
+        )
+    )

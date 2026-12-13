@@ -12,6 +12,8 @@ import random
 import pytest
 
 from pulseroll import (
+    FTMInstrument,
+    FTMSong,
     FurnaceInstrument,
     FurnaceSong,
     PulserollError,
@@ -20,19 +22,28 @@ from pulseroll import (
 )
 
 
-def _sample_furnace_payloads() -> list[tuple[str, bytes]]:
-    song = FurnaceSong(n_rows=8, title="Fuzz")
-    song.instruments = [FurnaceInstrument(name="Lead", type=0)]
-    song.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="0481")
-    uncompressed = song.copy()
-    uncompressed.compressed = False
+def _sample_payloads() -> list[tuple[str, bytes]]:
+    fur = FurnaceSong(n_rows=8, title="Fuzz")
+    fur.instruments = [FurnaceInstrument(name="Lead", type=0)]
+    fur.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="0481")
+    fur_uncomp = fur.copy()
+    fur_uncomp.compressed = False
+
+    ftm = FTMSong(n_rows=8, title="FuzzFTM")
+    ftm.instruments = [FTMInstrument(index=0, name="Pulse")]
+    ftm.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="F06")
+    dnm = ftm.copy()
+    dnm.variant = "dn"
+
     return [
-        ("fur_compressed", song.to_bytes()),
-        ("fur_uncompressed", uncompressed.to_bytes()),
+        ("fur_compressed", fur.to_bytes()),
+        ("fur_uncompressed", fur_uncomp.to_bytes()),
+        ("ftm", ftm.to_bytes()),
+        ("dnm", dnm.to_bytes()),
     ]
 
 
-@pytest.mark.parametrize(("label", "payload"), _sample_furnace_payloads())
+@pytest.mark.parametrize(("label", "payload"), _sample_payloads())
 def test_systematic_truncation_raises_clean_errors(label: str, payload: bytes) -> None:
     # Probe and load every prefix length from 0 up to len(payload) - 1
     step = max(1, len(payload) // 80)
@@ -49,7 +60,7 @@ def test_systematic_truncation_raises_clean_errors(label: str, payload: bytes) -
             pytest.fail(f"{label} truncated at {cut}/{len(payload)} leaked {type(exc).__name__}: {exc}")
 
 
-@pytest.mark.parametrize(("label", "payload"), _sample_furnace_payloads())
+@pytest.mark.parametrize(("label", "payload"), _sample_payloads())
 def test_seeded_mutation_fuzzing_raises_only_pulseroll_errors(label: str, payload: bytes) -> None:
     rng = random.Random(2026)
     for trial in range(60):
