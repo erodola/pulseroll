@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -53,6 +54,7 @@ class LoopRules:
     reset_loops_on_order_change: bool = True
     jump_out_of_range_restarts: bool = True
     halt_stops_immediately: bool = True
+    stop_at_order_end: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +114,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
     if not setup.speeds:
         raise ValueError("TimingSetup.speeds must contain at least one speed entry.")
     active_speeds: tuple[int, ...] = tuple(
-        validate_int(s, min_value=1, max_value=255, name="speed") for s in setup.speeds
+        validate_int(s, min_value=1, max_value=65535, name="speed") for s in setup.speeds
     )
     vnum, vden = setup.virtual_tempo
     virtual_tempo: tuple[int, int] = (
@@ -120,13 +122,16 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         validate_int(vden, min_value=1, name="virtual_tempo[1]"),
     )
 
-    order_idx = setup.start_order if 0 <= setup.start_order < n_orders else 0
-    restart_order = setup.restart_order if 0 <= setup.restart_order < n_orders else 0
+    raw_start = validate_int(setup.start_order, min_value=0, name="start_order")
+    raw_restart = validate_int(setup.restart_order, min_value=0, name="restart_order")
+    order_idx = raw_start if raw_start < n_orders else 0
+    restart_order = raw_restart if raw_restart < n_orders else 0
     row = 0
     groove_step = 0
     elapsed = 0.0
     visit_idx = 0
     jumped = False
+    consecutive_empty = 0
 
     loop_start: dict[int, int] = {}
     loop_count: dict[int, int] = {}
@@ -138,6 +143,8 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
 
     while True:
         if order_idx >= n_orders or order_idx < 0:
+            if rules.stop_at_order_end and order_idx >= n_orders:
+                return
             order_idx = restart_order
             row = 0
             jumped = True
@@ -147,9 +154,13 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
 
         n_rows = setup.n_rows_for_order(order_idx)
         if n_rows <= 0:
+            consecutive_empty += 1
+            if consecutive_empty >= n_orders:
+                return
             order_idx += 1
             row = 0
             continue
+        consecutive_empty = 0
         if row >= n_rows:
             row = 0
 
@@ -191,7 +202,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
                     active_speeds = tuple(max(1, s) for s in setup.grooves[ev.arg])
                     groove_step = 0
             elif kind is EventKind.SET_TICK_HZ:
-                if ev.float_arg > 0.0:
+                if math.isfinite(ev.float_arg) and ev.float_arg > 0.0:
                     tick_hz = ev.float_arg
             elif kind is EventKind.SET_VIRTUAL_TEMPO:
                 new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
@@ -263,9 +274,11 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             next_order = jump_target if jump_target is not None else order_idx + 1
             next_row = break_target if break_target is not None else 0
             if next_order < 0 or next_order >= n_orders:
+                if rules.stop_at_order_end and next_order >= n_orders:
+                    return
                 if rules.jump_out_of_range_restarts:
                     next_order = restart_order
-                    next_row = 0
+                    next_row = break_target if (jump_target is None and break_target is not None) else 0
                 else:
                     return
             if next_order != order_idx and rules.reset_loops_on_order_change:

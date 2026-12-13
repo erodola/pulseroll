@@ -79,23 +79,30 @@ def test_local_corpus_ahx_hvl_timing_oracle() -> None:
     files = [p for p in _discover_corpus_files() if p.suffix.lower() in (".ahx", ".hvl")]
     assert files, "No AHX/HVL files found in corpus."
 
+    checked = 0
     with tempfile.TemporaryDirectory() as tmp:
         for path in files:
             song = load_song(path)
-            rows = list(song.iter_playback_rows())
-            ours = rows[-1].end_sec if rows else 0.0
-            last_row_sec = (rows[-1].end_sec - rows[-1].start_sec) if rows else 0.0
-            out_wav = Path(tmp) / "out.wav"
-            res = subprocess.run([HVL2WAV_BIN, "-f8000", f"-o{out_wav}", str(path)], capture_output=True)
-            if res.returncode != 0 or not out_wav.is_file():
-                continue
-            with wave.open(str(out_wav), "rb") as wf:
-                oracle = wf.getnframes() / wf.getframerate()
-            # hvl2wav breaks after one 50 Hz frame (0.02s) on a terminating backward Bxx row
-            # whereas full-row playback counts the entire last row before looping.
-            adj_delta = min(
-                abs(ours - oracle),
-                abs((ours - last_row_sec + 0.02) - oracle),
-                abs((ours - last_row_sec) - oracle),
-            )
-            assert adj_delta <= 0.025, f"{path.name}: ours={ours:.3f}s vs hvl2wav={oracle:.3f}s"
+            for sub_idx in range(song.n_subsongs):
+                rows = list(song.iter_playback_rows(subsong=sub_idx))
+                ours = rows[-1].end_sec if rows else 0.0
+                last_row_sec = (rows[-1].end_sec - rows[-1].start_sec) if rows else 0.0
+                out_wav = Path(tmp) / "out.wav"
+                cmd = [HVL2WAV_BIN, "-f8000", f"-s{sub_idx}", f"-o{out_wav}", str(path)]
+                res = subprocess.run(cmd, capture_output=True)
+                if res.returncode != 0 or not out_wav.is_file():
+                    continue
+                with wave.open(str(out_wav), "rb") as wf:
+                    oracle = wf.getnframes() / wf.getframerate()
+                checked += 1
+                # hvl2wav breaks after one 50 Hz frame (0.02s) on a terminating backward Bxx row
+                # whereas full-row playback counts the entire last row before looping.
+                adj_delta = min(
+                    abs(ours - oracle),
+                    abs((ours - last_row_sec + 0.02) - oracle),
+                    abs((ours - last_row_sec) - oracle),
+                )
+                assert adj_delta <= 0.025, (
+                    f"{path.name} subsong {sub_idx}: ours={ours:.3f}s vs hvl2wav={oracle:.3f}s"
+                )
+    assert checked >= len(files), f"Expected to verify at least {len(files)} subsongs, verified {checked}."

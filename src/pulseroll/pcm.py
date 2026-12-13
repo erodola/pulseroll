@@ -6,13 +6,14 @@ import array
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ._validation import validate_bool, validate_int, validate_optional_int
+from ._validation import validate_bool, validate_float, validate_int, validate_optional_int
 
 __all__ = [
     "SampleBuffer",
     "Wavetable",
     "as_pcm",
     "decode_dpcm_1bit",
+    "encode_dpcm_1bit",
     "floats_to_pcm",
     "numpy_to_pcm",
     "pcm_to_floats",
@@ -71,7 +72,8 @@ def floats_to_pcm(floats: Sequence[float], sample_width: int = 2) -> array.array
         scale, lo, hi, code = 32768.0, -32768, 32767, "h"
     out = array.array(code)
     for sample in floats:
-        q = int(round(float(sample) * scale))
+        val = validate_float(sample, name="sample")
+        q = int(round(val * scale))
         if q < lo:
             q = lo
         elif q > hi:
@@ -96,8 +98,44 @@ def decode_dpcm_1bit(raw: bytes | bytearray | memoryview, *, initial_level: int 
     return out
 
 
+def encode_dpcm_1bit(pcm: array.array[int], *, initial_level: int = 64) -> bytes:
+    """Encode signed/unsigned 8-bit or signed 16-bit PCM into NES 2A03 1-bit DPCM bytes."""
+    if not isinstance(pcm, array.array):
+        raise TypeError(f"Expected array.array, got {type(pcm).__name__}.")
+    if pcm.typecode not in ("b", "B", "h"):
+        raise ValueError(f"Unsupported PCM array typecode {pcm.typecode!r} (expected 'b', 'B', or 'h').")
+    level = validate_int(initial_level, min_value=0, max_value=127, name="initial_level")
+    out = bytearray()
+    cur_byte = 0
+    bit = 0
+    for sample in pcm:
+        if pcm.typecode == "b":
+            target = (sample // 2) + 64
+        elif pcm.typecode == "B":
+            target = sample // 2
+        else:
+            target = (sample >> 9) + 64
+        if target >= level:
+            cur_byte |= 1 << bit
+            if level <= 125:
+                level += 2
+        else:
+            if level >= 2:
+                level -= 2
+        bit += 1
+        if bit == 8:
+            out.append(cur_byte)
+            cur_byte = 0
+            bit = 0
+    if bit:
+        out.append(cur_byte)
+    return bytes(out)
+
+
 def pcm_to_numpy(pcm: array.array[int], *, normalized: bool = True) -> Any:
     """Convert a PCM ``array.array`` to a NumPy array without Python-level iteration."""
+    if not isinstance(pcm, array.array):
+        raise TypeError(f"Expected array.array, got {type(pcm).__name__}.")
     np = _import_numpy()
     norm = validate_bool(normalized, name="normalized")
     if pcm.typecode == "b":
@@ -118,23 +156,34 @@ def numpy_to_pcm(arr: Any, *, sample_width: int | None = None) -> array.array[in
     a = np.asarray(arr)
     if a.ndim != 1:
         raise ValueError(f"Expected 1D audio array, got shape {a.shape}.")
+    if a.dtype == np.uint8:
+        width = 1 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+        signed = a.astype(np.int16) - np.int16(128)
+        if width == 1:
+            out8 = array.array("b")
+            out8.frombytes(signed.astype(np.int8).tobytes())
+            return out8
+        out16 = array.array("h")
+        out16.frombytes((signed << 8).astype(np.dtype("=i2")).tobytes())
+        return out16
     if a.dtype == np.int8:
         width = 1 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
         if width == 1:
             out = array.array("b")
             out.frombytes(a.tobytes())
             return out
-        scaled = (a.astype(np.int16) << 8)
+        scaled = (a.astype(np.int16) << 8).astype(np.dtype("=i2"))
         out16 = array.array("h")
         out16.frombytes(scaled.tobytes())
         return out16
-    if a.dtype == np.int16:
+    if a.dtype.kind == "i" and a.dtype.itemsize == 2:
         width = 2 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+        native = a.astype(np.dtype("=i2"), copy=False)
         if width == 2:
             out16 = array.array("h")
-            out16.frombytes(a.tobytes())
+            out16.frombytes(native.tobytes())
             return out16
-        scaled8 = (a >> 8).astype(np.int8)
+        scaled8 = (native >> 8).astype(np.int8)
         out8 = array.array("b")
         out8.frombytes(scaled8.tobytes())
         return out8
@@ -145,7 +194,7 @@ def numpy_to_pcm(arr: Any, *, sample_width: int | None = None) -> array.array[in
             out8 = array.array("b")
             out8.frombytes(q.tobytes())
             return out8
-        q16 = np.clip(np.rint(a.astype(np.float64) * 32768.0), -32768, 32767).astype(np.int16)
+        q16 = np.clip(np.rint(a.astype(np.float64) * 32768.0), -32768, 32767).astype(np.dtype("=i2"))
         out16 = array.array("h")
         out16.frombytes(q16.tobytes())
         return out16
@@ -169,6 +218,10 @@ class SampleBuffer:
         data: array.array[int] | None = None,
         pending: tuple[bytes, Callable[[bytes], array.array[int]]] | None = None,
     ) -> None:
+        if data is not None and pending is not None:
+            raise ValueError("Cannot pass both data and pending to SampleBuffer.")
+        if data is not None and not isinstance(data, array.array):
+            raise TypeError(f"Expected array.array for data, got {type(data).__name__}.")
         self.name: str = name
         self.sample_rate: int = validate_int(sample_rate, min_value=0, name="sample_rate")
         self.depth: int = validate_int(depth, min_value=0, name="depth")
@@ -179,6 +232,39 @@ class SampleBuffer:
         self._data: array.array[int] | None = data
         if data is None and pending is None:
             self._data = array.array("h" if depth == 16 else "b")
+
+    @classmethod
+    def from_numpy(
+        cls,
+        arr: Any,
+        *,
+        name: str = "",
+        sample_rate: int = 8363,
+        sample_width: int | None = None,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+        loop_mode: int = 0,
+    ) -> SampleBuffer:
+        """Construct a :class:`SampleBuffer` from a 1D NumPy array (requires optional NumPy)."""
+        pcm = numpy_to_pcm(arr, sample_width=sample_width)
+        depth = 16 if pcm.typecode == "h" else 8
+        return cls(
+            name=name,
+            sample_rate=sample_rate,
+            depth=depth,
+            loop_start=loop_start,
+            loop_end=loop_end,
+            loop_mode=loop_mode,
+            data=pcm,
+        )
+
+    def _decoded_view(self) -> array.array[int]:
+        """Return decoded PCM without mutating lazy ``_pending`` state."""
+        if self._data is not None:
+            return self._data
+        assert self._pending is not None
+        raw, decoder = self._pending
+        return decoder(raw)
 
     @property
     def is_decoded(self) -> bool:
@@ -205,6 +291,10 @@ class SampleBuffer:
             raise TypeError(f"Expected array.array, got {type(value).__name__}.")
         self._data = value
         self._pending = None
+        self._on_data_mutated(value)
+
+    def _on_data_mutated(self, value: array.array[int]) -> None:
+        """Hook called after ``self.data = value`` for subclasses tracking raw payloads."""
 
     def to_floats(self) -> list[float]:
         """Return decoded sample frames normalized to ``[-1.0, 1.0)``."""
@@ -228,7 +318,7 @@ class SampleBuffer:
             return False
         if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
             return self._pending[0] == other._pending[0]
-        return self.data == other.data
+        return self._decoded_view() == other._decoded_view()
 
 
 class Wavetable:
@@ -239,17 +329,60 @@ class Wavetable:
     def __init__(
         self,
         *,
-        width: int = 32,
+        width: int | None = None,
         max_val: int = 31,
         data: Sequence[int] | None = None,
         pending: tuple[bytes, Callable[[bytes], list[int]]] | None = None,
     ) -> None:
-        self.width: int = validate_int(width, min_value=0, name="width")
+        if data is not None and pending is not None:
+            raise ValueError("Cannot pass both data and pending to Wavetable.")
         self.max_val: int = validate_int(max_val, min_value=0, name="max_val")
         self._pending: tuple[bytes, Callable[[bytes], list[int]]] | None = pending
-        self._data: list[int] | None = None if data is None else list(data)
-        if data is None and pending is None:
+        if data is not None:
+            steps = [validate_int(v, name="step") for v in data]
+            if width is not None:
+                w = validate_int(width, min_value=0, name="width")
+                if w != len(steps):
+                    raise ValueError(f"Wavetable width ({w}) must match len(data) ({len(steps)}).")
+                self.width = w
+            else:
+                self.width = len(steps)
+            self._data: list[int] | None = steps
+        elif pending is not None:
+            self.width = validate_int(32 if width is None else width, min_value=0, name="width")
+            self._data = None
+        else:
+            self.width = validate_int(32 if width is None else width, min_value=0, name="width")
             self._data = [0] * self.width
+
+    @classmethod
+    def from_numpy(cls, arr: Any, *, max_val: int = 31, normalized: bool = True) -> Wavetable:
+        """Construct a :class:`Wavetable` from a 1D NumPy array (requires optional NumPy)."""
+        np = _import_numpy()
+        mv = validate_int(max_val, min_value=0, name="max_val")
+        norm = validate_bool(normalized, name="normalized")
+        a = np.asarray(arr)
+        if a.ndim != 1:
+            raise ValueError(f"Expected 1D wavetable array, got shape {a.shape}.")
+        if norm:
+            if mv == 0:
+                steps = [0] * len(a)
+            else:
+                scaled = np.clip(np.rint(((a.astype(np.float64) + 1.0) * 0.5) * mv), 0, mv).astype(np.int64)
+                steps = [int(v) for v in scaled.tolist()]
+        else:
+            if not np.issubdtype(a.dtype, np.integer):
+                raise TypeError(f"Expected integer NumPy dtype when normalized=False, got {a.dtype}.")
+            steps = [int(v) for v in a.tolist()]
+        return cls(width=len(steps), max_val=mv, data=steps)
+
+    def _decoded_view(self) -> list[int]:
+        """Return decoded wavetable steps without mutating lazy ``_pending`` state."""
+        if self._data is not None:
+            return self._data
+        assert self._pending is not None
+        raw, decoder = self._pending
+        return decoder(raw)
 
     @property
     def is_decoded(self) -> bool:
@@ -291,4 +424,4 @@ class Wavetable:
             return False
         if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
             return self._pending[0] == other._pending[0]
-        return self.data == other.data
+        return self._decoded_view() == other._decoded_view()

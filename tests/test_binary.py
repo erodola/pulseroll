@@ -311,3 +311,36 @@ def test_note_parsing_and_validation() -> None:
         _validation.validate_note("C-10", min_semitone=0, max_semitone=119)
     with pytest.raises(ValueError):
         _validation.validate_note("off", min_semitone=0, max_semitone=119)
+
+
+def test_audit_regressions_binary_and_validation() -> None:
+    import zlib
+
+    # Zlib bomb with max_output_bytes=0 must NOT decompress unlimited data
+    bomb = zlib.compress(b"\x00" * 65536)
+    with pytest.raises(FormatError, match="maximum allowed size"):
+        _binary.safe_zlib_decompress(bomb, max_output_bytes=0)
+
+    # Non-contiguous strided memoryview works cleanly in BinaryReader
+    mv = memoryview(b"\x01\x99\x02\x99\x03\x99\x04\x99")[::2]
+    r = _binary.BinaryReader(mv)
+    assert r.read_u16le() == 0x0201
+    assert r.read_u16le() == 0x0403
+
+    # f32le overflow raises ValueError instead of OverflowError
+    w = _binary.BinaryWriter()
+    with pytest.raises(ValueError, match="IEEE-754"):
+        w.write_f32le(1e300)
+
+    # RawBlock.capture rejects non-bytes-like data
+    with pytest.raises(TypeError):
+        _binary.RawBlock.capture(b"TEST", 5)  # type: ignore[arg-type]
+
+    # encode_text_once does not split multi-byte UTF-8 codepoints
+    truncated = _validation.encode_text_once("abé", encoding="utf-8", max_bytes=3)
+    assert truncated == b"ab"
+    assert truncated.decode("utf-8") == "ab"
+
+    # parse_note rejects Unicode superscript and non-ASCII digits without crashing
+    assert _validation.parse_note("C-²") is None
+    assert _validation.parse_note("C-٠") is None

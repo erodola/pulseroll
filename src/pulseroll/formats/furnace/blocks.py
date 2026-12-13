@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import bisect
+import math
 import struct
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..._binary import (
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
     BinaryReader,
     BinaryWriter,
     RawBlock,
@@ -139,6 +142,9 @@ def is_valid_fur(data: bytes) -> bool:
             return False
         if data[info_ptr : info_ptr + 4] not in (b"INFO", b"INF2"):
             return False
+    elif info_ptr <= 60:
+        if len(hdr) < info_ptr + 4 or hdr[info_ptr : info_ptr + 4] not in (b"INFO", b"INF2"):
+            return False
     elif len(hdr) >= info_ptr + 4:
         if hdr[info_ptr : info_ptr + 4] not in (b"INFO", b"INF2"):
             return False
@@ -187,6 +193,15 @@ def probe_fur(path: str, data: bytes) -> ProbeResult:
             errors.append(f"Expected INFO or INF2 block at {info_ptr}, found {block_tag!r}.")
             return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
         metadata["info_block"] = block_tag.decode("ascii")
+    elif info_ptr <= 60:
+        if len(hdr) < info_ptr + 4:
+            errors.append("Truncated Furnace file before INFO/INF2 block.")
+            return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
+        block_tag = hdr[info_ptr : info_ptr + 4]
+        if block_tag not in (b"INFO", b"INF2"):
+            errors.append(f"Expected INFO or INF2 block at {info_ptr}, found {block_tag!r}.")
+            return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
+        metadata["info_block"] = block_tag.decode("ascii")
     elif len(hdr) >= info_ptr + 4:
         block_tag = hdr[info_ptr : info_ptr + 4]
         if block_tag not in (b"INFO", b"INF2"):
@@ -217,7 +232,28 @@ def _decompress_container(data: bytes) -> _ParsedContainer:
     return _ParsedContainer(version=version, compressed=compressed, info_ptr=info_ptr, raw=raw)
 
 
-def _block_at(raw: bytes, ptr: int, expected_tags: tuple[bytes, ...], *, version: int) -> tuple[bytes, BinaryReader]:
+def _sanitize_tick_hz(hz: float) -> float:
+    if hz == 0.0:
+        return 60.0
+    if not math.isfinite(hz) or hz < 0.001:
+        raise FormatError(f"Invalid Furnace tick rate {hz!r} (must be finite and >= 0.001 Hz).")
+    return hz
+
+
+def _consume_budget(budget: list[int], n_bytes: int, what: str) -> None:
+    if n_bytes < 0 or n_bytes > budget[0]:
+        raise FormatError(f"Cumulative Furnace decoded payload for {what} exceeds memory budget.")
+    budget[0] -= n_bytes
+
+
+def _block_at(
+    raw: bytes,
+    ptr: int,
+    expected_tags: tuple[bytes, ...],
+    *,
+    version: int,
+    block_bounds: list[int] | None = None,
+) -> tuple[bytes, BinaryReader]:
     if ptr < 32 or ptr + 8 > len(raw):
         raise TruncatedDataError(f"Block pointer {ptr} out of bounds (size={len(raw)}).")
     tag = raw[ptr : ptr + 4]
@@ -225,7 +261,14 @@ def _block_at(raw: bytes, ptr: int, expected_tags: tuple[bytes, ...], *, version
         raise FormatError(f"Expected block {expected_tags!r} at offset {ptr}, got {tag!r}.")
     size = struct.unpack_from("<I", raw, ptr + 4)[0]
     if size == 0 and version < 100:
-        return tag, BinaryReader(raw, offset=ptr + 8, end=len(raw))
+        end = len(raw)
+        if block_bounds:
+            pos = bisect.bisect_right(block_bounds, ptr)
+            if pos < len(block_bounds):
+                end = min(end, block_bounds[pos])
+        if end < ptr + 8:
+            end = ptr + 8
+        return tag, BinaryReader(raw, offset=ptr + 8, end=end)
     if ptr + 8 + size > len(raw):
         raise TruncatedDataError(
             f"Block {tag!r} at offset {ptr} claims {size} bytes, exceeding buffer size {len(raw)}."
@@ -381,10 +424,16 @@ def _decode_patr(
 
 
 def _encode_patn(subsong_idx: int, channel: int, pat_idx: int, track: Track) -> bytes:
+    if not (0 <= subsong_idx <= 255):
+        raise FormatError(f"Furnace PATN subsong index {subsong_idx} out of range 0..255.")
+    if not (0 <= channel <= 255):
+        raise FormatError(f"Furnace PATN channel index {channel} out of range 0..255.")
+    if not (0 <= pat_idx <= 0xFFFF):
+        raise FormatError(f"Furnace PATN pattern index {pat_idx} out of range 0..65535.")
     w = BinaryWriter()
-    w.write_u8(subsong_idx & 0xFF)
-    w.write_u8(channel & 0xFF)
-    w.write_u16le(pat_idx & 0xFFFF)
+    w.write_u8(subsong_idx)
+    w.write_u8(channel)
+    w.write_u16le(pat_idx)
     w.write_cstr(track.name)
 
     cursor = 0
@@ -409,8 +458,12 @@ def _encode_patn(subsong_idx: int, channel: int, pat_idx: int, track: Track) -> 
             if fx is None:
                 continue
             if fx.code != "..":
+                if len(fx.code) != 2 or not all(ch in "0123456789ABCDEF" for ch in fx.code):
+                    raise FormatError(f"Invalid Furnace effect code {fx.code!r}; expected 2 hex digits.")
                 fx_mask |= 1 << (col * 2)
                 fx_bytes.append(int(fx.code, 16))
+            elif fx.param is None:
+                continue
             if fx.param is not None:
                 fx_mask |= 1 << (col * 2 + 1)
                 fx_bytes.append(fx.param & 0xFF)
@@ -485,6 +538,10 @@ def _write_wave(wt: FurnaceWavetable) -> bytes:
     w.write_cstr(wt.name)
     pending = wt.raw_pending_bytes()
     if pending is not None:
+        if wt.width * 4 != len(pending):
+            raise FormatError(
+                f"FurnaceWavetable width ({wt.width}) does not match pending byte length ({len(pending)})."
+            )
         w.write_u32le(wt.width)
         w.write_u32le(wt.reserved)
         w.write_u32le(wt.max_val)
@@ -536,9 +593,22 @@ def _parse_smpl(r: BinaryReader, *, version: int) -> FurnaceSample:
     _pitch = r.read_u16le()
     depth = r.read_u8()
     _res = r.read_u8()
-    c4_rate = r.read_u16le() if version >= 32 else compat_rate
-    loop_raw = r.read_i32le() if version >= 19 else -1
-    raw_payload = r.slice_remaining()
+    raw_c4 = r.read_u16le()
+    raw_loop = r.read_i32le()
+    c4_rate = raw_c4 if version >= 32 else compat_rate
+    loop_raw = raw_loop if version >= 19 else -1
+    if version < 100:
+        if depth == 16 or version < 58:
+            expected = length * 2
+        elif depth == 8:
+            expected = length
+        elif depth == 1:
+            expected = (length + 7) // 8
+        else:
+            expected = r.remaining
+        raw_payload = r.read_bytes(min(r.remaining, expected))
+    else:
+        raw_payload = r.slice_remaining()
     return FurnaceSample(
         name=name,
         declared_length=length,
@@ -553,6 +623,8 @@ def _parse_smpl(r: BinaryReader, *, version: int) -> FurnaceSample:
 
 
 def _write_smp2(smp: FurnaceSample) -> bytes:
+    if len(smp.presence) != 4:
+        raise FormatError(f"FurnaceSample.presence must have 4 elements, got {len(smp.presence)}.")
     w = BinaryWriter()
     w.write_cstr(smp.name)
     pending = smp.raw_pending_bytes()
@@ -563,8 +635,12 @@ def _write_smp2(smp: FurnaceSample) -> bytes:
         pcm = smp.data
         length = len(pcm)
         if smp.depth == 16:
+            if pcm.typecode != "h":
+                raise FormatError(f"16-bit FurnaceSample requires signed 16-bit array('h'), got array({pcm.typecode!r}).")
             arr = array_to_le_bytes(pcm, 2)
         elif smp.depth == 8:
+            if pcm.typecode not in ("b", "B"):
+                raise FormatError(f"8-bit FurnaceSample requires 8-bit array('b'/'B'), got array({pcm.typecode!r}).")
             arr = array_to_le_bytes(pcm, 1)
         else:
             arr = smp._raw_payload if smp._raw_payload is not None else pcm.tobytes()
@@ -614,7 +690,7 @@ def _parse_sng2(r: BinaryReader, n_channels: int) -> FurnaceSubsong:
     if spd_len < 1 or spd_len > 16:
         raise FormatError(f"Invalid Furnace speed pattern length {spd_len}.")
     spd_vals = [r.read_u16le() for _ in range(16)]
-    speeds = [max(1, min(255, v)) for v in spd_vals[:spd_len]]
+    speeds = [max(1, v) for v in spd_vals[:spd_len]]
     name = r.read_cstr()
     comment = r.read_cstr()
     orders = _read_orders_table(r, n_channels, ord_len)
@@ -633,7 +709,7 @@ def _parse_sng2(r: BinaryReader, n_channels: int) -> FurnaceSubsong:
         orders=orders,
         tracks=[{} for _ in range(n_channels)],
         effect_columns=fx_cols,
-        tick_hz=tick_hz if tick_hz > 0 else 60.0,
+        tick_hz=_sanitize_tick_hz(tick_hz),
         speeds=speeds,
         highlight_a=hl_a,
         highlight_b=hl_b,
@@ -681,7 +757,7 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
         if 1 <= spd_len <= 16:
             speeds = [max(1, b) for b in spd_bytes[:spd_len]]
 
-    effective_hz = _f32((tick_hz if tick_hz > 0 else 60.0) / (time_base + 1))
+    effective_hz = _sanitize_tick_hz(_f32(_sanitize_tick_hz(tick_hz) / (time_base + 1)))
     return FurnaceSubsong(
         n_channels,
         n_rows=pat_len,
@@ -706,6 +782,23 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
 
 
 def _write_sng2(sub: FurnaceSubsong) -> bytes:
+    if not (1 <= sub.n_rows <= 256):
+        raise FormatError(f"Furnace pattern length must be 1..256, got {sub.n_rows}.")
+    if not (1 <= sub.n_orders <= 256):
+        raise FormatError(f"Furnace order length must be 1..256, got {sub.n_orders}.")
+    if not (1 <= len(sub.speeds) <= 16):
+        raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub.speeds)}.")
+    if len(sub.effect_columns) != sub.n_channels:
+        raise FormatError(
+            f"Furnace effect_columns length ({len(sub.effect_columns)}) must match n_channels ({sub.n_channels})."
+        )
+    if len(sub.channel_enabled) != sub.n_channels:
+        raise FormatError(
+            f"Furnace channel_enabled length ({len(sub.channel_enabled)}) must match n_channels ({sub.n_channels})."
+        )
+    for ch_idx, fc in enumerate(sub.effect_columns):
+        if not (1 <= fc <= 8):
+            raise FormatError(f"Furnace effect column count must be 1..8 (channel {ch_idx} has {fc}).")
     w = BinaryWriter()
     w.write_f32le(sub.tick_hz)
     w.write_u8(sub.arp_len & 0xFF)
@@ -716,15 +809,14 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     w.write_u8(sub.highlight_b & 0xFF)
     w.write_u16le(sub.virtual_tempo_num & 0xFFFF)
     w.write_u16le(sub.virtual_tempo_den & 0xFFFF)
-    spd_slice = sub.speeds[:16]
-    w.write_u8(len(spd_slice))
+    w.write_u8(len(sub.speeds))
     for i in range(16):
-        w.write_u16le(spd_slice[i] if i < len(spd_slice) else 6)
+        w.write_u16le(sub.speeds[i] if i < len(sub.speeds) else 6)
     w.write_cstr(sub.name)
     w.write_cstr(sub.comment)
     _write_orders_table(w, sub.orders)
     for col in sub.effect_columns:
-        w.write_u8(col & 0xFF)
+        w.write_u8(col)
     for en in sub.channel_enabled:
         w.write_u8(0 if en else 1)
     for c in (sub.channel_collapsed + [0] * sub.n_channels)[: sub.n_channels]:
@@ -810,9 +902,11 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
             song.chips[idx].flags = text
 
     # 0x01: SNG2
+    budget = [DEFAULT_MAX_DECOMPRESSED_BYTES]
     subsongs: list[FurnaceSubsong] = []
     for ptr in elements.get(0x01, []):
         _, sr = _block_at(raw, ptr, (b"SNG2",), version=version)
+        _consume_budget(budget, sr.size, "SNG2")
         subsongs.append(_parse_sng2(sr, total_channels))
     if not subsongs:
         subsongs = [FurnaceSubsong(total_channels)]
@@ -823,6 +917,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     instruments: list[FurnaceInstrument] = []
     for ptr in elements.get(0x04, []):
         tag, ir = _block_at(raw, ptr, (b"INS2", b"INST"), version=version)
+        _consume_budget(budget, ir.size, "INS2/INST")
         instruments.append(parse_ins2_block(ir) if tag == b"INS2" else parse_legacy_inst_block(ir))
     song.instruments = instruments
 
@@ -830,6 +925,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     waves: list[FurnaceWavetable] = []
     for ptr in elements.get(0x05, []):
         _, wr = _block_at(raw, ptr, (b"WAVE",), version=version)
+        _consume_budget(budget, wr.size, "WAVE")
         waves.append(_parse_wave(wr))
     song.wavetables = waves
 
@@ -837,34 +933,43 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     samples: list[FurnaceSample] = []
     for ptr in elements.get(0x06, []):
         tag, smr = _block_at(raw, ptr, (b"SMP2", b"SMPL"), version=version)
+        _consume_budget(budget, smr.size, "SMP2/SMPL")
         samples.append(_parse_smp2(smr) if tag == b"SMP2" else _parse_smpl(smr, version=version))
     song.samples = samples
 
     # 0x07: PATN
     for ptr in elements.get(0x07, []):
         tag, pr = _block_at(raw, ptr, (b"PATN", b"PATR"), version=version)
+        _consume_budget(budget, pr.size, "PATN/PATR")
         if tag == b"PATN":
             sub_peek = pr.peek_bytes(1)[0]
             n_rows = subsongs[sub_peek].n_rows if 0 <= sub_peek < len(subsongs) else subsongs[0].n_rows
             s_idx, ch, pat_idx, track = _decode_patn(pr, version=version, n_rows=n_rows)
         else:
+            hdr6 = pr.peek_bytes(6)
+            sub_peek = struct.unpack_from("<H", hdr6, 4)[0] if version >= 95 else 0
+            nr = subsongs[sub_peek].n_rows if 0 <= sub_peek < len(subsongs) else subsongs[0].n_rows
             fx_lookup = [s.effect_columns for s in subsongs]
             s_idx, ch, pat_idx, track = _decode_patr(
-                pr, version=version, n_rows=subsongs[0].n_rows, effect_cols_lookup=fx_lookup
+                pr, version=version, n_rows=nr, effect_cols_lookup=fx_lookup
             )
         if 0 <= s_idx < len(subsongs) and 0 <= ch < subsongs[s_idx].n_channels:
             subsongs[s_idx].tracks[ch][pat_idx] = track
 
     # 0x08: CFLG, 0x09: CMNT, 0x0A: GROV, 0x03: ADI2, plus unknown element types
     song.compat_flags_raw = None
-    if elements.get(0x08):
-        _, cr = _block_at(raw, elements[0x08][0], (b"CFLG",), version=version)
+    cflg_ptrs = [p for p in elements.get(0x08, []) if p != 0]
+    if cflg_ptrs:
+        _, cr = _block_at(raw, cflg_ptrs[0], (b"CFLG",), version=version)
+        _consume_budget(budget, cr.size, "CFLG")
         payload = cr.slice_remaining()
         song.compat_flags_raw = RawBlock.capture(b"CFLG", payload, expected_len=len(payload))
 
     song.comment = ""
-    if elements.get(0x09):
-        _, cmr = _block_at(raw, elements[0x09][0], (b"CMNT",), version=version)
+    cmnt_ptrs = [p for p in elements.get(0x09, []) if p != 0]
+    if cmnt_ptrs:
+        _, cmr = _block_at(raw, cmnt_ptrs[0], (b"CMNT",), version=version)
+        _consume_budget(budget, cmr.size, "CMNT")
         song.comment = cmr.read_cstr() if not cmr.eof else ""
 
     grooves: list[list[int]] = []
@@ -874,12 +979,15 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         if not (1 <= g_len <= 16):
             raise FormatError(f"Invalid Furnace groove length {g_len}.")
         g_vals = [gr.read_u16le() for _ in range(16)]
-        grooves.append([max(1, min(255, v)) for v in g_vals[:g_len]])
+        grooves.append([max(1, v) for v in g_vals[:g_len]])
     song.grooves = grooves
 
     song.asset_dirs_raw = []
     for ptr in elements.get(0x03, []):
+        if ptr == 0:
+            continue
         tag, ar = _block_at(raw, ptr, (b"ADI2", b"ADIR"), version=version)
+        _consume_budget(budget, ar.size, "ADI2/ADIR")
         payload = ar.slice_remaining()
         song.asset_dirs_raw.append(RawBlock.capture(tag, payload, expected_len=len(payload)))
 
@@ -890,12 +998,15 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
             continue
         blocks: list[RawBlock] = []
         for ptr in ptrs:
+            if ptr == 0:
+                continue
             if ptr < 32 or ptr + 8 > len(raw):
                 raise TruncatedDataError(f"Unknown block pointer {ptr} out of bounds.")
             tag = raw[ptr : ptr + 4]
             sz = struct.unpack_from("<I", raw, ptr + 4)[0]
             if ptr + 8 + sz > len(raw):
                 raise TruncatedDataError(f"Unknown block {tag!r} at {ptr} truncated.")
+            _consume_budget(budget, sz, f"unknown element {el_type}")
             blocks.append(RawBlock.capture(tag, raw[ptr + 8 : ptr + 8 + sz], expected_len=sz))
         song.unknown_elements.append((el_type, blocks))
 
@@ -960,6 +1071,8 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         raw_chip_to_modern_range.append((start_i, len(chips)))
 
     total_channels = sum(c.channels for c in chips)
+    if total_channels < 1 or total_channels > 1024:
+        raise FormatError(f"Invalid Furnace total channel count {total_channels}.")
     song.chips = chips
 
     song.title = r.read_cstr()
@@ -1053,9 +1166,11 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
             for _ in range(n_grooves):
                 g_len = r.read_u8()
                 g_bytes = [r.read_u8() for _ in range(16)]
-                if 1 <= g_len <= 16:
-                    song.grooves.append([max(1, b) for b in g_bytes[:g_len]])
+                if not (1 <= g_len <= 16):
+                    raise FormatError(f"Invalid Furnace groove length {g_len}.")
+                song.grooves.append([max(1, b) for b in g_bytes[:g_len]])
 
+    dir_ptrs: list[int] = []
     song.asset_dirs_raw = []
     if version >= 156 and r.remaining >= 12:
         dir_ptrs = [r.read_u32le(), r.read_u32le(), r.read_u32le()]
@@ -1065,7 +1180,17 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
                 payload = ar.slice_remaining()
                 song.asset_dirs_raw.append(RawBlock.capture(tag, payload, expected_len=len(payload)))
 
-    effective_hz0 = _f32((tick_hz if tick_hz > 0 else 60.0) / (time_base + 1))
+    block_bounds: list[int] | None = None
+    if version < 100:
+        all_ptrs = [
+            p
+            for p in (*inst_ptrs, *wave_ptrs, *smp_ptrs, *pat_ptrs, *extra_sub_ptrs, *dir_ptrs)
+            if 32 <= p < len(raw)
+        ]
+        block_bounds = sorted(set(all_ptrs))
+
+    budget = [DEFAULT_MAX_DECOMPRESSED_BYTES]
+    effective_hz0 = _sanitize_tick_hz(_f32(_sanitize_tick_hz(tick_hz) / (time_base + 1)))
     sub0 = FurnaceSubsong(
         total_channels,
         n_rows=pat_len,
@@ -1090,32 +1215,37 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
 
     subsongs: list[FurnaceSubsong] = [sub0]
     for sptr in extra_sub_ptrs:
-        _, sr = _block_at(raw, sptr, (b"SONG", b"SNG2"), version=version)
-        subsongs.append(_parse_old_song(sr, total_channels, version=version))
+        stag, sr = _block_at(raw, sptr, (b"SONG", b"SNG2"), version=version, block_bounds=block_bounds)
+        _consume_budget(budget, sr.size, "SONG/SNG2")
+        subsongs.append(_parse_sng2(sr, total_channels) if stag == b"SNG2" else _parse_old_song(sr, total_channels, version=version))
     song.subsongs = subsongs  # type: ignore[assignment]
     song.current_subsong = 0
 
     instruments: list[FurnaceInstrument] = []
     for ptr in inst_ptrs:
-        tag, ir = _block_at(raw, ptr, (b"INS2", b"INST"), version=version)
+        tag, ir = _block_at(raw, ptr, (b"INS2", b"INST"), version=version, block_bounds=block_bounds)
+        _consume_budget(budget, ir.size, "INS2/INST")
         instruments.append(parse_ins2_block(ir) if tag == b"INS2" else parse_legacy_inst_block(ir))
     song.instruments = instruments
 
     waves: list[FurnaceWavetable] = []
     for ptr in wave_ptrs:
-        _, wr = _block_at(raw, ptr, (b"WAVE",), version=version)
+        _, wr = _block_at(raw, ptr, (b"WAVE",), version=version, block_bounds=block_bounds)
+        _consume_budget(budget, wr.size, "WAVE")
         waves.append(_parse_wave(wr))
     song.wavetables = waves
 
     samples: list[FurnaceSample] = []
     for ptr in smp_ptrs:
-        tag, smr = _block_at(raw, ptr, (b"SMP2", b"SMPL"), version=version)
+        tag, smr = _block_at(raw, ptr, (b"SMP2", b"SMPL"), version=version, block_bounds=block_bounds)
+        _consume_budget(budget, smr.size, "SMP2/SMPL")
         samples.append(_parse_smp2(smr) if tag == b"SMP2" else _parse_smpl(smr, version=version))
     song.samples = samples
 
     fx_lookup = [s.effect_columns for s in subsongs]
     for ptr in pat_ptrs:
-        tag, pr = _block_at(raw, ptr, (b"PATN", b"PATR"), version=version)
+        tag, pr = _block_at(raw, ptr, (b"PATN", b"PATR"), version=version, block_bounds=block_bounds)
+        _consume_budget(budget, pr.size, "PATN/PATR")
         if tag == b"PATN":
             sub_peek = pr.peek_bytes(1)[0]
             nr = subsongs[sub_peek].n_rows if 0 <= sub_peek < len(subsongs) else subsongs[0].n_rows
@@ -1137,13 +1267,8 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
 
 def serialize_furnace(song: FurnaceSong) -> bytes:
     """Serialize ``song`` to canonical Furnace INF2 binary format (zlib-compressed when ``song.compressed``)."""
-    w = BinaryWriter()
-    # 32-byte header
-    w.write_bytes(FURNACE_MAGIC)
-    w.write_u16le(CANONICAL_FUR_VERSION)
-    w.write_u16le(0)
-    w.write_u32le(32)  # INF2 starts immediately at byte 32
-    w.write_zeros(8)
+    if not (1 <= len(song.subsongs) <= 256):
+        raise FormatError(f"Furnace supports 1..256 subsongs, got {len(song.subsongs)}.")
 
     # Prepare element payloads before writing INF2 so we know exact element counts & patch offsets
     subsongs: list[FurnaceSubsong] = [
@@ -1166,6 +1291,29 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
     ]
 
     total_channels = subsongs[0].n_channels
+    if not (1 <= total_channels <= 255):
+        raise FormatError(f"Furnace INF2 channel count must be 1..255, got {total_channels}.")
+    for sub in subsongs:
+        if sub.n_channels != total_channels:
+            raise FormatError(f"All Furnace subsongs must have {total_channels} channels, got {sub.n_channels}.")
+
+    # Emit v248 when any pattern cell uses a raw frequency note ("FREQ:<val>") so decoding recognizes note byte 183.
+    needs_v248 = any(
+        cell.note.startswith("FREQ:")
+        for sub in subsongs
+        for _, _, tr in sub.iter_unique_tracks()
+        for _, cell in tr.iter_nonempty()
+    )
+    out_version = 248 if needs_v248 else CANONICAL_FUR_VERSION
+
+    w = BinaryWriter()
+    # 32-byte header
+    w.write_bytes(FURNACE_MAGIC)
+    w.write_u16le(out_version)
+    w.write_u16le(0)
+    w.write_u32le(32)  # INF2 starts immediately at byte 32
+    w.write_zeros(8)
+
     chips = song.chips if song.chips else [FurnaceChip(chip_id=0x06, channels=total_channels)]
 
     # Build ordered element groups: (el_type, list[(tag, payload)])

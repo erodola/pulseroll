@@ -43,7 +43,7 @@ def _make_inst(name: str, *, is_hvl: bool) -> AHXInstrument:
         plist_speed=2,
         plist=[
             PListEntry(note=12, fixed=True, waveform=2, fx0=0, fx0_param=0x12, fx1=12, fx1_param=0x40),
-            PListEntry(note=0, fixed=False, waveform=3, fx0=15 if is_hvl else 15, fx0_param=0x03, fx1=0, fx1_param=0),
+            PListEntry(note=0, fixed=False, waveform=3, fx0=7 if is_hvl else 15, fx0_param=0x03, fx1=0, fx1_param=0),
         ],
     )
 
@@ -149,3 +149,87 @@ def test_ahx_hvl_timing_bcd_and_validation() -> None:
     assert not probe_bytes(b"THX\x01\x00").supported
     assert detect_format_from_bytes(b"HVL\x01\x00") == "hvl"
     assert not probe_bytes(b"HVL\x01\x00").supported
+
+
+def test_audit_regressions_ahx_hvl_multisubsong_timing_and_validation() -> None:
+    from pulseroll import FormatError
+
+    # 1. CRITICAL: remove_unused_tracks() on multi-subsong AHXSong/HVLSong must NOT raise KeyError!
+    s = AHXSong(n_rows=16)
+    s.track_pool[3] = Track(16)
+    s.orders.set(0, 0, 3)
+    s.orders.append_order([3, 0, 0, 0])
+    s.add_subsong(start_order=1)
+    s.set_note(0, 0, 0, "C-3")
+    remap = s.remove_unused_tracks()
+    assert remap == {(None, 0): 0, (None, 3): 1}
+    assert s.orders.get(0, 0) == 1
+    assert s.orders.get(1, 0) == 1
+    assert s.get_cell(0, 0, 0).note == "C-3"
+
+    # 2. HIGH: Multi-subsong timing stops at n_orders instead of wrapping into subsong 0
+    ms = AHXSong(n_rows=4, speed_multiplier=1)  # 50 Hz, 4 rows * 6 ticks = 0.48s per order
+    ms.track_pool[1] = Track(4)
+    ms.orders.set(0, 0, 1)
+    for _ in range(3):
+        ms.orders.append_order([1, 0, 0, 0])
+    sub1 = ms.add_subsong(start_order=2)
+    assert ms.get_duration(subsong=0) == pytest.approx(4 * 4 * 6 / 50.0)
+    assert ms.get_duration(subsong=sub1) == pytest.approx(2 * 4 * 6 / 50.0)
+
+    # 3. Cross-row 0xx + Bxx (>99 order jump) and Bxx + Dxx same-row precedence
+    big = AHXSong(n_rows=4, speed_multiplier=1)
+    big.track_pool[1] = Track(4)
+    big.track_pool[2] = Track(4)
+    big.orders.set(0, 0, 1)
+    for _ in range(104):
+        big.orders.append_order([2, 0, 0, 0])
+    big.set_effect(0, 0, 0, "001")  # hundreds digit = 1 on row 0
+    big.set_effect(0, 1, 0, "B03")  # jumps to order 103 (only 2 orders left: 103, 104)!
+    rows_big = list(big.iter_playback_rows())
+    assert [r.order_idx for r in rows_big] == [0, 0, 103, 103, 103, 103, 104, 104, 104, 104]
+
+    # Same-row B05 then D02 -> D02 overwrites B05 to (order + 1, row 2)
+    prec = AHXSong(n_rows=4, speed_multiplier=1)
+    prec.track_pool[1] = Track(4)
+    prec.track_pool[2] = Track(4)
+    prec.track_pool[3] = Track(4)
+    prec.orders.set(0, 0, 1)
+    prec.orders.set(0, 1, 2)
+    for _ in range(6):
+        prec.orders.append_order([3, 0, 0, 0])
+    prec.set_effect(0, 0, 0, "B05")
+    prec.set_effect(0, 0, 1, "D02")
+    prec_rows = list(prec.iter_playback_rows())
+    assert (prec_rows[0].order_idx, prec_rows[0].row) == (0, 0)
+    assert (prec_rows[1].order_idx, prec_rows[1].row) == (1, 2)
+
+    # 4. Edit-time and save-time validation parity
+    with pytest.raises(ValueError):
+        ms.set_effect(0, 0, 0, "G01")  # non-hex code
+    with pytest.raises(ValueError):
+        ms.set_effect(0, 0, 0, "000")  # wire empty code
+    with pytest.raises(ValueError):
+        ms.orders.set(0, 0, 300)  # max_track_idx=255 on fresh AHXSong
+    with pytest.raises(ValueError):
+        ms.remove_subsong(0)
+    with pytest.raises(ValueError):
+        PListEntry(note=64)
+    with pytest.raises(ValueError):
+        AHXInstrument(filter_speed=64)
+
+    # HVL-only PList FX (7 = pan) rejected on AHX save (not silently zeroed)
+    bad_ahx = AHXSong(n_rows=4)
+    bad_ahx.instruments = [AHXInstrument(name="HvlOnly", plist=[PListEntry(fx0=7, fx0_param=128)])]
+    with pytest.raises(FormatError):
+        bad_ahx.to_bytes()
+
+    # Invalid HVL stereo_mode rejected on load
+    hvl_raw = bytearray(HVLSong(n_channels=4, n_rows=4).to_bytes())
+    hvl_raw[15] = 99
+    with pytest.raises(FormatError):
+        HVLSong.from_bytes(bytes(hvl_raw))
+
+    # speed_multiplier property keeps sub.tick_hz synchronized
+    ms.speed_multiplier = 3
+    assert all(sub.tick_hz == pytest.approx(150.0) for sub in ms.subsongs)

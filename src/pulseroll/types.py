@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import copy as _copy
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, overload
+from typing import overload
 
 from ._validation import validate_bool, validate_float, validate_int, validate_optional_int
 from .effects import Effect
@@ -315,6 +316,8 @@ class OrderMatrix:
         if rows is None:
             self.append_order([0] * self._n_channels)
         else:
+            if len(rows) == 0:
+                raise ValueError("OrderMatrix must contain at least one order.")
             if transposes is not None and len(transposes) != len(rows):
                 raise ValueError(
                     f"transposes row count ({len(transposes)}) must match orders row count ({len(rows)})."
@@ -556,7 +559,7 @@ class Subsong:
         self.tick_hz: float = validate_float(tick_hz, min_value=0.001, name="tick_hz")
         if not speeds:
             raise ValueError("speeds must contain at least one tick count.")
-        self.speeds: list[int] = [validate_int(s, min_value=1, max_value=255, name="speed") for s in speeds]
+        self.speeds: list[int] = [validate_int(s, min_value=1, max_value=65535, name="speed") for s in speeds]
         self.start_order: int = validate_int(start_order, min_value=0, name="start_order")
         self.restart_order: int = validate_int(restart_order, min_value=0, name="restart_order")
         self.highlight_a: int = validate_int(highlight_a, min_value=0, max_value=255, name="highlight_a")
@@ -638,29 +641,5 @@ class Subsong:
                 yield ch, idx, bank[idx]
 
     def copy(self) -> Subsong:
-        """Return a deep copy of this subsong, preserving shared track pools when enabled."""
-        if self.shared_track_pool:
-            copied_pool = {idx: tr.copy() for idx, tr in self.tracks[0].items()}
-            copied_tracks: list[dict[int, Track]] = [copied_pool for _ in range(self.n_channels)]
-        else:
-            copied_tracks = [{idx: tr.copy() for idx, tr in bank.items()} for bank in self.tracks]
-        extra: dict[str, Any] = {}
-        return Subsong(
-            self.n_channels,
-            n_rows=self.n_rows,
-            name=self.name,
-            comment=self.comment,
-            orders=self.orders.copy(),
-            tracks=copied_tracks,
-            shared_track_pool=self.shared_track_pool,
-            effect_columns=list(self.effect_columns),
-            tick_hz=self.tick_hz,
-            speeds=list(self.speeds),
-            start_order=self.start_order,
-            restart_order=self.restart_order,
-            highlight_a=self.highlight_a,
-            highlight_b=self.highlight_b,
-            channel_names=list(self.channel_names),
-            channel_enabled=list(self.channel_enabled),
-            **extra,
-        )
+        """Return a deep copy of this subsong, preserving subclass fields and shared track pools."""
+        return _copy.deepcopy(self)

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import BinaryIO
 
 from ..._binary import RawBlock
-from ..._validation import SPECIAL_NOTES, validate_note
+from ..._validation import validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -33,7 +33,7 @@ class FurnaceSong(Song):
     ALLOW_MISSING_EFFECT_PARAM = True
     MIN_SEMITONE = -60   # C--5
     MAX_SEMITONE = 119   # B-9
-    ALLOWED_SPECIAL_NOTES = SPECIAL_NOTES
+    ALLOWED_SPECIAL_NOTES = frozenset({"off", "release", "macro_release"})
     MIN_VOLUME = 0
     MAX_VOLUME = 255
     GLOBAL_EFFECT_CODES = FURNACE_GLOBAL_EFFECTS
@@ -59,23 +59,27 @@ class FurnaceSong(Song):
         compressed: bool = True,
     ) -> None:
         chip_list = list(chips) if chips is not None else [FurnaceChip(chip_id=0x06, channels=5)]
-        n_channels = sum(c.channels for c in chip_list)
+        n_channels = validate_int(sum(c.channels for c in chip_list), min_value=1, max_value=255, name="n_channels")
+        rows = validate_int(n_rows, min_value=1, max_value=256, name="n_rows")
+        spd_list = list(speeds)
+        if not (1 <= len(spd_list) <= 16):
+            raise ValueError(f"Furnace speed pattern length must be 1..16, got {len(spd_list)}.")
         super().__init__(
             n_channels=n_channels,
-            n_rows=n_rows,
+            n_rows=rows,
             title=title,
             author=author,
             system=system,
             tracker="Furnace",
             tick_hz=tick_hz,
-            speeds=speeds,
+            speeds=spd_list,
         )
         self.subsongs = [
             FurnaceSubsong(
                 n_channels,
-                n_rows=n_rows,
+                n_rows=rows,
                 tick_hz=tick_hz,
-                speeds=list(speeds),
+                speeds=spd_list,
             )
         ]
         self.format_version: int = CANONICAL_FUR_VERSION
@@ -103,23 +107,48 @@ class FurnaceSong(Song):
     def add_subsong(self, name: str = "") -> int:
         if not isinstance(name, str):
             raise TypeError(f"Expected str for subsong name, got {type(name).__name__}.")
+        if len(self.subsongs) >= 256:
+            raise ValueError("Furnace supports at most 256 subsongs.")
         base = self.subsong
-        new_sub = FurnaceSubsong(
-            base.n_channels,
-            n_rows=base.n_rows,
-            name=name,
-            tick_hz=base.tick_hz,
-            speeds=list(base.speeds),
-            effect_columns=list(base.effect_columns),
-        )
+        if isinstance(base, FurnaceSubsong):
+            new_sub = FurnaceSubsong(
+                base.n_channels,
+                n_rows=base.n_rows,
+                name=name,
+                tick_hz=base.tick_hz,
+                speeds=list(base.speeds),
+                effect_columns=list(base.effect_columns),
+                highlight_a=base.highlight_a,
+                highlight_b=base.highlight_b,
+                channel_names=list(base.channel_names),
+                channel_enabled=list(base.channel_enabled),
+                arp_len=base.arp_len,
+                effect_divider=base.effect_divider,
+                virtual_tempo_num=base.virtual_tempo_num,
+                virtual_tempo_den=base.virtual_tempo_den,
+                channel_collapsed=list(base.channel_collapsed),
+                channel_short_names=list(base.channel_short_names),
+                channel_colors=list(base.channel_colors),
+            )
+        else:
+            new_sub = FurnaceSubsong(
+                base.n_channels,
+                n_rows=base.n_rows,
+                name=name,
+                tick_hz=base.tick_hz,
+                speeds=list(base.speeds),
+                effect_columns=list(base.effect_columns),
+            )
         self.subsongs.append(new_sub)
         return len(self.subsongs) - 1
 
     def _validate_note_value(self, note: object) -> str:
         if isinstance(note, str) and note.startswith("FREQ:"):
-            raw_val = int(note[5:])
-            if 0 <= raw_val <= 0xFFFFFFFF:
-                return note
+            digits = note[5:]
+            if digits and digits.isascii() and digits.isdigit():
+                raw_val = int(digits)
+                if 0 <= raw_val <= 0xFFFFFFFF:
+                    return f"FREQ:{raw_val}"
             raise ValueError(f"Invalid raw frequency note {note!r}.")
         return validate_note(
             note,
@@ -128,6 +157,18 @@ class FurnaceSong(Song):
             allowed_special=self.ALLOWED_SPECIAL_NOTES,
             allow_empty=True,
         )
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        fx = super()._coerce_effect(effect)
+        if fx is None:
+            return None
+        if fx.code == "..":
+            if fx.param is None:
+                raise ValueError("Furnace effect '....' is empty; pass None to clear.")
+            return fx
+        if len(fx.code) != 2 or not all(ch in "0123456789ABCDEF" for ch in fx.code):
+            raise ValueError(f"Furnace effect code must be 2 hex digits or '..', got {fx.code!r}.")
+        return fx
 
     def decode_effect(self, effect: Effect | str) -> EffectInfo:
         fx = self._coerce_effect(effect)

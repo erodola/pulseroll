@@ -165,3 +165,156 @@ def test_ftm_damaged_header_and_edit_validation() -> None:
         song.set_note(0, 0, 0, "C-8")
     with pytest.raises(TypeError):
         song.set_volume(0, 0, 0, False)  # type: ignore[arg-type]
+
+
+def test_audit_regressions_ftm_dpcm_effects_pal_grooves_and_security() -> None:
+    import struct
+    from pulseroll import FormatError, TruncatedDataError, as_pcm
+    from pulseroll._binary import BinaryWriter, RawBlock
+    from pulseroll.formats.famitracker import (
+        EXP_FDS,
+        EXP_N163,
+        EXP_S5B,
+        EXP_VRC7,
+        FTM_INST_HOLD,
+        FTMSubsong,
+        canonical_channel_ids,
+    )
+    from pulseroll.formats.famitracker.effects import FTM_EFFECT_ID_TO_CODE, effect_code_to_id
+
+    # 1. Reading sample.data must NOT wipe DPCM bytes on subsequent to_bytes()!
+    s = FTMSong(n_rows=8)
+    s.samples = [FTMDPCMSample(index=0, name="Kick", raw_payload=b"\xff\x00\xaa\x55")]
+    loaded = load_song_from_bytes(s.to_bytes())
+    assert isinstance(loaded, FTMSong)
+    _ = loaded.samples[0].data  # read-only access
+    reloaded = load_song_from_bytes(loaded.to_bytes())
+    assert isinstance(reloaded, FTMSong)
+    assert reloaded.samples[0].raw_pending_bytes() == b"\xff\x00\xaa\x55"
+
+    # User-created data= DPCM sample encodes non-empty 1-bit DPCM bytes
+    s_pcm = FTMSong(n_rows=8)
+    s_pcm.samples = [FTMDPCMSample(index=0, name="Synth", data=as_pcm([0, 64, 120, 64, 0, -64, -120, -64], 1))]
+    rt_pcm = load_song_from_bytes(s_pcm.to_bytes())
+    assert isinstance(rt_pcm, FTMSong)
+    assert len(rt_pcm.samples[0].raw_pending_bytes() or b"") == 1
+
+    # 2. Exact FamiTracker / 0CC / Dn effect IDs + chip-dispatched encoding
+    assert FTM_EFFECT_ID_TO_CODE[10] == "0"
+    assert FTM_EFFECT_ID_TO_CODE[11] == "4"
+    assert FTM_EFFECT_ID_TO_CODE[13] == "P"
+    assert FTM_EFFECT_ID_TO_CODE[14] == "G"
+    assert FTM_EFFECT_ID_TO_CODE[18] == "V"
+    assert FTM_EFFECT_ID_TO_CODE[22] == "A"
+    assert FTM_EFFECT_ID_TO_CODE[23] == "S"
+    assert FTM_EFFECT_ID_TO_CODE[37] == "O"
+    assert effect_code_to_id("H", channel_id=0) == 8
+    assert effect_code_to_id("H", channel_id=19) == 26   # FDS mod depth
+    assert effect_code_to_id("H", channel_id=26) == 30   # S5B env type
+    assert effect_code_to_id("H", channel_id=20) == 34   # VRC7 port
+    assert effect_code_to_id("Z", channel_id=11) == 39   # N163 wave buffer
+
+    # 3. Canonical channel_ids & channel_names for expansion chips
+    s_fds = FTMSong(expansion=EXP_FDS)
+    assert s_fds.channel_ids == [0, 1, 2, 3, 4, 19]
+    assert s_fds.subsong.channel_names[-1] == "FDS"
+    assert canonical_channel_ids(EXP_VRC7)[-1] == 25
+    assert canonical_channel_ids(EXP_S5B)[-3:] == [26, 27, 28]
+    s_n163 = FTMSong(expansion=EXP_N163, n163_channels=0)
+    assert s_n163.n163_channels == 1 and s_n163.n_channels == 6
+
+    # 4. PAL timing (125 BPM base) & tempo=0
+    pal = FTMSong(n_rows=8, machine=1, tempo=125, speed=6)
+    assert pal.get_duration() == pytest.approx(8 * 6 / 50.0)
+    pal_t0 = FTMSong(n_rows=8, machine=1, tempo=0, speed=6)
+    assert pal_t0.get_duration() == pytest.approx(8 * 6 / 50.0)
+
+    # 5. Groove 0 (speed=0 with use_groove=True) & undefined Oxx is a no-op
+    g_song = FTMSong(n_rows=4, speed=3)
+    g_song.grooves = {0: [4, 2]}
+    assert isinstance(g_song.subsong, FTMSubsong)
+    g_song.subsong.speed = 0
+    g_song.subsong.use_groove = True
+    g_rt = load_song_from_bytes(g_song.to_bytes())
+    assert isinstance(g_rt, FTMSong)
+    assert [r.ticks for r in g_rt.iter_playback_rows()] == [4, 2, 4, 2]
+
+    g_undef = FTMSong(n_rows=4, speed=3)
+    g_undef.grooves = {2: [5, 5]}
+    g_undef.set_effect(0, 1, 0, "O00")  # Groove 0 undefined -> stays speed 3
+    assert [r.ticks for r in g_undef.iter_playback_rows()] == [3, 3, 3, 3]
+
+    # 6. 0CC/Dn instrument hold (FTM_INST_HOLD = 0x41) + sparse remove_unused_instruments
+    h_song = FTMSong(n_rows=8)
+    h_song.instruments = [FTMInstrument(index=5, name="Sparse")]
+    h_song.set_note(0, 0, 0, "C-4", instrument=5)
+    h_song.set_note(0, 1, 0, "D-4", instrument=FTM_INST_HOLD)
+    assert h_song.get_used_instruments() == [5]
+    h_rt = load_song_from_bytes(h_song.to_bytes())
+    assert h_rt.get_cell(0, 1, 0).instrument == FTM_INST_HOLD
+    remap = h_song.remove_unused_instruments()
+    assert remap == {5: 0}
+    assert h_song.instruments[0].index == 0
+    assert h_song.get_cell(0, 0, 0).instrument == 0
+    assert h_song.get_cell(0, 1, 0).instrument == FTM_INST_HOLD
+
+    # 7. FTMSubsong.copy(), unknown_blocks in diff(), and clear_cell() round-trip diff
+    assert isinstance(h_song.subsong.copy(), FTMSubsong)
+    h_song.clear_cell(0, 0, 0)
+    h_song.clear_cell(0, 1, 0)
+    assert h_song.diff(load_song_from_bytes(h_song.to_bytes())) == []
+
+    u1 = FTMSong(n_rows=4)
+    u2 = u1.copy()
+    u1.unknown_blocks = [(b"DETUNETABLES", 1, RawBlock.capture(b"DETUNETABLES", b"\x00"))]
+    assert len(u1.diff(u2)) == 1
+
+    # 8. Edit-time invalid effect rejected & truncated END marker raises TruncatedDataError
+    with pytest.raises(ValueError):
+        h_song.set_effect(0, 0, 0, "U99")
+    valid_bytes = FTMSong(n_rows=4).to_bytes()
+    with pytest.raises(TruncatedDataError):
+        FTMSong.from_bytes(valid_bytes[:-3])
+    with pytest.raises(TruncatedDataError):
+        FTMSong.from_bytes(valid_bytes[:-1])
+
+    # 9. Malformed FRAMES speed > 255 & INST_N163 OOM bomb raise FormatError (never raw ValueError/MemoryError)
+    bad_frames = bytearray(valid_bytes)
+    f_pos = bad_frames.index(b"FRAMES\x00")
+    struct.pack_into("<I", bad_frames, f_pos + 24 + 4, 300)  # speed = 300
+    with pytest.raises(FormatError):
+        FTMSong.from_bytes(bytes(bad_frames))
+
+    # Crafted INST_N163 with wsize=0 and wcount=0xFFFFFFFF
+    bw = BinaryWriter()
+    bw.write_bytes(b"FamiTracker Module")
+    bw.write_u32le(0x0440)
+    # PARAMS v6
+    pw = BinaryWriter()
+    pw.write_u8(EXP_N163)
+    pw.write_u32le(6)
+    for v in (0, 0, 1, 4, 16, 1, 32):
+        pw.write_u32le(v)
+    pp = pw.to_bytes()
+    bw.write_bytes(b"PARAMS".ljust(16, b"\x00"))
+    bw.write_u32le(6)
+    bw.write_u32le(len(pp))
+    bw.write_bytes(pp)
+    # INSTRUMENTS with malicious N163
+    iw = BinaryWriter()
+    iw.write_u32le(1)
+    iw.write_u32le(0)
+    iw.write_u8(5)  # INST_N163
+    iw.write_u32le(0)
+    iw.write_u32le(0)  # wsize = 0
+    iw.write_u32le(0)  # wpos = 0
+    iw.write_u32le(0xFFFFFFFF)  # wcount = 4B
+    iw.write_u32le(0)
+    ip = iw.to_bytes()
+    bw.write_bytes(b"INSTRUMENTS".ljust(16, b"\x00"))
+    bw.write_u32le(6)
+    bw.write_u32le(len(ip))
+    bw.write_bytes(ip)
+    bw.write_bytes(b"END")
+    with pytest.raises(FormatError):
+        FTMSong.from_bytes(bw.to_bytes())

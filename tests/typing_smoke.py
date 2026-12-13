@@ -19,7 +19,12 @@ from pulseroll import (
     EffectView,
     EventKind,
     FMFeature,
+    FTMBookmark,
+    FTMDPCMSample,
+    FTMInstrument,
+    FTMSequence,
     FTMSong,
+    FTMSubsong,
     FormatError,
     FurnaceChip,
     FurnaceInstrument,
@@ -96,15 +101,20 @@ def check_core_types() -> None:
     assert_type(fur.copy(), FurnaceSong)
 
     ftm = assert_type(FTMSong(), FTMSong)
+    ftm.instruments = [assert_type(FTMInstrument(index=0, name="Pulse"), FTMInstrument)]
+    ftm.sequences = [assert_type(FTMSequence(index=0, seq_type=0, data=[15]), FTMSequence)]
+    ftm.samples = [assert_type(FTMDPCMSample(index=0, name="Kick", raw_payload=b"\xaa"), FTMDPCMSample)]
+    ftm.bookmarks = [assert_type(FTMBookmark(name="Start"), FTMBookmark)]
     ftm.set_note(0, 0, 0, "C-4", instrument=0)
     assert_type(ftm.to_bytes(), bytes)
     assert_type(ftm.copy(), FTMSong)
+    assert isinstance(ftm.subsong, FTMSubsong)
 
     ahx = assert_type(AHXSong(), AHXSong)
+    ahx.instruments = [assert_type(AHXInstrument(name="Saw", plist=[PListEntry(note=1, waveform=2)]), AHXInstrument)]
     assert_type(ahx.to_bytes(), bytes)
     hvl = assert_type(HVLSong(n_channels=8), HVLSong)
     assert_type(hvl.to_bytes(), bytes)
-    _ = (AHXInstrument, PListEntry)
     _ = (
         CellView,
         EffectInfo,

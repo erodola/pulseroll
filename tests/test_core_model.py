@@ -255,3 +255,67 @@ def test_multi_subsong_transpose_cleanup_and_shared_pool() -> None:
     roundtripped = pickle.loads(pickle.dumps(song))
     assert roundtripped.get_cell(0, 0, 0, subsong=0).note == "C-5"
     assert roundtripped.get_cell(0, 1, 1, subsong=1).note == "D-4"
+
+
+def test_audit_regressions_core_model_atomicity_and_invariants() -> None:
+    from pulseroll import CellView, OrderMatrix, parse_effect_text
+
+    # parse_effect_text rejects signed/spaced hex params and whitespace inside multi-char codes
+    for bad in ("F+5", "F 5", "0 12"):
+        with pytest.raises(ValueError):
+            parse_effect_text(bad, code_width=2 if bad == "0 12" else 1)
+
+    # CellView.get_effect validates column like Cell.get_effect
+    cv = CellView(0, 0, 0, 0, "C-4", 0, None, (Effect("F", 6),))
+    with pytest.raises(TypeError):
+        cv.get_effect(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        cv.get_effect(-1)
+
+    # OrderMatrix rejects empty rows
+    with pytest.raises(ValueError, match="at least one order"):
+        OrderMatrix(4, rows=[])
+
+    # set_note atomicity: failed effect leaves note/instrument/volume untouched
+    s = _DummySong(n_channels=2, n_rows=8)
+    s.set_effect(0, 0, 0, "F06")
+    with pytest.raises(ValueError, match="global effect"):
+        s.set_note(0, 0, 0, "C-4", instrument=0, effect="401")
+    assert s.get_cell(0, 0, 0).note == ""
+    assert s.get_cell(0, 0, 0).instrument is None
+
+    # set_effect(if_occupied="free_channel") skips shorter tracks
+    s2 = _DummySong(n_channels=3, n_rows=8)
+    s2.subsong.set_track(0, 0, Track(16))
+    s2.subsong.set_track(1, 0, Track(4))
+    s2.subsong.set_track(2, 0, Track(16))
+    s2.set_effect(0, 10, 0, "F06")
+    assert s2.set_effect(0, 10, 0, "401", if_occupied="free_channel") == (2, 0)
+
+    # get_used_instruments(scope="order", order="first_use") scans chronologically (row, ch)
+    s3 = _DummySong(n_channels=2, n_rows=8)
+    s3.set_note(0, 0, 1, "C-4", instrument=5)
+    s3.set_note(0, 4, 0, "E-4", instrument=2)
+    assert s3.get_used_instruments(scope="order", order="first_use") == [5, 2]
+
+    # remove_unused_instruments preserves out-of-range orphan instrument references
+    s4 = _DummySong(n_channels=2, n_rows=8)
+    s4.instruments = ["i0", "i1"]
+    s4.set_note(0, 0, 0, "C-4", instrument=0)
+    s4.set_note(0, 1, 0, "D-4", instrument=5)
+    s4.remove_unused_instruments()
+    assert s4.get_cell(0, 1, 0).instrument == 5
+
+    # remove_subsong(0) keeps active subsong pointing at the same subsong
+    s5 = _DummySong(n_channels=2, n_rows=4)
+    s5.add_subsong("B")
+    s5.add_subsong("C")
+    s5.select_subsong(1)
+    assert s5.subsong.name == "B"
+    s5.remove_subsong(0)
+    assert s5.current_subsong == 0
+    assert s5.subsong.name == "B"
+
+    # transpose(0, subsong=999) validates arguments before returning early
+    with pytest.raises(ValueError):
+        s5.transpose(0, subsong=999)

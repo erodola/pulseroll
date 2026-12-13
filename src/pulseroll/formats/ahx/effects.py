@@ -60,10 +60,18 @@ def extract_ahx_timing_events(
     *,
     track_length: int,
     current_order: int,
+    pos_jump_hi_state: list[int] | None = None,
 ) -> list[TimingEvent]:
-    """Translate AHX/HivelyTracker row effects into canonical :class:`TimingEvent` objects."""
+    """Translate AHX/HivelyTracker row effects into canonical :class:`TimingEvent` objects.
+
+    When ``pos_jump_hi_state`` (a 1-element list ``[hi]``) is supplied, ``0xx``
+    hundreds-digit values persist across rows within an order until consumed by
+    a ``Bxx`` or ``Dxx`` pattern break.
+    """
     events: list[TimingEvent] = []
-    pos_jump_hi = 0
+    pos_jump_hi = pos_jump_hi_state[0] if pos_jump_hi_state is not None else 0
+    pattern_break_triggered = False
+
     for fx in effects:
         code = fx.code
         val = 0 if fx.param is None else fx.param
@@ -73,6 +81,9 @@ def extract_ahx_timing_events(
                 pos_jump_hi = lo
         elif code == "B":
             target = pos_jump_hi * 100 + _bcd(val)
+            pattern_break_triggered = True
+            # Later Bxx replaces earlier Dxx/Bxx on the same row.
+            events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
             if target <= current_order:
                 events.append(TimingEvent(EventKind.HALT))
             else:
@@ -81,10 +92,16 @@ def extract_ahx_timing_events(
             row_target = _bcd(val)
             if row_target > track_length:
                 row_target = 0
+            pattern_break_triggered = True
+            # Dxx overwrites any earlier Bxx jump target with (current_order + 1).
+            events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=row_target))
         elif code == "F":
             if val == 0:
                 events.append(TimingEvent(EventKind.HALT, arg=1))
             else:
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=-1))
+
+    if pos_jump_hi_state is not None:
+        pos_jump_hi_state[0] = 0 if pattern_break_triggered else pos_jump_hi
     return events
