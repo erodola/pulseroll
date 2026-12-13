@@ -422,6 +422,10 @@ def peek_zlib_prefix(
     if not data:
         return None
     view = memoryview(data)
+    if not view.c_contiguous:
+        view = memoryview(view.tobytes())
+    if view.format != "B" or view.ndim != 1:
+        view = view.cast("B")
     chunk = view[: min(len(view), _MAX_ZLIB_PEEK_INPUT_BYTES)]
     decompressor = zlib.decompressobj(wbits)
     try:

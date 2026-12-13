@@ -27,12 +27,13 @@ Every cell accessor uses the same `(order_idx, row, channel)` coordinate order, 
 from pulseroll import FurnaceSong
 
 song = FurnaceSong(n_rows=64, title="Example", author="Composer")
+song.subsong.effect_columns[0] = 2
 song.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="0481")
 song.set_effect(0, 0, 0, "0A0F", column=1)
 
 # Inspect read-only views
 view = song.view()
-cell = song.get_cell_view(0, 0, 0)
+cell = song.get_cell(0, 0, 0)
 print(cell.note, cell.instrument, cell.effects)
 
 # Transpose pitch notes atomically across a channel/order slice

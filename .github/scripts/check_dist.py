@@ -65,12 +65,34 @@ def main() -> None:
     if not wheel.name.startswith(f"pulseroll-{version}-") or sdist.name != f"pulseroll-{version}.tar.gz":
         sys.exit(f"check_dist: {wheel.name} and {sdist.name} are not both version {version} (pyproject.toml)")
     with zipfile.ZipFile(wheel) as zf:
-        if "pulseroll/py.typed" not in zf.namelist():
+        wheel_names = zf.namelist()
+        if "pulseroll/py.typed" not in wheel_names:
             sys.exit(f"check_dist: {wheel.name} has no pulseroll/py.typed")
+        license_in_wheel = any(
+            n.endswith("/LICENSE") and f"pulseroll-{version}.dist-info/" in n for n in wheel_names
+        )
+        if not license_in_wheel:
+            sys.exit(f"check_dist: {wheel.name} has no LICENSE in dist-info")
+        meta_path = f"pulseroll-{version}.dist-info/METADATA"
+        if meta_path not in wheel_names:
+            sys.exit(f"check_dist: {wheel.name} has no {meta_path}")
+        meta_text = zf.read(meta_path).decode("utf-8")
+        mandatory_deps = [
+            line
+            for line in meta_text.splitlines()
+            if line.startswith("Requires-Dist:") and "; extra ==" not in line
+        ]
+        if mandatory_deps:
+            sys.exit(
+                f"check_dist: {wheel.name} declares mandatory runtime dependencies: {mandatory_deps}"
+            )
     with tarfile.open(sdist) as tf:
-        if f"pulseroll-{version}/src/pulseroll/py.typed" not in tf.getnames():
+        sdist_names = tf.getnames()
+        if f"pulseroll-{version}/src/pulseroll/py.typed" not in sdist_names:
             sys.exit(f"check_dist: {sdist.name} has no src/pulseroll/py.typed")
-    print(f"py.typed is in {wheel.name} and {sdist.name}")
+        if f"pulseroll-{version}/LICENSE" not in sdist_names:
+            sys.exit(f"check_dist: {sdist.name} has no LICENSE")
+    print(f"py.typed, LICENSE, and zero mandatory deps verified in {wheel.name} and {sdist.name}")
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         env_dir = Path(tmp) / "venv"

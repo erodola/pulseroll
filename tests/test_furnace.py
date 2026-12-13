@@ -90,13 +90,18 @@ def _build_rich_furnace_song(*, compressed: bool = True) -> FurnaceSong:
         type=3,
         c64=C64Feature(flags1=0x04, flags2=0x01, attack=1, decay=4, sustain=10, release=3, duty=1024, cutoff_res=0x5100, extra_byte=0x10),
         gb=GBFeature(env_vol=12, env_dir=0, env_len=2, sound_len=64, flags=0x02, hw_seq=[GBHwSeqEntry(2, 4, 0)]),
-        sample_map=SampleMapFeature(init_sample=0, flags=0x03, wave_len=32, sample_map=[(60, 0), (61, 0)]),
+        sample_map=SampleMapFeature(
+            init_sample=0,
+            flags=0x03,
+            wave_len=32,
+            sample_map=[(60, 0), (61, 0)] + [(0, 0xFFFF)] * 118,
+        ),
         opl_drums=OPLDrumsFeature(fixed_freq=1, kick_freq=0x0520, snare_hat_freq=0x0550, tom_top_freq=0x01C0),
         snes=SNESFeature(attack_decay=0xAF, sustain_release=0xE0, flags=0x10, gain=0x7F, decay2_sustain_mode=0x20),
         n163=N163Feature(wave=0, wave_pos=0, wave_len=32, wave_mode=1, has_extra=True, per_ch_pos_len=True, ch_wave_pos=(0,) * 8, ch_wave_len=(32,) * 8),
         fds=FDSFeature(mod_speed=200, mod_depth=12, init_mod_table=1, mod_table=[0, 1, 2, -1] * 8),
         wave_synth=WaveSynthFeature(wave1=0, wave2=0, rate_divider=2, effect=1, enabled=1, is_global=0, speed=4, param1=1, param2=2, param3=3, param4=4),
-        nes_dpcm=NESFeature(use_sample_map=1, dpcm_map=[(15, 64), (12, 32)]),
+        nes_dpcm=NESFeature(use_sample_map=1, dpcm_map=[(15, 64), (12, 32)] + [(0, 0)] * 118),
     )
     song.instruments = [fm_inst, chip_inst]
     song.wavetables = [FurnaceWavetable(name="Tri", width=4, max_val=15, data=[0, 7, 15, 7])]
@@ -155,14 +160,14 @@ def test_furnace_timing_and_effect_decoder() -> None:
     song = FurnaceSong(n_rows=8, tick_hz=60.0, speeds=(6,))
     song.grooves = [[3, 5]]
     # Row 0: speed 6 (0.1s), Row 1: switch to groove 0 -> ticks 3 (0.05s),
-    # Row 2: ticks 5 (0.0833s), Row 3: F078 (120 BPM = 48 Hz), ticks 3 (3/48s), FF00 halt!
+    # Row 2: ticks 5 (0.0833s), Row 3: F078 (120 BPM = 48 Hz), ticks 3 (3/48s), Row 4: FF00 halt (0 ticks)!
     song.set_effect(0, 1, 0, "0900")
     song.set_effect(0, 3, 0, "F078")
-    song.set_effect(0, 3, 1, "FF00")
+    song.set_effect(0, 4, 1, "FF00")
 
     rows = list(song.iter_playback_rows())
-    assert len(rows) == 4
-    assert [r.ticks for r in rows] == [6, 3, 5, 3]
+    assert len(rows) == 5
+    assert [r.ticks for r in rows] == [6, 3, 5, 3, 0]
     expected = (6 + 3 + 5) / 60.0 + 3 / 48.0
     assert song.get_duration() == pytest.approx(expected)
 

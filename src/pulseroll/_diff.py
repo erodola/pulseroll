@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import math
 from typing import TYPE_CHECKING, Any
 
 from ._validation import validate_bool, validate_optional_int
@@ -35,7 +36,14 @@ class _DiffLimitReached(Exception):
     pass
 
 
-_MISSING: Any = object()
+class _MissingSentinel:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<missing>"
+
+
+_MISSING: Any = _MissingSentinel()
 
 
 def _public_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
@@ -53,6 +61,10 @@ def _public_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, An
             if not name.startswith("_") and name not in skip and name not in fields:
                 if hasattr(obj, name):
                     fields[name] = getattr(obj, name)
+    for cls in type(obj).__mro__:
+        for prop_name in getattr(cls, "_DIFF_PROPERTIES", ()):
+            if prop_name not in skip and prop_name not in fields and hasattr(obj, prop_name):
+                fields[prop_name] = getattr(obj, prop_name)
     return fields
 
 
@@ -95,11 +107,20 @@ class _DiffCollector:
         if a is b:
             return
         if a is _MISSING or b is _MISSING:
-            self.add(section, index, field, None if a is _MISSING else a, None if b is _MISSING else b)
+            self.add(section, index, field, a, b)
+            return
+        if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
             return
         if isinstance(a, SampleBuffer) and isinstance(b, SampleBuffer):
             prefix = "" if field == section else field
-            self.compare_fields(section, index, _public_fields(a), _public_fields(b), prefix=prefix)
+            fa = _public_fields(a)
+            fb = _public_fields(b)
+            # Include property-backed width/declared_length if defined on subclasses
+            if hasattr(a, "declared_length"):
+                fa["declared_length"] = a.declared_length
+            if hasattr(b, "declared_length"):
+                fb["declared_length"] = b.declared_length
+            self.compare_fields(section, index, fa, fb, prefix=prefix)
             if self.buffers:
                 pa, pb = a._pending, b._pending
                 if pa is not None and pb is not None and pa[1] is pb[1]:
@@ -110,7 +131,11 @@ class _DiffCollector:
             return
         if isinstance(a, Wavetable) and isinstance(b, Wavetable):
             prefix = "" if field == section else field
-            self.compare_fields(section, index, _public_fields(a), _public_fields(b), prefix=prefix)
+            fa = _public_fields(a)
+            fb = _public_fields(b)
+            fa["width"] = a.width
+            fb["width"] = b.width
+            self.compare_fields(section, index, fa, fb, prefix=prefix)
             if self.buffers:
                 wa, wb = a._pending, b._pending
                 if wa is not None and wb is not None and wa[1] is wb[1]:

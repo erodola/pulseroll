@@ -42,6 +42,27 @@ FURNACE_EFFECT_NAMES: dict[str, str] = {
     "0D": "break_to_next_order",
     "0F": "set_speed",
     "80": "panning_fine",
+    "81": "panning_left",
+    "82": "panning_right",
+    "88": "panning_rear_left",
+    "89": "panning_rear_right",
+    "8A": "surround_panning",
+    "90": "set_sample_offset_high",
+    "91": "set_sample_offset_high",
+    "92": "set_sample_offset_high",
+    "93": "set_sample_offset_high",
+    "94": "set_sample_offset_high",
+    "95": "set_sample_offset_high",
+    "96": "set_sample_offset_high",
+    "97": "set_sample_offset_high",
+    "98": "set_sample_offset_high",
+    "99": "set_sample_offset_high",
+    "9A": "set_sample_offset_high",
+    "9B": "set_sample_offset_high",
+    "9C": "set_sample_offset_high",
+    "9D": "set_sample_offset_high",
+    "9E": "set_sample_offset_high",
+    "9F": "set_sample_offset_high",
     "C0": "set_tick_rate_hz",
     "C1": "set_tick_rate_hz",
     "C2": "set_tick_rate_hz",
@@ -52,11 +73,14 @@ FURNACE_EFFECT_NAMES: dict[str, str] = {
     "E3": "vibrato_shape",
     "E4": "vibrato_range",
     "E5": "set_pitch",
+    "E6": "quick_legato",
+    "E7": "macro_release",
     "EA": "legato",
     "EB": "sample_bank",
     "EC": "note_cut",
     "ED": "note_delay",
     "EE": "sync_signal",
+    "EF": "global_fine_pitch",
     "F0": "set_bpm",
     "F1": "single_tick_pitch_up",
     "F2": "single_tick_pitch_down",
@@ -98,11 +122,12 @@ def extract_timing_events(
     *,
     has_grooves: bool,
     speed_count: int,
+    seen_09: bool = False,
 ) -> list[TimingEvent]:
     """Translate Furnace row effects into canonical :class:`TimingEvent` objects."""
     events: list[TimingEvent] = []
     has_both_09_0f = (not has_grooves) and any(fx.code == "09" for fx in effects) and any(fx.code == "0F" for fx in effects)
-    two_slot = speed_count >= 2 or has_both_09_0f
+    two_slot = speed_count >= 2 or has_both_09_0f or ((not has_grooves) and seen_09)
     for fx in effects:
         code = fx.code
         val = 0 if fx.param is None else fx.param
@@ -121,7 +146,7 @@ def extract_timing_events(
         elif code == "0D":
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=val))
         elif code == "FF":
-            events.append(TimingEvent(EventKind.HALT))
+            events.append(TimingEvent(EventKind.HALT, arg=1))
         elif code == "F0":
             if val >= 1:
                 events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=val / 2.5))

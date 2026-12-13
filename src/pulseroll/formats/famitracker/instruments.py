@@ -83,7 +83,7 @@ class FTMDPCMSample(SampleBuffer):
 
     def encoded_dpcm_bytes(self) -> bytes:
         """Return lossless raw 1-bit DPCM bytes if unedited, or delta-encode ``self.data``."""
-        if self._raw_dpcm is not None:
+        if self._raw_dpcm is not None and not self._data_was_mutated():
             return self._raw_dpcm
         return encode_dpcm_1bit(self.data, initial_level=64)
 
@@ -104,7 +104,8 @@ class FTMInstrument:
     inst_type: int = INST_2A03
     # 2A03 / VRC6 / N163 / S5B macro sequence bindings: (enabled, seq_idx)
     sequences: list[tuple[bool, int]] = field(default_factory=lambda: [(False, 0)] * 5)
-    # 2A03 DPCM keymap: note (0..95) -> (sample_idx_1based, pitch_0_15, delta_i8)
+    # 2A03 DPCM keymap: note (0..95) -> (sample_idx_1based, pitch_and_loop, delta_i8)
+    # where pitch_and_loop packs pitch (0..15) in bits 0..3 and the DPCM loop flag in bit 7 (0x80).
     dpcm_keymap: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     # VRC7 FM patch
     vrc7_patch: int = 0

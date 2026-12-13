@@ -4,6 +4,28 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+Audit hardening release addressing binary compatibility, edit-time/save-time parity, timing accuracy, DoS bounds, non-circular golden binary tests, documentation snippets, and release packaging checks.
+
+### Fixed
+- **Core (`#26`)**:
+  - Detected in-place `SampleBuffer.data` mutations (`sample.data[i] = ...`, `.append(...)`) so cached raw payloads (`FTMDPCMSample._raw_dpcm`, `FurnaceSample._raw_payload`) are invalidated on save while read-only `.data`/`.to_floats()`/`.to_numpy()` keep lazy decoding and lossless pass-through intact; kept `Track.n_rows`, `Wavetable.width`, and `FurnaceSample.declared_length` live on container resize.
+  - Enforced edit-time validation parity in `Song.copy_track_from()`, `Subsong.set_track()`, `Subsong.ensure_track()`, `Song.set_cell()` (rejecting raw `str`/`bytes` for `effects`, honoring global-effect overwrite protection), `Song.set_effect(..., if_occupied="free_channel")` on immutable Track 0, `Song`/`Subsong` string/pool checks, `pcm.py` finiteness/typecode validation, and `peek_zlib_prefix()` byte slicing on non-byte memoryviews.
+  - Fixed `_diff.py` `<missing>` sentinel display and `NaN == NaN` comparison, `probe_file()` path preservation with `filename` hints, `Song.to_ascii()` column bar alignment, and `timing.py` `halt_stops_immediately=False`, dual-channel `LOOP_END`, single-order `BREAK_ROW` wrap, and bounded `SET_SPEED` slots.
+- **Furnace (`#27`)**:
+  - Fixed legacy `< 95` `PATR` header offset (always 8 bytes), preserved legacy `INFO` compatibility flags mapped to `CFLG` and `< 119` 32-bit chip flags, preserved trailing synthesis bytes when renaming legacy `< 127` `INST` blocks, normalized `< 58` `SMPL` `depth=0` to 16-bit PCM, fixed `FurnaceSample` DPCM (`depth=1`) and unsigned `'B'` 8-bit saving, preserved positional 3-slot `ADIR`/`ADI2` null entries, emitted spec-exact 120/180-entry `SM`/`NE` sample maps, and preserved `MA` macro header extension bytes.
+  - Enforced decode memory budget on `FLAG`/`GROV` pointer tables in `_load_inf2()` (eliminating pointer-aliasing DoS), capped `SNG2`/`GROV` counts on load, fixed compressed `.fur` probe verification when `info_ptr > 60`, rejected `NaN` floats on load/save, fixed dynamic `09xx`/`0Fxx` speed-slot tracking, made `FFxx` halt on tick 0, and added missing standard `FURNACE_EFFECT_NAMES`.
+  - Verified against upstream `tildearrow/furnace` (`fur.cpp`) and real v245/v251 modules that `PATN.channel` is unconditionally 1 byte (`u8`) across all versions and removed the unused `version >= 252` branch.
+- **FamiTracker / 0CC / Dn-FamiTracker (`#28`)**:
+  - Replaced fabricated 18-byte `DN_FTM_MAGIC` with support for both standard 18-byte `b"FamiTracker Module"` and Dn-FamiTracker 0.5.0+ 21-byte `b"Dn-FamiTracker Module"`, with canonical `0x0440` saves always emitting `b"FamiTracker Module"` and dialect (`ftm`/`0cc`/`dn`) detected from real blocks and filename hints.
+  - Preserved 0CC/Dn echo notes `^0`..`^3`, unknown effect IDs (`#XX`), and `EF_PORTAOFF` (`#07`) without mutation; fixed custom `engine_speed` tempo calculation (`tick_hz = 0.4 * tempo`), immediate `C00` halt, same-row `Bxx`+`Dyy` precedence, legacy/0.5.0 beta block versions (`PARAMS` v1/v2/v7–v9, `HEADER` v4, `FRAMES` v1/v2, `PATTERNS` v6, `SEQUENCES` v1/v2, `INST_FDS` v2, non-NUL `COMMENTS`), `DPCM SAMPLES` `sidx >= 64` raising `FormatError`, `FTMSubsong` speed/tempo/tick_hz/highlight synchronization, channel-aware noise vs pitch note validation, and top-level `FTM_INST_HOLD` export.
+- **AHX & HivelyTracker (`#29`)**:
+  - Enabled editing, `transpose()`, and `clear_channel_notes()` on real modules with non-empty Track 0 (`b6 & 0x80 == 0`), enforced `THX\x00` `speed_multiplier = 1` (auto-upgrading to `THX\x01` on save when v1 features are used), re-validated all header/instrument/PList fields on save (`FormatError`, never bitmasking or raw `TypeError`), enforced `name_ptr >= min_offset` and payload length bounds in probes/loader, aligned AHX (`63`) vs HVL (`64`) instrument limits, fixed same-row `Dyy`+`Bxx`, `F00`+`F06`, multi-subsong `get_used_instruments(scope="order")`, HVL raw `Effect("0", 0)` normalization, and load warnings.
+- **Testing, Docs & CI (`#30`, `#31`)**:
+  - Added 15 non-circular spec-verified golden binary fixtures under `tests/fixtures/` (`tests/test_golden_fixtures.py`), hardened `tests/test_local_corpus.py` (strict probe accounting + `hvl2wav` saved-file & edited-file oracle checks), expanded fuzzing with surviving-load re-serialization and DoS regressions (`tests/test_fuzz_truncation.py`), and fixed `benchmarks/scan.py` `--limit`, empty-args exit code, and median `total_ms`.
+  - Fixed `docs/usage.md` quickstart, added automated `tests/test_doc_snippets.py` for `README.md` and `docs/usage.md`, added release-tag match and full `pytest` verification to `.github/workflows/publish.yml`, and verified `LICENSE` presence + zero mandatory `Requires-Dist` in `.github/scripts/check_dist.py`.
+
 ## [0.3.0] - 2026-12-13
 
 First public PyPI release covering milestones `v0.1.0` (core + Furnace), `v0.2.0` (FamiTracker / 0CC / Dn-FamiTracker), and `v0.3.0` (AHX / HivelyTracker).
