@@ -65,12 +65,13 @@ def extract_ahx_timing_events(
     """Translate AHX/HivelyTracker row effects into canonical :class:`TimingEvent` objects.
 
     When ``pos_jump_hi_state`` (a 1-element list ``[hi]``) is supplied, ``0xx``
-    hundreds-digit values persist across rows within an order until consumed by
-    a ``Bxx`` or ``Dxx`` pattern break.
+    hundreds-digit values persist across rows within an order until consumed by a
+    ``Bxx`` or ``Dxx`` pattern break or natural order advance.
     """
     events: list[TimingEvent] = []
     pos_jump_hi = pos_jump_hi_state[0] if pos_jump_hi_state is not None else 0
     pattern_break_triggered = False
+    pos_jump_note: int | None = None
 
     for fx in effects:
         code = fx.code
@@ -82,16 +83,19 @@ def extract_ahx_timing_events(
         elif code == "B":
             target = pos_jump_hi * 100 + _bcd(val)
             pattern_break_triggered = True
-            # Later Bxx replaces earlier Dxx/Bxx on the same row.
+            # Later Bxx replaces earlier jump target while preserving any earlier Dyy row target (ht_PosJumpNote).
             events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
             if target <= current_order:
                 events.append(TimingEvent(EventKind.HALT))
             else:
                 events.append(TimingEvent(EventKind.JUMP_ORDER, arg=target))
+                if pos_jump_note is not None:
+                    events.append(TimingEvent(EventKind.BREAK_ROW, arg=pos_jump_note))
         elif code == "D":
             row_target = _bcd(val)
             if row_target > track_length:
                 row_target = 0
+            pos_jump_note = row_target
             pattern_break_triggered = True
             # Dxx overwrites any earlier Bxx jump target with (current_order + 1).
             events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
@@ -100,6 +104,8 @@ def extract_ahx_timing_events(
             if val == 0:
                 events.append(TimingEvent(EventKind.HALT, arg=1))
             else:
+                # A later non-zero Fxx on the same row overrides an earlier F00 halt-before-ticks.
+                events = [e for e in events if not (e.kind == EventKind.HALT and e.arg == 1)]
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=-1))
 
     if pos_jump_hi_state is not None:

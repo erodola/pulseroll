@@ -156,7 +156,12 @@ def probe_file(
     """Inspect a module file or binary stream without performing a full load."""
     data = _io.peek(source)
     name = _detection_name(source, filename)
-    display = _io.stream_name(source, filename) if _io.is_reader(source) else name
+    if _io.is_reader(source):
+        display = _io.stream_name(source, filename)
+    elif isinstance(source, (str, bytes, os.PathLike)):
+        display = os.fsdecode(source)
+    else:
+        display = name
     return _probe_data(display, data, name)
 
 

@@ -132,6 +132,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
     visit_idx = 0
     jumped = False
     consecutive_empty = 0
+    pending_halt = False
 
     loop_start: dict[int, int] = {}
     loop_count: dict[int, int] = {}
@@ -192,6 +193,8 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
                         groove_step = 0
                     else:
                         slot = ev.arg2
+                        if slot >= 256:
+                            raise ValueError(f"TimingEvent SET_SPEED slot {slot} exceeds maximum (255).")
                         lst = list(active_speeds)
                         if slot >= len(lst):
                             lst.extend([lst[-1]] * (slot - len(lst) + 1))
@@ -225,7 +228,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             elif kind is EventKind.LOOP_START:
                 loop_start[ev.channel] = row
             elif kind is EventKind.LOOP_END:
-                if ev.arg > 0:
+                if ev.arg > 0 and loop_jump_row is None:
                     ch = ev.channel
                     remaining = loop_count.get(ch, 0)
                     if remaining == 0:
@@ -261,8 +264,10 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         visit_idx += 1
         groove_step = (groove_step + 1) % len(active_speeds)
 
-        if halt and rules.halt_stops_immediately:
-            return
+        if halt:
+            if rules.halt_stops_immediately:
+                return
+            pending_halt = True
 
         # Resolve next play position
         if loop_jump_row is not None:
@@ -271,17 +276,21 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             continue
 
         if jump_target is not None or break_target is not None:
+            if pending_halt:
+                return
             next_order = jump_target if jump_target is not None else order_idx + 1
             next_row = break_target if break_target is not None else 0
+            wrapped = False
             if next_order < 0 or next_order >= n_orders:
                 if rules.stop_at_order_end and next_order >= n_orders:
                     return
                 if rules.jump_out_of_range_restarts:
                     next_order = restart_order
                     next_row = break_target if (jump_target is None and break_target is not None) else 0
+                    wrapped = True
                 else:
                     return
-            if next_order != order_idx and rules.reset_loops_on_order_change:
+            if (next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()
             order_idx = next_order
@@ -293,6 +302,8 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             row += 1
             jumped = False
         else:
+            if pending_halt:
+                return
             order_idx += 1
             row = 0
             jumped = False

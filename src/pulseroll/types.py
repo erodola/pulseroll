@@ -120,15 +120,24 @@ class Track:
     ``_sparse`` directly without allocating empty cells.
     """
 
-    __slots__ = ("n_rows", "name", "_sparse", "_cells")
+    __slots__ = ("_n_rows", "name", "_sparse", "_cells")
 
     def __init__(self, n_rows: int = 64, *, name: str = "") -> None:
-        self.n_rows: int = validate_int(n_rows, min_value=1, name="n_rows")
+        self._n_rows: int = validate_int(n_rows, min_value=1, name="n_rows")
         if not isinstance(name, str):
             raise TypeError(f"Expected str for track name, got {type(name).__name__}.")
         self.name: str = name
         self._sparse: dict[int, Cell] | None = {}
         self._cells: list[Cell] | None = None
+
+    @property
+    def n_rows(self) -> int:
+        """Number of rows in this track (tracks live ``len(cells)`` when materialized)."""
+        return len(self._cells) if self._cells is not None else self._n_rows
+
+    @n_rows.setter
+    def n_rows(self, value: int) -> None:
+        self.resize(value)
 
     @classmethod
     def _from_cells(
@@ -151,7 +160,7 @@ class Track:
             if not cell.is_empty():
                 sparse[r] = cell
         track = cls.__new__(cls)
-        track.n_rows = rows
+        track._n_rows = rows
         track.name = name
         track._sparse = sparse
         track._cells = None
@@ -184,7 +193,7 @@ class Track:
         for cell in value:
             if not isinstance(cell, Cell):
                 raise TypeError(f"Expected Cell in track.cells, got {type(cell).__name__}.")
-        self.n_rows = len(value)
+        self._n_rows = len(value)
         self._cells = value
         self._sparse = None
 
@@ -192,9 +201,15 @@ class Track:
         """Return the internal sparse ``{row: Cell}`` map while unmaterialized, else ``None``."""
         return self._sparse
 
+    def _validate_row(self, row: int) -> int:
+        n = self.n_rows
+        if n <= 0:
+            raise ValueError("Track has 0 rows.")
+        return validate_int(row, min_value=0, max_value=n - 1, name="row")
+
     def peek_cell(self, row: int) -> Cell:
         """Return the cell at ``row`` without materializing empty cells (treat result as read-only)."""
-        r = validate_int(row, min_value=0, max_value=self.n_rows - 1, name="row")
+        r = self._validate_row(row)
         if self._cells is not None:
             return self._cells[r]
         assert self._sparse is not None
@@ -202,7 +217,7 @@ class Track:
 
     def get_cell(self, row: int) -> Cell:
         """Return the mutable :class:`Cell` at ``row``, allocating only that row if sparse."""
-        r = validate_int(row, min_value=0, max_value=self.n_rows - 1, name="row")
+        r = self._validate_row(row)
         if self._cells is not None:
             return self._cells[r]
         assert self._sparse is not None
@@ -214,7 +229,7 @@ class Track:
 
     def set_cell(self, row: int, cell: Cell) -> None:
         """Store ``cell`` at ``row`` without triggering dense materialization."""
-        r = validate_int(row, min_value=0, max_value=self.n_rows - 1, name="row")
+        r = self._validate_row(row)
         if not isinstance(cell, Cell):
             raise TypeError(f"Expected Cell, got {type(cell).__name__}.")
         if self._cells is not None:
@@ -245,22 +260,25 @@ class Track:
 
     def clear(self) -> None:
         """Remove all note, instrument, volume, and effect data from this track."""
+        self._n_rows = max(1, self.n_rows)
         self._sparse = {}
         self._cells = None
 
     def resize(self, n_rows: int) -> None:
         """Resize this track to ``n_rows``, truncating or extending with empty rows."""
         new_rows = validate_int(n_rows, min_value=1, name="n_rows")
-        if new_rows == self.n_rows:
+        cur_rows = self.n_rows
+        if new_rows == cur_rows:
+            self._n_rows = new_rows
             return
         if self._cells is not None:
-            if new_rows < self.n_rows:
+            if new_rows < cur_rows:
                 del self._cells[new_rows:]
             else:
-                self._cells.extend(Cell() for _ in range(new_rows - self.n_rows))
-        elif self._sparse is not None and new_rows < self.n_rows:
+                self._cells.extend(Cell() for _ in range(new_rows - cur_rows))
+        elif self._sparse is not None and new_rows < cur_rows:
             self._sparse = {r: c for r, c in self._sparse.items() if r < new_rows}
-        self.n_rows = new_rows
+        self._n_rows = new_rows
 
     def copy(self) -> Track:
         """Return a deep copy of this track, preserving lazy sparse representation."""
@@ -282,7 +300,7 @@ class Track:
 
     def __setstate__(self, state: tuple[int, str, dict[int, Cell]]) -> None:
         n_rows, name, sparse = state
-        self.n_rows = n_rows
+        self._n_rows = n_rows
         self.name = name
         self._sparse = sparse
         self._cells = None
@@ -522,6 +540,10 @@ class Subsong:
         max_track_idx: int = 0xFFFF,
     ) -> None:
         ch_count = validate_int(n_channels, min_value=1, name="n_channels")
+        if not isinstance(name, str):
+            raise TypeError(f"Expected str for subsong name, got {type(name).__name__}.")
+        if not isinstance(comment, str):
+            raise TypeError(f"Expected str for subsong comment, got {type(comment).__name__}.")
         self.name: str = name
         self.comment: str = comment
         self.n_rows: int = validate_int(n_rows, min_value=1, name="n_rows")
@@ -547,6 +569,8 @@ class Subsong:
         else:
             if len(tracks) != ch_count:
                 raise ValueError(f"Expected {ch_count} channel track dicts, got {len(tracks)}.")
+            if self.shared_track_pool and any(t is not tracks[0] for t in tracks[1:]):
+                raise ValueError("shared_track_pool=True requires all channels to share the same track dict.")
             self.tracks = tracks
 
         if effect_columns is None:
@@ -570,6 +594,9 @@ class Subsong:
         else:
             if len(channel_names) != ch_count:
                 raise ValueError(f"Expected {ch_count} channel_names, got {len(channel_names)}.")
+            for nm in channel_names:
+                if not isinstance(nm, str):
+                    raise TypeError(f"Expected str in channel_names, got {type(nm).__name__}.")
             self.channel_names = list(channel_names)
 
         if channel_enabled is None:
@@ -604,7 +631,7 @@ class Subsong:
     def ensure_track(self, channel: int, track_idx: int) -> Track:
         """Return the stored :class:`Track` for ``(channel, track_idx)``, creating an empty one if absent."""
         ch = self._validate_channel(channel)
-        idx = validate_int(track_idx, min_value=0, name="track_idx")
+        idx = validate_int(track_idx, min_value=0, max_value=self.orders._max_track_idx, name="track_idx")
         bank = self.tracks[ch]
         track = bank.get(idx)
         if track is None:
@@ -614,7 +641,7 @@ class Subsong:
 
     def set_track(self, channel: int, track_idx: int, track: Track) -> None:
         ch = self._validate_channel(channel)
-        idx = validate_int(track_idx, min_value=0, name="track_idx")
+        idx = validate_int(track_idx, min_value=0, max_value=self.orders._max_track_idx, name="track_idx")
         if not isinstance(track, Track):
             raise TypeError(f"Expected Track, got {type(track).__name__}.")
         self.tracks[ch][idx] = track

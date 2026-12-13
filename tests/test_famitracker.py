@@ -101,17 +101,19 @@ def _build_rich_ftm_song(*, variant: str = "ftm") -> FTMSong:
     return song
 
 
-@pytest.mark.parametrize("variant", ["ftm", "dn"])
-def test_ftm_roundtrip_probe_lazy_and_byte_stability(variant: str) -> None:
+@pytest.mark.parametrize("variant,hint", [("0cc", "demo.0cc"), ("dn", "demo.dnm")])
+def test_ftm_roundtrip_probe_lazy_and_byte_stability(variant: str, hint: str) -> None:
     song = _build_rich_ftm_song(variant=variant)
     b1 = song.to_bytes()
+    # Canonical 0x0440 output always uses real "FamiTracker Module" magic
+    assert b1.startswith(b"FamiTracker Module")
 
     assert detect_format_from_bytes(b1) == "ftm"
-    pr = probe_bytes(b1)
+    pr = probe_bytes(b1, filename=hint)
     assert pr.supported and pr.detected_format == "ftm"
     assert pr.metadata["variant"] == variant
 
-    loaded = load_song_from_bytes(b1)
+    loaded = load_song_from_bytes(b1, filename=hint)
     assert isinstance(loaded, FTMSong)
     assert loaded.n_channels == 5 + 3 + 6 + 1 + 2
     assert loaded.n_subsongs == 2
@@ -137,19 +139,21 @@ def test_ftm_timing_grooves_and_effect_decoder() -> None:
     # Row 0: speed 6 @ 60 Hz (0.1s)
     # Row 1: O00 -> groove 0: ticks 4 @ 60 Hz (4/60s)
     # Row 2: ticks 2 @ 60 Hz, F78 -> tempo 120 (48 Hz): 2/48s
-    # Row 3: ticks 4 @ 48 Hz, C00 halt -> 4/48s
+    # Row 3: ticks 4 @ 48 Hz (4/48s)
+    # Row 4: C00 halt -> halts immediately (0 ticks)
     song.set_effect(0, 1, 0, "O00")
     song.set_effect(0, 2, 0, "F78")
-    song.set_effect(0, 3, 0, "C00")
+    song.set_effect(0, 4, 0, "C00")
 
     rows = list(song.iter_playback_rows())
-    assert len(rows) == 4
-    assert [r.ticks for r in rows] == [6, 4, 2, 4]
+    assert len(rows) == 5
+    assert [r.ticks for r in rows] == [6, 4, 2, 4, 0]
     expected = (6 + 4) / 60.0 + (2 + 4) / 48.0
     assert song.get_duration() == pytest.approx(expected)
 
     assert song.decode_effect("F06").name == "speed"
     assert song.decode_effect("F96").name == "tempo"
+    assert song.decode_effect("F00").name == "nop"
     assert song.decode_effect("O00").name == "select_groove"
 
 

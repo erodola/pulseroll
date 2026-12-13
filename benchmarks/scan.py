@@ -46,15 +46,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.folder is None:
-        return 0
+        parser.print_usage(sys.stderr)
+        return 2
 
-    files = sorted(
+    all_files = sorted(
         p for p in args.folder.expanduser().rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS
     )
     if args.profile:
-        files = [p for p in files if probe_file(p).detected_format == args.profile]
-    if args.limit > 0:
-        files = files[: args.limit]
+        files: list[Path] = []
+        for p in all_files:
+            if probe_file(p).detected_format == args.profile:
+                files.append(p)
+                if args.limit > 0 and len(files) >= args.limit:
+                    break
+    elif args.limit > 0:
+        files = all_files[: args.limit]
+    else:
+        files = all_files
 
     if args.profile:
         prof = cProfile.Profile()
@@ -82,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         med_load = statistics.median(s[0] for s in samples)
         med_dur = statistics.median(s[1] for s in samples)
         med_used = statistics.median(s[2] for s in samples)
-        total_ms = med_load + med_dur + med_used
+        total_ms = statistics.median(s[0] + s[1] + s[2] for s in samples)
         fpm = 60_000.0 / total_ms if total_ms > 0 else 0.0
         print(f"{fmt:<10} {len(samples):>6} {med_load:>9.2f} {med_dur:>9.2f} {med_used:>9.2f} {fpm:>11,.0f}")
     if errors:

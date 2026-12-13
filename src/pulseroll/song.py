@@ -22,7 +22,7 @@ from ._validation import (
 )
 from .effects import Effect, EffectInfo, parse_effect_text
 from .timing import TimingEvent, TimingSetup, simulate
-from .types import Cell, OrderMatrix, Subsong, Track
+from .types import _EMPTY_CELL, Cell, OrderMatrix, Subsong, Track
 from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
 
 __all__ = ["Song", "UNSET"]
@@ -76,6 +76,14 @@ class Song(ABC):
         shared_track_pool: bool = False,
         supports_transposes: bool = False,
     ) -> None:
+        for field_name, field_val in (
+            ("title", title),
+            ("author", author),
+            ("system", system),
+            ("tracker", tracker),
+        ):
+            if not isinstance(field_val, str):
+                raise TypeError(f"Expected str for {field_name}, got {type(field_val).__name__}.")
         self.title: str = title
         self.author: str = author
         self.system: str = system
@@ -182,6 +190,11 @@ class Song(ABC):
             allow_empty=True,
         )
 
+    def _validate_note_for_channel(self, note: object, sub: Subsong, channel: int) -> str:
+        """Validate a note value in the context of ``(sub, channel)``."""
+        del sub, channel
+        return self._validate_note_value(note)
+
     def _validate_instrument_value(self, instrument: object) -> int | None:
         return validate_optional_int(
             instrument,
@@ -234,8 +247,11 @@ class Song(ABC):
         r = validate_int(row, min_value=0, max_value=max_rows - 1, name="row")
         return o, r, ch, track_idx
 
+    def _is_immutable_track(self, sub: Subsong, track_idx: int) -> bool:
+        return self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and track_idx == 0
+
     def _guard_mutable_track(self, sub: Subsong, track_idx: int) -> None:
-        if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and track_idx == 0:
+        if self._is_immutable_track(sub, track_idx):
             raise ValueError(
                 f"{self.FORMAT_NAME} track 0 is the immutable empty track; assign a non-zero track index first."
             )
@@ -262,7 +278,12 @@ class Song(ABC):
         *,
         subsong: int | None = None,
     ) -> CellView:
-        """Return an immutable :class:`CellView` at ``(order_idx, row, channel)`` without materializing empty cells."""
+        """Return an immutable :class:`CellView` at ``(order_idx, row, channel)`` without materializing empty cells.
+
+        Note: validates ``row`` strictly against the referenced track's length
+        (or ``subsong.n_rows`` when unallocated), whereas :meth:`iter_rows` pads
+        shorter tracks to the longest track in the order.
+        """
         _, sub = self._resolve_subsong(subsong)
         o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
         track = sub.get_track(ch, track_idx)
@@ -303,17 +324,34 @@ class Song(ABC):
         _, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
         self._guard_mutable_track(sub, track_idx)
 
-        new_note = UNSET if note is UNSET else self._validate_note_value(note)
+        new_note = UNSET if note is UNSET else self._validate_note_for_channel(note, sub, ch)
         new_inst = UNSET if instrument is UNSET else self._validate_instrument_value(instrument)
         new_vol = UNSET if volume is UNSET else self._validate_volume_value(volume)
         new_effects: tuple[Effect | None, ...] | Any = UNSET
         if effects is not UNSET:
-            max_cols = sub.effect_columns[ch]
-            if len(effects) > max_cols:
-                raise ValueError(
-                    f"Channel {ch} has {max_cols} effect column(s); got {len(effects)} effects."
+            if isinstance(effects, (str, bytes, bytearray, memoryview)):
+                raise TypeError(
+                    f"Expected a sequence of Effect/str/None for effects, got {type(effects).__name__}."
                 )
-            coerced = [self._coerce_effect(fx) for fx in effects]
+            fx_seq = list(effects)
+            max_cols = sub.effect_columns[ch]
+            if len(fx_seq) > max_cols:
+                raise ValueError(
+                    f"Channel {ch} has {max_cols} effect column(s); got {len(fx_seq)} effects."
+                )
+            coerced = [self._coerce_effect(fx) for fx in fx_seq]
+            existing_tr = sub.get_track(ch, track_idx)
+            if existing_tr is not None and r < existing_tr.n_rows:
+                existing_cell = existing_tr.peek_cell(r)
+                for col_idx, new_fx in enumerate(coerced):
+                    if new_fx is None:
+                        continue
+                    old_fx = existing_cell.get_effect(col_idx)
+                    if old_fx is not None and self._is_global_effect(old_fx) and old_fx.code != new_fx.code:
+                        raise ValueError(
+                            f"Refusing to overwrite global effect {old_fx.raw()!r} with {new_fx.raw()!r}; "
+                            "clear it explicitly or use set_effect(..., if_occupied='free_column'/'free_channel')."
+                        )
             end = len(coerced)
             while end > 0 and coerced[end - 1] is None:
                 end -= 1
@@ -424,13 +462,14 @@ class Song(ABC):
 
         existing = _existing_at(ch, col)
         target_ch, target_col = ch, col
+        immutable_requested = self._is_immutable_track(sub, track_idx)
 
-        if existing is not None:
-            if if_occupied == "raise":
+        if existing is not None or (if_occupied == "free_channel" and immutable_requested):
+            if if_occupied == "raise" and existing is not None:
                 raise ValueError(
                     f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {existing.raw()!r}."
                 )
-            if if_occupied == "replace":
+            if if_occupied == "replace" and existing is not None:
                 if self._is_global_effect(existing) and existing.code != coerced.code:
                     raise ValueError(
                         f"Refusing to overwrite global effect {existing.raw()!r} with {coerced.raw()!r}; "
@@ -451,7 +490,7 @@ class Song(ABC):
                 for offset in range(sub.n_channels):
                     cand_ch = (ch + offset) % sub.n_channels
                     t_idx = sub.orders.get(o, cand_ch)
-                    if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and t_idx == 0:
+                    if self._is_immutable_track(sub, t_idx):
                         continue
                     cand_tr = sub.get_track(cand_ch, t_idx)
                     cand_rows = cand_tr.n_rows if cand_tr is not None else sub.n_rows
@@ -509,13 +548,14 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> None:
         """Clear the cell at ``(order_idx, row, channel)``, optionally keeping global timing/flow effects."""
+        preserve_flag = validate_bool(preserve_global_effects, name="preserve_global_effects")
         _, sub = self._resolve_subsong(subsong)
         _, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
         self._guard_mutable_track(sub, track_idx)
         track = sub.get_track(ch, track_idx)
         if track is None:
             return
-        if not preserve_global_effects:
+        if not preserve_flag:
             track.set_cell(r, Cell())
             return
         old = track.peek_cell(r)
@@ -530,6 +570,7 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> None:
         """Clear all notes/instruments/volumes in ``channel`` across its order-referenced tracks."""
+        preserve_flag = validate_bool(preserve_global_effects, name="preserve_global_effects")
         _, sub = self._resolve_subsong(subsong)
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
         seen: set[int] = set()
@@ -537,13 +578,13 @@ class Song(ABC):
             if track_idx in seen:
                 continue
             seen.add(track_idx)
-            if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and track_idx == 0:
+            if self._is_immutable_track(sub, track_idx):
                 continue
             track = sub.get_track(ch, track_idx)
             if track is None:
                 continue
             for r, cell in list(track.iter_nonempty()):
-                if preserve_global_effects:
+                if preserve_flag:
                     kept = [fx if (fx is not None and self._is_global_effect(fx)) else None for fx in cell.effects]
                     track.set_cell(r, Cell("", None, None, kept))
                 else:
@@ -603,7 +644,7 @@ class Song(ABC):
         for o in order_set:
             for ch in ch_set:
                 t_idx = sub.orders.get(o, ch)
-                if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and t_idx == 0:
+                if self._is_immutable_track(sub, t_idx):
                     continue
                 track = sub.get_track(ch, t_idx)
                 if track is not None and id(track) not in seen_ids:
@@ -642,7 +683,7 @@ class Song(ABC):
         dst_channel: int,
         dst_track_idx: int,
         *,
-        src_subsong: int = 0,
+        src_subsong: int | None = None,
         dst_subsong: int | None = None,
     ) -> None:
         """Copy one track from ``other`` into this song, validating all cells against this format."""
@@ -654,13 +695,22 @@ class Song(ABC):
         if src_track is None:
             raise KeyError(f"Source track (channel={src_channel}, track={src_track_idx}) does not exist.")
         dst_ch = validate_int(dst_channel, min_value=0, max_value=dst_sub.n_channels - 1, name="dst_channel")
-        dst_idx = validate_int(dst_track_idx, min_value=0, name="dst_track_idx")
+        dst_idx = validate_int(
+            dst_track_idx,
+            min_value=0,
+            max_value=dst_sub.orders._max_track_idx,
+            name="dst_track_idx",
+        )
         self._guard_mutable_track(dst_sub, dst_idx)
+        if src_track.n_rows > dst_sub.n_rows:
+            raise ValueError(
+                f"Source track has {src_track.n_rows} rows, which exceeds destination subsong row length {dst_sub.n_rows}."
+            )
 
         copied: dict[int, Cell] = {}
         max_cols = dst_sub.effect_columns[dst_ch]
         for r, cell in src_track.iter_nonempty():
-            note = self._validate_note_value(cell.note)
+            note = self._validate_note_for_channel(cell.note, dst_sub, dst_ch)
             inst = self._validate_instrument_value(cell.instrument)
             vol = None if (self.MIN_VOLUME is None or cell.volume is None) else self._validate_volume_value(cell.volume)
             fx_list = [self._coerce_effect(fx) for fx in cell.effects[:max_cols]]
@@ -676,7 +726,7 @@ class Song(ABC):
             # Shared pools may span multiple subsongs (e.g. HivelyTracker).
             pool = sub.tracks[0]
             used: set[int] = set()
-            if self.IMMUTABLE_SHARED_TRACK_ZERO:
+            if self._is_immutable_track(sub, 0):
                 used.add(0)
             for s in self.subsongs:
                 if s.tracks[0] is pool:
@@ -782,7 +832,7 @@ class Song(ABC):
                 for _, cell in track.iter_nonempty():
                     _record(cell.instrument)
         elif scope == "order":
-            for o in range(sub.n_orders):
+            for o in range(sub.start_order, sub.n_orders):
                 if order == "first_use":
                     order_hits: list[tuple[int, int, int]] = []
                     for ch in range(sub.n_channels):
@@ -931,8 +981,10 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> Iterator[CellView]:
         """Yield :class:`CellView` snapshots in ``(order_idx, row, channel)`` order."""
+        order_only_flag = validate_bool(order_only, name="order_only")
+        include_empty_flag = validate_bool(include_empty, name="include_empty")
         _, sub = self._resolve_subsong(subsong)
-        if order_only:
+        if order_only_flag:
             for o in range(sub.n_orders):
                 row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
                 row_tids = [sub.orders.get(o, ch) for ch in range(sub.n_channels)]
@@ -941,11 +993,11 @@ class Song(ABC):
                     for ch in range(sub.n_channels):
                         tr = row_tracks[ch]
                         if tr is None or r >= tr.n_rows:
-                            if include_empty:
+                            if include_empty_flag:
                                 yield CellView(o, r, ch, row_tids[ch], "", None, None, ())
                             continue
                         cell = tr.peek_cell(r)
-                        if include_empty or not cell.is_empty():
+                        if include_empty_flag or not cell.is_empty():
                             yield CellView(
                                 o, r, ch, row_tids[ch], cell.note, cell.instrument, cell.volume, cell.effects
                             )
@@ -953,7 +1005,7 @@ class Song(ABC):
 
         for ch_u, tid, tr_u in sub.iter_unique_tracks():
             eff_ch = 0 if ch_u is None else ch_u
-            if include_empty:
+            if include_empty_flag:
                 for r in range(tr_u.n_rows):
                     cell = tr_u.peek_cell(r)
                     yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
@@ -967,8 +1019,14 @@ class Song(ABC):
         order_only: bool = True,
         subsong: int | None = None,
     ) -> Iterator[RowView]:
-        """Yield :class:`RowView` snapshots row by row across the subsong's order matrix."""
-        if not order_only:
+        """Yield :class:`RowView` snapshots row by row across the subsong's order matrix.
+
+        When tracks referenced in the same order have mixed row counts, shorter
+        tracks are padded with empty :class:`CellView` entries up to the longest
+        track in that order.
+        """
+        order_only_flag = validate_bool(order_only, name="order_only")
+        if not order_only_flag:
             raise ValueError("iter_rows requires order_only=True because per-channel tracks are independent.")
         _, sub = self._resolve_subsong(subsong)
         for o in range(sub.n_orders):
@@ -997,13 +1055,16 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> Iterator[EffectView]:
         """Yield :class:`EffectView` snapshots with explicit ``column: int`` indices."""
+        order_only_flag = validate_bool(order_only, name="order_only")
+        include_empty_flag = validate_bool(include_empty, name="include_empty")
+        decoded_flag = validate_bool(decoded, name="decoded")
         _, sub = self._resolve_subsong(subsong)
-        for cell_view in self.iter_cells(order_only=order_only, include_empty=include_empty, subsong=subsong):
-            n_cols = sub.effect_columns[cell_view.channel] if include_empty else len(cell_view.effects)
+        for cell_view in self.iter_cells(order_only=order_only_flag, include_empty=include_empty_flag, subsong=subsong):
+            n_cols = sub.effect_columns[cell_view.channel] if include_empty_flag else len(cell_view.effects)
             for col in range(n_cols):
                 fx = cell_view.get_effect(col)
                 if fx is None:
-                    if include_empty:
+                    if include_empty_flag:
                         yield EffectView(
                             order_idx=cell_view.order_idx,
                             row=cell_view.row,
@@ -1014,7 +1075,7 @@ class Song(ABC):
                             raw="",
                         )
                     continue
-                if decoded:
+                if decoded_flag:
                     info = self.decode_effect(fx)
                     yield EffectView(
                         order_idx=cell_view.order_idx,
@@ -1050,9 +1111,11 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> str:
         """Render the subsong as a compact human-readable tracker ASCII table."""
+        order_only_flag = validate_bool(order_only, name="order_only")
+        include_headers_flag = validate_bool(include_headers, name="include_headers")
         idx, sub = self._resolve_subsong(subsong)
         lines: list[str] = []
-        if include_headers:
+        if include_headers_flag:
             title_part = f" - {self.title}" if self.title else ""
             sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
@@ -1060,7 +1123,7 @@ class Song(ABC):
                 f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
                 f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
             )
-        if not order_only:
+        if not order_only_flag:
             for ch_u, tid, tr_u in sub.iter_unique_tracks():
                 ch_label = "pool" if ch_u is None else f"ch{ch_u}"
                 lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
@@ -1073,13 +1136,21 @@ class Song(ABC):
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
             row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            rendered_rows: list[list[str]] = []
+            col_widths = [0] * sub.n_channels
             for r in range(n_rows):
                 cols: list[str] = []
                 for ch in range(sub.n_channels):
                     tr = row_tracks[ch]
-                    cell = tr.peek_cell(r) if (tr is not None and r < tr.n_rows) else Cell()
-                    cols.append(repr(cell))
-                lines.append(f"{r:02X} | " + " | ".join(cols))
+                    cell = tr.peek_cell(r) if (tr is not None and r < tr.n_rows) else _EMPTY_CELL
+                    text = repr(cell)
+                    cols.append(text)
+                    if len(text) > col_widths[ch]:
+                        col_widths[ch] = len(text)
+                rendered_rows.append(cols)
+            for r, cols in enumerate(rendered_rows):
+                padded = [cols[ch].ljust(col_widths[ch]) for ch in range(sub.n_channels)]
+                lines.append(f"{r:02X} | " + " | ".join(padded))
         return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------

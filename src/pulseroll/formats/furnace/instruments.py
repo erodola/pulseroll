@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
+from ..._validation import validate_int
 from ...errors import FormatError
 from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit
 
@@ -90,6 +91,7 @@ class FurnaceMacro:
     delay: int = 0
     speed: int = 1
     data: list[int] = field(default_factory=list)
+    header_extra: bytes = b""
 
     @property
     def word_size_code(self) -> int:
@@ -315,7 +317,7 @@ def _decode_fur_sample(depth: int) -> Callable[[bytes], array.array[int]]:
 class FurnaceSample(SampleBuffer):
     """Furnace ``SMP2`` / legacy ``SMPL`` sample with lazy ``_pending`` decoding."""
 
-    __slots__ = ("compat_rate", "_c4_rate", "flags", "flags2", "presence", "declared_length", "_raw_payload")
+    __slots__ = ("compat_rate", "_c4_rate", "flags", "flags2", "presence", "_declared_length", "_raw_payload")
 
     def __init__(
         self,
@@ -339,7 +341,7 @@ class FurnaceSample(SampleBuffer):
         self.flags: int = flags
         self.flags2: int = flags2
         self.presence: tuple[int, int, int, int] = presence
-        self.declared_length: int = len(data) if (data is not None and declared_length == 0) else declared_length
+        self._declared_length: int = len(data) if (data is not None and declared_length == 0) else declared_length
         self._raw_payload: bytes | None = raw_payload
         if raw_payload is not None:
             decoder = _decode_fur_sample(depth)
@@ -364,6 +366,16 @@ class FurnaceSample(SampleBuffer):
             )
 
     @property
+    def declared_length(self) -> int:
+        if self._data is not None and self._data_was_mutated():
+            return len(self._data)
+        return self._declared_length
+
+    @declared_length.setter
+    def declared_length(self, value: int) -> None:
+        self._declared_length = validate_int(value, min_value=0, name="declared_length")
+
+    @property
     def c4_rate(self) -> int:
         return self.sample_rate
 
@@ -372,9 +384,16 @@ class FurnaceSample(SampleBuffer):
         self._c4_rate = value
         self.sample_rate = value
 
+    def raw_pending_bytes(self) -> bytes | None:
+        if self._pending is not None:
+            return self._pending[0]
+        if self._raw_payload is not None and not self._data_was_mutated():
+            return self._raw_payload
+        return None
+
     def _on_data_mutated(self, value: array.array[int]) -> None:
         self._raw_payload = None
-        self.declared_length = len(value)
+        self._declared_length = len(value)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, FurnaceSample):
@@ -473,7 +492,7 @@ def _write_fm_feature(fm: FMFeature) -> bytes:
     w.write_u8(((fm.alg & 0x07) << 4) | (fm.fb & 0x07))
     w.write_u8(((fm.fms_res & 0x03) << 6) | ((fm.opz_t & 1) << 5) | ((fm.ams & 0x03) << 3) | (fm.fms & 0x07))
     w.write_u8(((fm.opz_sel & 0x03) << 6) | ((1 if fm.ops_4 else 0) << 5) | (fm.opll_preset & 0x1F))
-    if fm.has_block:
+    if fm.has_block or fm.block != 0:
         w.write_u8(fm.block & 0xFF)
     for op in fm.operators:
         w.write_u8(((op.ksr & 1) << 7) | ((op.dt & 0x07) << 4) | (op.mult & 0x0F))
@@ -503,8 +522,7 @@ def _parse_macro_feature(r: BinaryReader) -> list[FurnaceMacro]:
         flags = r.read_u8()
         delay = r.read_u8()
         speed = r.read_u8()
-        if hdr_len > 8:
-            r.skip(hdr_len - 8)
+        header_extra = r.read_bytes(hdr_len - 8) if hdr_len > 8 else b""
         ws_code = (flags >> 6) & 0x03
         vals: list[int] = []
         if ws_code == 0:
@@ -529,18 +547,27 @@ def _parse_macro_feature(r: BinaryReader) -> list[FurnaceMacro]:
                 delay=delay,
                 speed=speed,
                 data=vals,
+                header_extra=header_extra,
             )
         )
     return macros
 
 
 def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
+    extra_len = max((len(m.header_extra) for m in macros), default=0)
+    hdr_len = 8 + extra_len
+    if hdr_len > 0xFFFF:
+        raise FormatError(f"Furnace macro header length {hdr_len} exceeds maximum (65535).")
     w = BinaryWriter()
-    w.write_u16le(8)
+    w.write_u16le(hdr_len)
     for m in macros:
+        if not isinstance(m.code, int) or isinstance(m.code, bool) or not (0 <= m.code <= 254):
+            raise FormatError(
+                f"Furnace macro code must be 0..254 (0xFF is the list terminator), got {m.code!r}."
+            )
         if len(m.data) > 255:
             raise FormatError(f"Furnace macro length {len(m.data)} exceeds maximum (255).")
-        w.write_u8(m.code & 0xFF)
+        w.write_u8(m.code)
         w.write_u8(len(m.data))
         w.write_u8(m.loop & 0xFF)
         w.write_u8(m.release & 0xFF)
@@ -548,6 +575,10 @@ def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
         w.write_u8(m.flags & 0xFF)
         w.write_u8(m.delay & 0xFF)
         w.write_u8(m.speed & 0xFF)
+        if extra_len > 0:
+            w.write_bytes(m.header_extra)
+            if len(m.header_extra) < extra_len:
+                w.write_zeros(extra_len - len(m.header_extra))
         ws_code = m.word_size_code
         if ws_code == 0:
             for v in m.data:
@@ -645,13 +676,19 @@ def _parse_sm_feature(r: BinaryReader) -> SampleMapFeature:
     return SampleMapFeature(init_sample=init_smp, flags=flags, wave_len=wave_len, sample_map=smap)
 
 
-def _write_sm_feature(s: SampleMapFeature) -> bytes:
+def _write_sm_feature(s: SampleMapFeature, *, format_version: int = 245) -> bytes:
     w = BinaryWriter()
     w.write_u16le(s.init_sample & 0xFFFF)
     w.write_u8(s.flags & 0xFF)
     w.write_u8(s.wave_len & 0xFF)
     if s.flags & 1:
-        for note, smp in s.sample_map:
+        expected = 180 if format_version >= 246 else 120
+        if len(s.sample_map) > expected:
+            raise FormatError(
+                f"Furnace SM sample_map length {len(s.sample_map)} exceeds {expected} entries for version {format_version}."
+            )
+        for idx in range(expected):
+            note, smp = s.sample_map[idx] if idx < len(s.sample_map) else (0, 0xFFFF)
             w.write_u16le(note & 0xFFFF)
             w.write_u16le(smp & 0xFFFF)
     return w.to_bytes()
@@ -727,9 +764,10 @@ def _write_n1_feature(n1: N163Feature) -> bytes:
     w.write_u8(n1.wave_pos & 0xFF)
     w.write_u8(n1.wave_len & 0xFF)
     w.write_u8(n1.wave_mode & 0xFF)
-    if n1.has_extra:
-        w.write_u8(1 if n1.per_ch_pos_len else 0)
-        if n1.per_ch_pos_len:
+    if n1.has_extra or n1.per_ch_pos_len or n1.ch_wave_pos or n1.ch_wave_len:
+        per_ch = bool(n1.per_ch_pos_len or n1.ch_wave_pos or n1.ch_wave_len)
+        w.write_u8(1 if per_ch else 0)
+        if per_ch:
             for v in (list(n1.ch_wave_pos) + [0] * 8)[:8]:
                 w.write_u8(v & 0xFF)
             for v in (list(n1.ch_wave_len) + [0] * 8)[:8]:
@@ -798,11 +836,17 @@ def _parse_ne_feature(r: BinaryReader) -> NESFeature:
     return NESFeature(use_sample_map=use_map, dpcm_map=dmap)
 
 
-def _write_ne_feature(ne: NESFeature) -> bytes:
+def _write_ne_feature(ne: NESFeature, *, format_version: int = 245) -> bytes:
     w = BinaryWriter()
     w.write_u8(ne.use_sample_map & 0xFF)
     if ne.use_sample_map:
-        for pitch, delta in ne.dpcm_map:
+        expected = 180 if format_version >= 246 else 120
+        if len(ne.dpcm_map) > expected:
+            raise FormatError(
+                f"Furnace NE dpcm_map length {len(ne.dpcm_map)} exceeds {expected} entries for version {format_version}."
+            )
+        for idx in range(expected):
+            pitch, delta = ne.dpcm_map[idx] if idx < len(ne.dpcm_map) else (0, 0)
             w.write_u8(pitch & 0xFF)
             w.write_u8(delta & 0xFF)
     return w.to_bytes()
@@ -890,19 +934,42 @@ def _has_modern_features(inst: FurnaceInstrument) -> bool:
     )
 
 
+def _patch_legacy_inst_bytes(raw: bytes, name: str, ins_type: int) -> bytes:
+    """Update only ``ins_type`` and ``name`` in a legacy ``INST`` payload while preserving synthesis bytes."""
+    if not (0 <= ins_type <= 255):
+        raise FormatError(f"Legacy Furnace INST type must be 0..255, got {ins_type}.")
+    if len(raw) < 5:
+        raise FormatError("Truncated legacy Furnace INST payload.")
+    nul_pos = raw.find(b"\x00", 4)
+    if nul_pos < 0:
+        raise FormatError("Unterminated instrument name in legacy Furnace INST payload.")
+    encoded_name = name.encode("utf-8")
+    if b"\x00" in encoded_name:
+        raise FormatError("Instrument name cannot contain NUL bytes.")
+    return raw[:2] + bytes((ins_type, raw[3])) + encoded_name + b"\x00" + raw[nul_pos + 1 :]
+
+
 def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
     """Serialize a :class:`FurnaceInstrument` into ``(block_tag, payload_bytes)``."""
     if (
         inst.legacy_raw is not None
         and inst.legacy_raw.can_passthrough
-        and (inst._legacy_snapshot is None or (inst.name, inst.type) == inst._legacy_snapshot)
         and not _has_modern_features(inst)
     ):
         assert inst.legacy_raw.payload is not None
-        return b"INST", inst.legacy_raw.payload
+        if inst._legacy_snapshot is None or (inst.name, inst.type) == inst._legacy_snapshot:
+            return b"INST", inst.legacy_raw.payload
+        return b"INST", _patch_legacy_inst_bytes(inst.legacy_raw.payload, inst.name, inst.type)
+
+    out_ver = max(inst.format_version, 127)
+    if (
+        (inst.sample_map is not None and (inst.sample_map.flags & 1) and len(inst.sample_map.sample_map) > 120)
+        or (inst.nes_dpcm is not None and inst.nes_dpcm.use_sample_map and len(inst.nes_dpcm.dpcm_map) > 120)
+    ):
+        out_ver = max(out_ver, 246)
 
     w = BinaryWriter()
-    w.write_u16le(inst.format_version & 0xFFFF)
+    w.write_u16le(out_ver & 0xFFFF)
     w.write_u16le(inst.type & 0xFFFF)
 
     def _emit(code: bytes, payload: bytes) -> None:
@@ -932,7 +999,7 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
     if inst.gb is not None:
         _emit(b"GB", _write_gb_feature(inst.gb))
     if inst.sample_map is not None:
-        _emit(b"SM", _write_sm_feature(inst.sample_map))
+        _emit(b"SM", _write_sm_feature(inst.sample_map, format_version=out_ver))
     if inst.opl_drums is not None:
         _emit(b"LD", _write_ld_feature(inst.opl_drums))
     if inst.snes is not None:
@@ -944,7 +1011,7 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
     if inst.wave_synth is not None:
         _emit(b"WS", _write_ws_feature(inst.wave_synth))
     if inst.nes_dpcm is not None:
-        _emit(b"NE", _write_ne_feature(inst.nes_dpcm))
+        _emit(b"NE", _write_ne_feature(inst.nes_dpcm, format_version=out_ver))
     for rf in inst.raw_features:
         if rf.raw.can_passthrough and rf.raw.payload is not None:
             _emit(rf.code, rf.raw.payload)

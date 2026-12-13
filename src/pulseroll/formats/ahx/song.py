@@ -59,11 +59,15 @@ class _AHXBaseSong(Song):
         self.subsong.orders._max_track_idx = 255
         self.subsong.effect_columns = [fx_columns] * n_channels
         self.track_pool: dict[int, Track] = self.subsong.tracks[0]
+        self._blank_track0: bool = True
         self.format_version: int = 1
         self._speed_multiplier: int = mult
         self.mixgain: int = validate_int(mixgain, min_value=0, max_value=255, name="mixgain")
         self.stereo_mode: int = validate_int(stereo_mode, min_value=0, max_value=4, name="stereo_mode")
         self.instruments: list[AHXInstrument] = []
+
+    def _is_immutable_track(self, sub: Subsong, track_idx: int) -> bool:
+        return self._blank_track0 and sub.shared_track_pool and track_idx == 0
 
     @property
     def speed_multiplier(self) -> int:
@@ -94,12 +98,16 @@ class _AHXBaseSong(Song):
         super().remove_subsong(target)
 
     def add_subsong(self, name: str = "", *, start_order: int = 0) -> int:
+        if not isinstance(name, str):
+            raise TypeError(f"Expected str for subsong name, got {type(name).__name__}.")
+        if name:
+            raise ValueError(f"{self.FORMAT_NAME.upper()} format does not store per-subsong names; pass name=''.")
         base = self.subsongs[0]
         st = validate_int(start_order, min_value=0, max_value=base.n_orders - 1, name="start_order")
         new_sub = Subsong(
             base.n_channels,
             n_rows=base.n_rows,
-            name=name,
+            name="",
             orders=base.orders,
             tracks=[self.track_pool for _ in range(base.n_channels)],
             shared_track_pool=True,
@@ -127,6 +135,8 @@ class _AHXBaseSong(Song):
         last_order = [-1]
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
+            # In HivelyTracker replay.c (lines 1910-1927), natural end-of-track order advance
+            # goes through the ht_PatternBreak block and resets ht_PosJump = 0.
             if order_idx != last_order[0]:
                 pos_jump_hi_state[0] = 0
                 last_order[0] = order_idx

@@ -19,6 +19,7 @@ from pulseroll import (
     EffectView,
     EventKind,
     FMFeature,
+    FTM_INST_HOLD,
     FTMBookmark,
     FTMDPCMSample,
     FTMInstrument,
@@ -106,6 +107,7 @@ def check_core_types() -> None:
     ftm.samples = [assert_type(FTMDPCMSample(index=0, name="Kick", raw_payload=b"\xaa"), FTMDPCMSample)]
     ftm.bookmarks = [assert_type(FTMBookmark(name="Start"), FTMBookmark)]
     ftm.set_note(0, 0, 0, "C-4", instrument=0)
+    ftm.set_note(0, 1, 0, "D-4", instrument=assert_type(FTM_INST_HOLD, int))
     assert_type(ftm.to_bytes(), bytes)
     assert_type(ftm.copy(), FTMSong)
     assert isinstance(ftm.subsong, FTMSubsong)

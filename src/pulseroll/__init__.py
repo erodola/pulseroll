@@ -17,6 +17,7 @@ from .formats.famitracker import (
     EXP_S5B,
     EXP_VRC6,
     EXP_VRC7,
+    FTM_INST_HOLD,
     INST_2A03,
     INST_FDS,
     INST_N163,
@@ -109,6 +110,7 @@ __all__ = [
     "FTMSequence",
     "FTMSong",
     "FTMSubsong",
+    "FTM_INST_HOLD",
     "FormatError",
     "FurnaceChip",
     "FurnaceInstrument",
@@ -174,4 +176,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

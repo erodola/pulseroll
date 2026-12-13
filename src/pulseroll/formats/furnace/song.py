@@ -101,7 +101,7 @@ class FurnaceSong(Song):
         self.wavetables: list[FurnaceWavetable] = []
         self.samples: list[FurnaceSample] = []
         self.compat_flags_raw: RawBlock | None = None
-        self.asset_dirs_raw: list[RawBlock] = []
+        self.asset_dirs_raw: list[RawBlock | None] = []
         self.unknown_elements: list[tuple[int, list[RawBlock]]] = []
 
     def add_subsong(self, name: str = "") -> int:
@@ -181,7 +181,8 @@ class FurnaceSong(Song):
         vt_num = sub.virtual_tempo_num if isinstance(sub, FurnaceSubsong) else 150
         vt_den = sub.virtual_tempo_den if isinstance(sub, FurnaceSubsong) else 150
         has_grooves = bool(self.grooves)
-        speed_count = len(sub.speeds)
+        grooves_tuple = tuple(tuple(g) for g in self.grooves)
+        state = {"speed_count": len(sub.speeds), "seen_09": False}
 
         def _rows_for(order_idx: int) -> int:
             return sub.n_rows
@@ -198,7 +199,24 @@ class FurnaceSong(Song):
                         fxs.append(fx)
             if not fxs:
                 return []
-            return extract_timing_events(fxs, has_grooves=has_grooves, speed_count=speed_count)
+            events = extract_timing_events(
+                fxs,
+                has_grooves=has_grooves,
+                speed_count=int(state["speed_count"]),
+                seen_09=bool(state["seen_09"]),
+            )
+            for fx in fxs:
+                val = 0 if fx.param is None else fx.param
+                if fx.code == "09":
+                    if has_grooves:
+                        if 0 <= val < len(grooves_tuple):
+                            state["speed_count"] = len(grooves_tuple[val])
+                    elif val >= 1:
+                        state["seen_09"] = True
+                elif fx.code == "0F" and val >= 1:
+                    if bool(state["seen_09"]) and int(state["speed_count"]) < 2:
+                        state["speed_count"] = 2
+            return events
 
         return TimingSetup(
             n_orders=sub.n_orders,
@@ -206,7 +224,7 @@ class FurnaceSong(Song):
             row_events=_row_events,
             tick_hz=sub.tick_hz,
             speeds=tuple(sub.speeds),
-            grooves=tuple(tuple(g) for g in self.grooves),
+            grooves=grooves_tuple,
             virtual_tempo=(max(1, vt_num), max(1, vt_den)),
             start_order=sub.start_order,
             restart_order=sub.restart_order,
