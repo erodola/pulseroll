@@ -1,0 +1,294 @@
+"""Zero-dependency PCM, DPCM, and wavetable buffers with optional lazy NumPy conversion."""
+
+from __future__ import annotations
+
+import array
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from ._validation import validate_bool, validate_int, validate_optional_int
+
+__all__ = [
+    "SampleBuffer",
+    "Wavetable",
+    "as_pcm",
+    "decode_dpcm_1bit",
+    "floats_to_pcm",
+    "numpy_to_pcm",
+    "pcm_to_floats",
+    "pcm_to_numpy",
+]
+
+
+def _import_numpy() -> Any:
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise ImportError(
+            "NumPy is required for array conversions; install it with `pip install 'pulseroll[numpy]'`."
+        ) from exc
+    return np
+
+
+def as_pcm(data: Sequence[int] | bytes | bytearray | memoryview | array.array[int], sample_width: int = 2) -> array.array[int]:
+    """Convert integer PCM frames or little-endian raw bytes to ``array('b')`` (width 1) or ``array('h')`` (width 2)."""
+    width = validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+    typecode = "b" if width == 1 else "h"
+    if isinstance(data, array.array) and data.typecode == typecode:
+        return array.array(typecode, data)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+        if width == 2 and len(raw) % 2 != 0:
+            raise ValueError(f"16-bit PCM byte length must be even, got {len(raw)}.")
+        out = array.array(typecode)
+        out.frombytes(raw)
+        if width == 2 and array.array("h", [1]).tobytes() != b"\x01\x00":
+            out.byteswap()
+        return out
+    lo, hi = (-128, 127) if width == 1 else (-32768, 32767)
+    return array.array(typecode, (validate_int(v, min_value=lo, max_value=hi, name="sample") for v in data))
+
+
+def pcm_to_floats(pcm: array.array[int]) -> list[float]:
+    """Convert signed 8-bit (``'b'``), unsigned 8-bit (``'B'``), or signed 16-bit (``'h'``) PCM to ``[-1.0, 1.0)``."""
+    if not isinstance(pcm, array.array):
+        raise TypeError(f"Expected array.array, got {type(pcm).__name__}.")
+    if pcm.typecode == "b":
+        return [v / 128.0 for v in pcm]
+    if pcm.typecode == "B":
+        return [(v - 128) / 128.0 for v in pcm]
+    if pcm.typecode == "h":
+        return [v / 32768.0 for v in pcm]
+    raise ValueError(f"Unsupported PCM array typecode {pcm.typecode!r} (expected 'b', 'B', or 'h').")
+
+
+def floats_to_pcm(floats: Sequence[float], sample_width: int = 2) -> array.array[int]:
+    """Quantize normalized floats in ``[-1.0, 1.0)`` to signed 8-bit or 16-bit PCM."""
+    width = validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+    if width == 1:
+        scale, lo, hi, code = 128.0, -128, 127, "b"
+    else:
+        scale, lo, hi, code = 32768.0, -32768, 32767, "h"
+    out = array.array(code)
+    for sample in floats:
+        q = int(round(float(sample) * scale))
+        if q < lo:
+            q = lo
+        elif q > hi:
+            q = hi
+        out.append(q)
+    return out
+
+
+def decode_dpcm_1bit(raw: bytes | bytearray | memoryview, *, initial_level: int = 64) -> array.array[int]:
+    """Decode NES 2A03 1-bit DPCM bytes (LSB-first, +/-2 step in 0..127) to signed 8-bit PCM."""
+    level = validate_int(initial_level, min_value=0, max_value=127, name="initial_level")
+    out = array.array("b")
+    for byte in raw:
+        for bit in range(8):
+            if (byte >> bit) & 1:
+                if level <= 125:
+                    level += 2
+            else:
+                if level >= 2:
+                    level -= 2
+            out.append((level - 64) * 2)
+    return out
+
+
+def pcm_to_numpy(pcm: array.array[int], *, normalized: bool = True) -> Any:
+    """Convert a PCM ``array.array`` to a NumPy array without Python-level iteration."""
+    np = _import_numpy()
+    norm = validate_bool(normalized, name="normalized")
+    if pcm.typecode == "b":
+        arr = np.frombuffer(pcm, dtype=np.int8).copy()
+        return (arr.astype(np.float32) / np.float32(128.0)) if norm else arr
+    if pcm.typecode == "B":
+        arr = np.frombuffer(pcm, dtype=np.uint8).copy()
+        return ((arr.astype(np.float32) - np.float32(128.0)) / np.float32(128.0)) if norm else arr
+    if pcm.typecode == "h":
+        arr = np.frombuffer(pcm, dtype=np.int16).copy()
+        return (arr.astype(np.float32) / np.float32(32768.0)) if norm else arr
+    raise ValueError(f"Unsupported PCM array typecode {pcm.typecode!r}.")
+
+
+def numpy_to_pcm(arr: Any, *, sample_width: int | None = None) -> array.array[int]:
+    """Convert a NumPy integer or float array to signed 8-bit or 16-bit PCM without Python loops."""
+    np = _import_numpy()
+    a = np.asarray(arr)
+    if a.ndim != 1:
+        raise ValueError(f"Expected 1D audio array, got shape {a.shape}.")
+    if a.dtype == np.int8:
+        width = 1 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+        if width == 1:
+            out = array.array("b")
+            out.frombytes(a.tobytes())
+            return out
+        scaled = (a.astype(np.int16) << 8)
+        out16 = array.array("h")
+        out16.frombytes(scaled.tobytes())
+        return out16
+    if a.dtype == np.int16:
+        width = 2 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+        if width == 2:
+            out16 = array.array("h")
+            out16.frombytes(a.tobytes())
+            return out16
+        scaled8 = (a >> 8).astype(np.int8)
+        out8 = array.array("b")
+        out8.frombytes(scaled8.tobytes())
+        return out8
+    if np.issubdtype(a.dtype, np.floating):
+        width = 2 if sample_width is None else validate_int(sample_width, min_value=1, max_value=2, name="sample_width")
+        if width == 1:
+            q = np.clip(np.rint(a.astype(np.float64) * 128.0), -128, 127).astype(np.int8)
+            out8 = array.array("b")
+            out8.frombytes(q.tobytes())
+            return out8
+        q16 = np.clip(np.rint(a.astype(np.float64) * 32768.0), -32768, 32767).astype(np.int16)
+        out16 = array.array("h")
+        out16.frombytes(q16.tobytes())
+        return out16
+    raise TypeError(f"Unsupported NumPy dtype {a.dtype} for PCM conversion.")
+
+
+class SampleBuffer:
+    """Lazy-decoding sample audio container supporting raw pass-through via ``_pending``."""
+
+    __slots__ = ("name", "sample_rate", "depth", "loop_start", "loop_end", "loop_mode", "_pending", "_data")
+
+    def __init__(
+        self,
+        *,
+        name: str = "",
+        sample_rate: int = 8363,
+        depth: int = 16,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+        loop_mode: int = 0,
+        data: array.array[int] | None = None,
+        pending: tuple[bytes, Callable[[bytes], array.array[int]]] | None = None,
+    ) -> None:
+        self.name: str = name
+        self.sample_rate: int = validate_int(sample_rate, min_value=0, name="sample_rate")
+        self.depth: int = validate_int(depth, min_value=1, name="depth")
+        self.loop_start: int | None = validate_optional_int(loop_start, min_value=0, name="loop_start")
+        self.loop_end: int | None = validate_optional_int(loop_end, min_value=0, name="loop_end")
+        self.loop_mode: int = validate_int(loop_mode, min_value=0, name="loop_mode")
+        self._pending: tuple[bytes, Callable[[bytes], array.array[int]]] | None = pending
+        self._data: array.array[int] | None = data
+        if data is None and pending is None:
+            self._data = array.array("h" if depth == 16 else "b")
+
+    @property
+    def is_decoded(self) -> bool:
+        """Return True if sample PCM has already been decoded into memory."""
+        return self._data is not None
+
+    def raw_pending_bytes(self) -> bytes | None:
+        """Return undecoded raw payload bytes if still lazy, else ``None``."""
+        return None if self._pending is None else self._pending[0]
+
+    @property
+    def data(self) -> array.array[int]:
+        """Decoded PCM ``array.array`` (lazily decoded on first access)."""
+        if self._data is None:
+            assert self._pending is not None
+            raw, decoder = self._pending
+            self._data = decoder(raw)
+            self._pending = None
+        return self._data
+
+    @data.setter
+    def data(self, value: array.array[int]) -> None:
+        if not isinstance(value, array.array):
+            raise TypeError(f"Expected array.array, got {type(value).__name__}.")
+        self._data = value
+        self._pending = None
+
+    def to_floats(self) -> list[float]:
+        """Return decoded sample frames normalized to ``[-1.0, 1.0)``."""
+        return pcm_to_floats(self.data)
+
+    def to_numpy(self, *, normalized: bool = True) -> Any:
+        """Return decoded sample frames as a NumPy array (requires optional NumPy)."""
+        return pcm_to_numpy(self.data, normalized=normalized)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SampleBuffer):
+            return NotImplemented
+        if (
+            self.name != other.name
+            or self.sample_rate != other.sample_rate
+            or self.depth != other.depth
+            or self.loop_start != other.loop_start
+            or self.loop_end != other.loop_end
+            or self.loop_mode != other.loop_mode
+        ):
+            return False
+        if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
+            return self._pending[0] == other._pending[0]
+        return self.data == other.data
+
+
+class Wavetable:
+    """Lazy-decoding chip wavetable container supporting raw pass-through via ``_pending``."""
+
+    __slots__ = ("width", "max_val", "_pending", "_data")
+
+    def __init__(
+        self,
+        *,
+        width: int = 32,
+        max_val: int = 31,
+        data: Sequence[int] | None = None,
+        pending: tuple[bytes, Callable[[bytes], list[int]]] | None = None,
+    ) -> None:
+        self.width: int = validate_int(width, min_value=0, name="width")
+        self.max_val: int = validate_int(max_val, min_value=0, name="max_val")
+        self._pending: tuple[bytes, Callable[[bytes], list[int]]] | None = pending
+        self._data: list[int] | None = None if data is None else list(data)
+        if data is None and pending is None:
+            self._data = [0] * self.width
+
+    @property
+    def is_decoded(self) -> bool:
+        return self._data is not None
+
+    def raw_pending_bytes(self) -> bytes | None:
+        return None if self._pending is None else self._pending[0]
+
+    @property
+    def data(self) -> list[int]:
+        """Decoded integer wavetable steps (lazily decoded on first access)."""
+        if self._data is None:
+            assert self._pending is not None
+            raw, decoder = self._pending
+            self._data = decoder(raw)
+            self._pending = None
+        return self._data
+
+    @data.setter
+    def data(self, value: Sequence[int]) -> None:
+        self._data = [validate_int(v, name="step") for v in value]
+        self.width = len(self._data)
+        self._pending = None
+
+    def to_numpy(self, *, normalized: bool = True) -> Any:
+        """Return wavetable steps as a NumPy array (normalized to ``[-1.0, 1.0]`` when requested)."""
+        np = _import_numpy()
+        arr = np.asarray(self.data, dtype=np.int32)
+        if not validate_bool(normalized, name="normalized"):
+            return arr
+        if self.max_val <= 0:
+            return np.zeros(len(arr), dtype=np.float32)
+        return ((arr.astype(np.float32) / np.float32(self.max_val)) * np.float32(2.0)) - np.float32(1.0)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Wavetable):
+            return NotImplemented
+        if self.width != other.width or self.max_val != other.max_val:
+            return False
+        if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
+            return self._pending[0] == other._pending[0]
+        return self.data == other.data

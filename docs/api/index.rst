@@ -3,9 +3,44 @@ API Reference
 
 Public symbols exported by :mod:`pulseroll`.
 
-.. automodule:: pulseroll
+Loading & Probing
+-----------------
+
+.. automodule:: pulseroll.loader
    :members:
-   :imported-members:
+
+.. automodule:: pulseroll.probe
+   :members:
+
+Core Data Model
+---------------
+
+.. automodule:: pulseroll.types
+   :members:
+
+.. automodule:: pulseroll.effects
+   :members:
+
+.. automodule:: pulseroll.song
+   :members:
+
+Timing Engine
+-------------
+
+.. automodule:: pulseroll.timing
+   :members:
+
+PCM & Wavetables
+----------------
+
+.. automodule:: pulseroll.pcm
+   :members:
+
+Views
+-----
+
+.. automodule:: pulseroll.views
+   :members:
 
 Exceptions
 ----------

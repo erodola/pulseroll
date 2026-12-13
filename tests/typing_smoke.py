@@ -10,13 +10,36 @@ from typing import TYPE_CHECKING, Any
 
 import pulseroll
 from pulseroll import (
+    Cell,
+    CellView,
+    Effect,
+    EffectInfo,
+    EffectView,
+    EventKind,
     FormatError,
+    LoopRules,
+    OrderMatrix,
+    PlaybackRowView,
+    PlayedRow,
+    ProbeResult,
     PulserollError,
+    RowView,
+    SampleBuffer,
+    Song,
+    SongDifference,
+    SongView,
+    Subsong,
+    SubsongView,
+    TimingEvent,
+    TimingSetup,
+    Track,
     TruncatedDataError,
     UnsupportedFormatError,
+    Wavetable,
 )
 
 if TYPE_CHECKING:
+    import array  # noqa: F401
     from typing_extensions import assert_type
 else:
 
@@ -36,8 +59,45 @@ def check_package() -> str:
     return version
 
 
+def check_core_types() -> None:
+    fx = assert_type(Effect("F", 6), Effect)
+    assert_type(fx.raw(), str)
+    cell = assert_type(Cell("C-4", 0, 15, (fx,)), Cell)
+    assert_type(cell.get_effect(0), "Effect | None")
+    track = assert_type(Track(64), Track)
+    assert_type(track.n_rows, int)
+    orders = assert_type(OrderMatrix(4), OrderMatrix)
+    assert_type(orders[0, 0], int)
+    assert_type(orders[0], "tuple[int, ...]")
+    sub = assert_type(Subsong(4), Subsong)
+    assert_type(sub.n_channels, int)
+    pcm = assert_type(pulseroll.floats_to_pcm([0.0, 0.5], 2), "array.array[int]")
+    assert_type(pulseroll.pcm_to_floats(pcm), "list[float]")
+    assert_type(pulseroll.probe_bytes(b"unknown"), ProbeResult)
+    assert_type(pulseroll.detect_format_from_bytes(b"unknown"), "str | None")
+    _ = (
+        CellView,
+        EffectInfo,
+        EffectView,
+        EventKind,
+        LoopRules,
+        PlaybackRowView,
+        PlayedRow,
+        RowView,
+        SampleBuffer,
+        Song,
+        SongDifference,
+        SongView,
+        SubsongView,
+        TimingEvent,
+        TimingSetup,
+        Wavetable,
+    )
+
+
 def main() -> None:
     check_package()
+    check_core_types()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,285 @@
+"""Frame/tick/groove-driven playback timing engine shared across all chip-tracker formats."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import NamedTuple
+
+from ._validation import validate_float, validate_int
+
+__all__ = [
+    "EventKind",
+    "LoopRules",
+    "PlayedRow",
+    "TimingEvent",
+    "TimingSetup",
+    "simulate",
+]
+
+
+class EventKind(Enum):
+    """Canonical timing and flow-control events extracted from a played row."""
+
+    SET_SPEED = "set_speed"
+    SET_GROOVE = "set_groove"
+    SET_TICK_HZ = "set_tick_hz"
+    SET_VIRTUAL_TEMPO = "set_virtual_tempo"
+    JUMP_ORDER = "jump_order"
+    BREAK_ROW = "break_row"
+    HALT = "halt"
+    ROW_DELAY = "row_delay"
+    FINE_ROW_DELAY = "fine_row_delay"
+    LOOP_START = "loop_start"
+    LOOP_END = "loop_end"
+
+
+@dataclass(frozen=True, slots=True)
+class TimingEvent:
+    """One timing or flow-control command occurring on a row."""
+
+    kind: EventKind
+    arg: int = 0
+    arg2: int = -1
+    float_arg: float = 0.0
+    channel: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LoopRules:
+    """Format-specific rules for pattern loops, order jumps, breaks, and halts."""
+
+    reset_loops_on_order_change: bool = True
+    jump_out_of_range_restarts: bool = True
+    halt_stops_immediately: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class TimingSetup:
+    """Complete playback timing specification for one subsong.
+
+    Format handlers translate their native effects into :class:`TimingEvent`
+    sequences via ``row_events(order_idx, row)`` while :func:`simulate` executes
+    the frame-clock, groove, loop, and cycle-termination state machine.
+    """
+
+    n_orders: int
+    n_rows_for_order: Callable[[int], int]
+    row_events: Callable[[int, int], Sequence[TimingEvent]]
+    tick_hz: float = 60.0
+    speeds: tuple[int, ...] = (6,)
+    grooves: tuple[tuple[int, ...], ...] = ()
+    virtual_tempo: tuple[int, int] = (150, 150)
+    start_order: int = 0
+    restart_order: int = 0
+    loop_rules: LoopRules = LoopRules()
+    tick_duration: Callable[[float, tuple[int, int]], float] | None = None
+    row_duration: Callable[[int, int, int, float, tuple[int, int]], float] | None = None
+
+
+class PlayedRow(NamedTuple):
+    """One row visited during playback simulation."""
+
+    visit_idx: int
+    order_idx: int
+    row: int
+    start_sec: float
+    end_sec: float
+    ticks: int
+    tick_hz: float
+    jumped: bool
+
+
+def _default_tick_seconds(tick_hz: float, virtual_tempo: tuple[int, int]) -> float:
+    vnum, vden = virtual_tempo
+    if vnum <= 0 or vden <= 0:
+        return 1.0 / tick_hz
+    return (vden / vnum) / tick_hz
+
+
+def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[PlayedRow]:
+    """Yield :class:`PlayedRow` entries in playback order until halt or loop revisit.
+
+    :raises RuntimeError: If playback exceeds ``max_steps`` visited rows.
+    """
+    step_limit = validate_int(max_steps, min_value=1, name="max_steps")
+    n_orders = validate_int(setup.n_orders, min_value=0, name="n_orders")
+    if n_orders == 0:
+        return
+
+    tick_hz = validate_float(setup.tick_hz, min_value=0.001, name="tick_hz")
+    if not setup.speeds:
+        raise ValueError("TimingSetup.speeds must contain at least one speed entry.")
+    active_speeds: tuple[int, ...] = tuple(
+        validate_int(s, min_value=1, max_value=255, name="speed") for s in setup.speeds
+    )
+    vnum, vden = setup.virtual_tempo
+    virtual_tempo: tuple[int, int] = (
+        validate_int(vnum, min_value=1, name="virtual_tempo[0]"),
+        validate_int(vden, min_value=1, name="virtual_tempo[1]"),
+    )
+
+    order_idx = setup.start_order if 0 <= setup.start_order < n_orders else 0
+    restart_order = setup.restart_order if 0 <= setup.restart_order < n_orders else 0
+    row = 0
+    groove_step = 0
+    elapsed = 0.0
+    visit_idx = 0
+    jumped = False
+
+    loop_start: dict[int, int] = {}
+    loop_count: dict[int, int] = {}
+    visited: set[tuple[int, int, tuple[tuple[int, int], ...]]] = set()
+
+    tick_fn = setup.tick_duration or _default_tick_seconds
+    row_fn = setup.row_duration
+    rules = setup.loop_rules
+
+    while True:
+        if order_idx >= n_orders or order_idx < 0:
+            order_idx = restart_order
+            row = 0
+            jumped = True
+            if rules.reset_loops_on_order_change:
+                loop_start.clear()
+                loop_count.clear()
+
+        n_rows = setup.n_rows_for_order(order_idx)
+        if n_rows <= 0:
+            order_idx += 1
+            row = 0
+            continue
+        if row >= n_rows:
+            row = 0
+
+        loops_key = tuple(sorted((ch, cnt) for ch, cnt in loop_count.items() if cnt > 0))
+        state_key = (order_idx, row, loops_key)
+        if state_key in visited:
+            return
+        visited.add(state_key)
+
+        if visit_idx >= step_limit:
+            raise RuntimeError(f"Playback exceeded max_steps={step_limit}; possible runaway loop.")
+
+        events = setup.row_events(order_idx, row)
+
+        jump_target: int | None = None
+        break_target: int | None = None
+        halt = False
+        row_delay = 0
+        fine_delay = 0
+        loop_jump_row: int | None = None
+
+        for ev in events:
+            kind = ev.kind
+            if kind is EventKind.SET_SPEED:
+                if ev.arg >= 1:
+                    if ev.arg2 < 0:
+                        active_speeds = (ev.arg,)
+                        groove_step = 0
+                    else:
+                        slot = ev.arg2
+                        lst = list(active_speeds)
+                        if slot >= len(lst):
+                            lst.extend([lst[-1]] * (slot - len(lst) + 1))
+                        lst[slot] = ev.arg
+                        active_speeds = tuple(lst)
+            elif kind is EventKind.SET_GROOVE:
+                if 0 <= ev.arg < len(setup.grooves) and setup.grooves[ev.arg]:
+                    active_speeds = tuple(max(1, s) for s in setup.grooves[ev.arg])
+                    groove_step = 0
+            elif kind is EventKind.SET_TICK_HZ:
+                if ev.float_arg > 0.0:
+                    tick_hz = ev.float_arg
+            elif kind is EventKind.SET_VIRTUAL_TEMPO:
+                new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
+                new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
+                virtual_tempo = (new_num, new_den)
+            elif kind is EventKind.JUMP_ORDER:
+                jump_target = ev.arg
+            elif kind is EventKind.BREAK_ROW:
+                break_target = max(0, ev.arg)
+            elif kind is EventKind.HALT:
+                halt = True
+            elif kind is EventKind.ROW_DELAY:
+                if ev.arg > 0:
+                    row_delay = max(row_delay, ev.arg)
+            elif kind is EventKind.FINE_ROW_DELAY:
+                if ev.arg > 0:
+                    fine_delay += ev.arg
+            elif kind is EventKind.LOOP_START:
+                loop_start[ev.channel] = row
+            elif kind is EventKind.LOOP_END:
+                if ev.arg > 0:
+                    ch = ev.channel
+                    remaining = loop_count.get(ch, 0)
+                    if remaining == 0:
+                        loop_count[ch] = ev.arg
+                        loop_jump_row = loop_start.get(ch, 0)
+                    elif remaining > 1:
+                        loop_count[ch] = remaining - 1
+                        loop_jump_row = loop_start.get(ch, 0)
+                    else:
+                        loop_count.pop(ch, None)
+
+        base_speed = active_speeds[groove_step % len(active_speeds)]
+        ticks = base_speed * (1 + row_delay) + fine_delay
+        if row_fn is not None:
+            dur = row_fn(order_idx, row, ticks, tick_hz, virtual_tempo)
+        else:
+            dur = ticks * tick_fn(tick_hz, virtual_tempo)
+
+        start_sec = elapsed
+        end_sec = elapsed + dur
+        elapsed = end_sec
+
+        yield PlayedRow(
+            visit_idx=visit_idx,
+            order_idx=order_idx,
+            row=row,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            ticks=ticks,
+            tick_hz=tick_hz * (virtual_tempo[0] / virtual_tempo[1]),
+            jumped=jumped,
+        )
+        visit_idx += 1
+        groove_step = (groove_step + 1) % len(active_speeds)
+
+        if halt and rules.halt_stops_immediately:
+            return
+
+        # Resolve next play position
+        if loop_jump_row is not None:
+            row = loop_jump_row
+            jumped = True
+            continue
+
+        if jump_target is not None or break_target is not None:
+            next_order = jump_target if jump_target is not None else order_idx + 1
+            next_row = break_target if break_target is not None else 0
+            if next_order < 0 or next_order >= n_orders:
+                if rules.jump_out_of_range_restarts:
+                    next_order = restart_order
+                    next_row = 0
+                else:
+                    return
+            if next_order != order_idx and rules.reset_loops_on_order_change:
+                loop_start.clear()
+                loop_count.clear()
+            order_idx = next_order
+            row = next_row
+            jumped = True
+            continue
+
+        if row + 1 < n_rows:
+            row += 1
+            jumped = False
+        else:
+            order_idx += 1
+            row = 0
+            jumped = False
+            if rules.reset_loops_on_order_change:
+                loop_start.clear()
+                loop_count.clear()

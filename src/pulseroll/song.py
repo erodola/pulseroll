@@ -1,0 +1,1115 @@
+"""Abstract base class for structured chip-tracker songs."""
+
+from __future__ import annotations
+
+import copy
+import io
+import os
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Any, BinaryIO, Literal, TypeVar
+
+from . import _diff, _io
+from ._validation import (
+    SPECIAL_NOTES,
+    note_to_semitone,
+    parse_note,
+    semitone_to_note,
+    validate_bool,
+    validate_int,
+    validate_note,
+    validate_optional_int,
+)
+from .effects import Effect, EffectInfo, parse_effect_text
+from .timing import TimingEvent, TimingSetup, simulate
+from .types import Cell, OrderMatrix, Subsong, Track
+from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
+
+__all__ = ["Song", "UNSET"]
+
+
+class _UnsetType:
+    """Sentinel distinguishing omitted arguments from explicit ``None``."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Any = _UnsetType()
+
+TSong = TypeVar("TSong", bound="Song")
+
+
+class Song(ABC):
+    """Base class shared by all structured chip-tracker formats.
+
+    Every song contains one or more :class:`~pulseroll.Subsong` entries, each
+    backed by a per-channel :class:`~pulseroll.OrderMatrix` and single-channel
+    lazy :class:`~pulseroll.Track` patterns. All cell readers and writers use
+    one uniform 0-based coordinate order: ``(order_idx, row, channel)``.
+    """
+
+    FORMAT_NAME: str = "generic"
+    MAX_EFFECT_COLUMNS: int = 8
+    EFFECT_CODE_WIDTH: int = 1
+    ALLOW_MISSING_EFFECT_PARAM: bool = False
+    MIN_SEMITONE: int = 0
+    MAX_SEMITONE: int = 119
+    ALLOWED_SPECIAL_NOTES: frozenset[str] = SPECIAL_NOTES
+    MIN_VOLUME: int | None = 0
+    MAX_VOLUME: int | None = 64
+    GLOBAL_EFFECT_CODES: frozenset[str] = frozenset()
+    MAX_INSTRUMENTS: int = 256
+    IMMUTABLE_SHARED_TRACK_ZERO: bool = False
+
+    def __init__(
+        self,
+        *,
+        n_channels: int = 4,
+        n_rows: int = 64,
+        title: str = "",
+        author: str = "",
+        system: str = "",
+        tracker: str = "",
+        tick_hz: float = 60.0,
+        speeds: Sequence[int] = (6,),
+        shared_track_pool: bool = False,
+        supports_transposes: bool = False,
+    ) -> None:
+        self.title: str = title
+        self.author: str = author
+        self.system: str = system
+        self.tracker: str = tracker
+        self.subsongs: list[Subsong] = [
+            Subsong(
+                n_channels,
+                n_rows=n_rows,
+                tick_hz=tick_hz,
+                speeds=speeds,
+                shared_track_pool=shared_track_pool,
+                supports_transposes=supports_transposes,
+            )
+        ]
+        self.current_subsong: int = 0
+        self.instruments: list[Any] = []
+        self.wavetables: list[Any] = []
+        self.samples: list[Any] = []
+        self.load_warnings: list[str] = []
+        self._preloaded: tuple[object, bytes] | None = None
+
+    # ------------------------------------------------------------------
+    # Subsong management and convenience properties
+    # ------------------------------------------------------------------
+
+    @property
+    def n_subsongs(self) -> int:
+        return len(self.subsongs)
+
+    @property
+    def subsong(self) -> Subsong:
+        return self.subsongs[self.current_subsong]
+
+    @property
+    def orders(self) -> OrderMatrix:
+        return self.subsong.orders
+
+    @property
+    def n_channels(self) -> int:
+        return self.subsong.n_channels
+
+    @property
+    def n_orders(self) -> int:
+        return self.subsong.n_orders
+
+    @property
+    def n_rows(self) -> int:
+        return self.subsong.n_rows
+
+    def _resolve_subsong(self, subsong: int | None) -> tuple[int, Subsong]:
+        idx = self.current_subsong if subsong is None else validate_int(
+            subsong, min_value=0, max_value=len(self.subsongs) - 1, name="subsong"
+        )
+        return idx, self.subsongs[idx]
+
+    def select_subsong(self, idx: int) -> Subsong:
+        """Make subsong ``idx`` (0-based) the active subsong and return it."""
+        target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
+        self.current_subsong = target
+        return self.subsongs[target]
+
+    def add_subsong(self, name: str = "") -> int:
+        """Append a new subsong matching the current subsong's channel count and return its index."""
+        if not isinstance(name, str):
+            raise TypeError(f"Expected str for subsong name, got {type(name).__name__}.")
+        base = self.subsong
+        new_sub = Subsong(
+            base.n_channels,
+            n_rows=base.n_rows,
+            name=name,
+            tick_hz=base.tick_hz,
+            speeds=list(base.speeds),
+            effect_columns=list(base.effect_columns),
+            shared_track_pool=base.shared_track_pool,
+            supports_transposes=base.orders.has_transposes,
+        )
+        if base.shared_track_pool:
+            new_sub.tracks = [base.tracks[0] for _ in range(base.n_channels)]
+        self.subsongs.append(new_sub)
+        return len(self.subsongs) - 1
+
+    def remove_subsong(self, idx: int) -> None:
+        """Remove subsong ``idx`` (at least one subsong must remain)."""
+        if len(self.subsongs) <= 1:
+            raise ValueError("Cannot remove the last remaining subsong.")
+        target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
+        self.subsongs.pop(target)
+        if self.current_subsong >= len(self.subsongs):
+            self.current_subsong = len(self.subsongs) - 1
+
+    # ------------------------------------------------------------------
+    # Format validation hooks
+    # ------------------------------------------------------------------
+
+    def _validate_note_value(self, note: object) -> str:
+        return validate_note(
+            note,
+            min_semitone=self.MIN_SEMITONE,
+            max_semitone=self.MAX_SEMITONE,
+            allowed_special=self.ALLOWED_SPECIAL_NOTES,
+            allow_empty=True,
+        )
+
+    def _validate_instrument_value(self, instrument: object) -> int | None:
+        return validate_optional_int(
+            instrument,
+            min_value=0,
+            max_value=self.MAX_INSTRUMENTS - 1,
+            name="instrument",
+        )
+
+    def _validate_volume_value(self, volume: object) -> int | None:
+        if volume is None:
+            return None
+        if self.MIN_VOLUME is None or self.MAX_VOLUME is None:
+            raise NotImplementedError(f"{self.FORMAT_NAME} does not support a cell volume column.")
+        return validate_int(volume, min_value=self.MIN_VOLUME, max_value=self.MAX_VOLUME, name="volume")
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        if effect is None or effect == "":
+            return None
+        if isinstance(effect, Effect):
+            if len(effect.code) != self.EFFECT_CODE_WIDTH:
+                raise ValueError(
+                    f"{self.FORMAT_NAME} effect code must have width {self.EFFECT_CODE_WIDTH}, got {effect.code!r}."
+                )
+            if effect.param is None and not self.ALLOW_MISSING_EFFECT_PARAM:
+                raise ValueError(f"{self.FORMAT_NAME} requires an explicit effect parameter (got {effect!r}).")
+            return effect
+        if isinstance(effect, str):
+            return parse_effect_text(
+                effect,
+                code_width=self.EFFECT_CODE_WIDTH,
+                allow_missing_param=self.ALLOW_MISSING_EFFECT_PARAM,
+            )
+        raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
+
+    def _is_global_effect(self, effect: Effect) -> bool:
+        return effect.code in self.GLOBAL_EFFECT_CODES
+
+    def _validate_coords(
+        self,
+        sub: Subsong,
+        order_idx: int,
+        row: int,
+        channel: int,
+    ) -> tuple[int, int, int, int]:
+        o = validate_int(order_idx, min_value=0, max_value=sub.n_orders - 1, name="order_idx")
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        track_idx = sub.orders.get(o, ch)
+        track = sub.get_track(ch, track_idx)
+        max_rows = track.n_rows if track is not None else sub.n_rows
+        r = validate_int(row, min_value=0, max_value=max_rows - 1, name="row")
+        return o, r, ch, track_idx
+
+    def _guard_mutable_track(self, sub: Subsong, track_idx: int) -> None:
+        if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and track_idx == 0:
+            raise ValueError(
+                f"{self.FORMAT_NAME} track 0 is the immutable empty track; assign a non-zero track index first."
+            )
+
+    # ------------------------------------------------------------------
+    # Cell & effect reading and editing: uniform (order_idx, row, channel)
+    # ------------------------------------------------------------------
+
+    def get_track(self, channel: int, track_idx: int, *, subsong: int | None = None) -> Track | None:
+        """Return the stored :class:`Track` for ``(channel, track_idx)``, or ``None``."""
+        _, sub = self._resolve_subsong(subsong)
+        return sub.get_track(channel, track_idx)
+
+    def get_track_at(self, order_idx: int, channel: int, *, subsong: int | None = None) -> Track | None:
+        """Return the :class:`Track` referenced by ``orders[order_idx, channel]``."""
+        _, sub = self._resolve_subsong(subsong)
+        return sub.get_track_at(order_idx, channel)
+
+    def get_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        subsong: int | None = None,
+    ) -> CellView:
+        """Return an immutable :class:`CellView` at ``(order_idx, row, channel)`` without materializing empty cells."""
+        _, sub = self._resolve_subsong(subsong)
+        o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        track = sub.get_track(ch, track_idx)
+        if track is None:
+            return CellView(o, r, ch, track_idx, "", None, None, ())
+        cell = track.peek_cell(r)
+        return CellView(o, r, ch, track_idx, cell.note, cell.instrument, cell.volume, cell.effects)
+
+    def get_cell_raw(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        subsong: int | None = None,
+    ) -> Cell:
+        """Return the live mutable :class:`Cell` at ``(order_idx, row, channel)``."""
+        _, sub = self._resolve_subsong(subsong)
+        o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        self._guard_mutable_track(sub, track_idx)
+        track = sub.ensure_track(ch, track_idx)
+        return track.get_cell(r)
+
+    def set_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        note: str | Any = UNSET,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effects: Sequence[Effect | str | None] | Any = UNSET,
+        subsong: int | None = None,
+    ) -> None:
+        """Edit one or more fields of the cell at ``(order_idx, row, channel)`` with edit-time validation."""
+        _, sub = self._resolve_subsong(subsong)
+        _, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        self._guard_mutable_track(sub, track_idx)
+
+        new_note = UNSET if note is UNSET else self._validate_note_value(note)
+        new_inst = UNSET if instrument is UNSET else self._validate_instrument_value(instrument)
+        new_vol = UNSET if volume is UNSET else self._validate_volume_value(volume)
+        new_effects: tuple[Effect | None, ...] | Any = UNSET
+        if effects is not UNSET:
+            max_cols = sub.effect_columns[ch]
+            if len(effects) > max_cols:
+                raise ValueError(
+                    f"Channel {ch} has {max_cols} effect column(s); got {len(effects)} effects."
+                )
+            coerced = [self._coerce_effect(fx) for fx in effects]
+            end = len(coerced)
+            while end > 0 and coerced[end - 1] is None:
+                end -= 1
+            new_effects = tuple(coerced[:end])
+
+        track = sub.ensure_track(ch, track_idx)
+        cell = track.peek_cell(r).copy()
+        if new_note is not UNSET:
+            cell.note = new_note
+        if new_inst is not UNSET:
+            cell.instrument = new_inst
+        if new_vol is not UNSET:
+            cell.volume = new_vol
+        if new_effects is not UNSET:
+            cell.effects = new_effects
+        track.set_cell(r, cell)
+
+    def set_note(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        note: str = "",
+        *,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effect: Effect | str | None | Any = UNSET,
+        column: int = 0,
+        subsong: int | None = None,
+    ) -> None:
+        """Write a note (and optionally instrument, volume, and one effect column) at ``(order_idx, row, channel)``."""
+        self.set_cell(
+            order_idx,
+            row,
+            channel,
+            note=note,
+            instrument=instrument,
+            volume=volume,
+            subsong=subsong,
+        )
+        if effect is not UNSET:
+            self.set_effect(order_idx, row, channel, effect, column=column, if_occupied="replace", subsong=subsong)
+
+    def set_volume(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        volume: int | None,
+        *,
+        subsong: int | None = None,
+    ) -> None:
+        """Set or clear the volume column at ``(order_idx, row, channel)``."""
+        self.set_cell(order_idx, row, channel, volume=volume, subsong=subsong)
+
+    def set_effect(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        effect: Effect | str | None,
+        *,
+        column: int = 0,
+        if_occupied: Literal["replace", "free_column", "free_channel", "raise"] = "replace",
+        subsong: int | None = None,
+    ) -> tuple[int, int]:
+        """Write or clear an effect at ``(order_idx, row, channel)`` and return ``(written_channel, written_column)``."""
+        if if_occupied not in ("replace", "free_column", "free_channel", "raise"):
+            raise ValueError(
+                f"Invalid if_occupied policy {if_occupied!r}; expected 'replace', 'free_column', 'free_channel', or 'raise'."
+            )
+        _, sub = self._resolve_subsong(subsong)
+        o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        max_cols = sub.effect_columns[ch]
+        col = validate_int(column, min_value=0, max_value=max_cols - 1, name="column")
+        coerced = self._coerce_effect(effect)
+
+        if coerced is None:
+            self._guard_mutable_track(sub, track_idx)
+            track = sub.get_track(ch, track_idx)
+            if track is not None:
+                cell = track.peek_cell(r).copy()
+                cell.set_effect(col, None)
+                track.set_cell(r, cell)
+            return ch, col
+
+        def _existing_at(target_ch: int, target_col: int) -> Effect | None:
+            t_idx = sub.orders.get(o, target_ch)
+            tr = sub.get_track(target_ch, t_idx)
+            if tr is None or r >= tr.n_rows:
+                return None
+            return tr.peek_cell(r).get_effect(target_col)
+
+        existing = _existing_at(ch, col)
+        target_ch, target_col = ch, col
+
+        if existing is not None:
+            if if_occupied == "raise":
+                raise ValueError(
+                    f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {existing.raw()!r}."
+                )
+            if if_occupied == "replace":
+                if self._is_global_effect(existing) and existing.code != coerced.code:
+                    raise ValueError(
+                        f"Refusing to overwrite global effect {existing.raw()!r} with {coerced.raw()!r}; "
+                        "clear it explicitly or use if_occupied='free_column'/'free_channel'."
+                    )
+            elif if_occupied == "free_column":
+                found_col: int | None = None
+                for cand_col in range(sub.effect_columns[ch]):
+                    if _existing_at(ch, cand_col) is None:
+                        found_col = cand_col
+                        break
+                if found_col is None:
+                    raise ValueError(f"No free effect column at (order={o}, row={r}, channel={ch}).")
+                target_col = found_col
+            elif if_occupied == "free_channel":
+                found_pair: tuple[int, int] | None = None
+                # Search starting from the requested channel, wrapping around
+                for offset in range(sub.n_channels):
+                    cand_ch = (ch + offset) % sub.n_channels
+                    t_idx = sub.orders.get(o, cand_ch)
+                    if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and t_idx == 0:
+                        continue
+                    for cand_col in range(sub.effect_columns[cand_ch]):
+                        if _existing_at(cand_ch, cand_col) is None:
+                            found_pair = (cand_ch, cand_col)
+                            break
+                    if found_pair is not None:
+                        break
+                if found_pair is None:
+                    raise ValueError(f"No free effect slot across any channel at (order={o}, row={r}).")
+                target_ch, target_col = found_pair
+
+        target_track_idx = sub.orders.get(o, target_ch)
+        self._guard_mutable_track(sub, target_track_idx)
+        target_track = sub.ensure_track(target_ch, target_track_idx)
+        cell = target_track.peek_cell(r).copy()
+        cell.set_effect(target_col, coerced)
+        target_track.set_cell(r, cell)
+        return target_ch, target_col
+
+    def clear_effect(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        column: int | None = None,
+        subsong: int | None = None,
+    ) -> None:
+        """Clear one effect column (or all effect columns when ``column=None``) at ``(order_idx, row, channel)``."""
+        _, sub = self._resolve_subsong(subsong)
+        _, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        self._guard_mutable_track(sub, track_idx)
+        track = sub.get_track(ch, track_idx)
+        if track is None:
+            return
+        cell = track.peek_cell(r).copy()
+        if column is None:
+            cell.effects = ()
+        else:
+            col = validate_int(column, min_value=0, max_value=sub.effect_columns[ch] - 1, name="column")
+            cell.set_effect(col, None)
+        track.set_cell(r, cell)
+
+    def clear_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        preserve_global_effects: bool = False,
+        subsong: int | None = None,
+    ) -> None:
+        """Clear the cell at ``(order_idx, row, channel)``, optionally keeping global timing/flow effects."""
+        _, sub = self._resolve_subsong(subsong)
+        _, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+        self._guard_mutable_track(sub, track_idx)
+        track = sub.get_track(ch, track_idx)
+        if track is None:
+            return
+        if not preserve_global_effects:
+            track.set_cell(r, Cell())
+            return
+        old = track.peek_cell(r)
+        kept = [fx if (fx is not None and self._is_global_effect(fx)) else None for fx in old.effects]
+        track.set_cell(r, Cell("", None, None, kept))
+
+    def clear_channel_notes(
+        self,
+        channel: int,
+        *,
+        preserve_global_effects: bool = True,
+        subsong: int | None = None,
+    ) -> None:
+        """Clear all notes/instruments/volumes in ``channel`` across its order-referenced tracks."""
+        _, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        seen: set[int] = set()
+        for track_idx in sub.orders.channel_order(ch):
+            if track_idx in seen:
+                continue
+            seen.add(track_idx)
+            if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and track_idx == 0:
+                continue
+            track = sub.get_track(ch, track_idx)
+            if track is None:
+                continue
+            for r, cell in list(track.iter_nonempty()):
+                if preserve_global_effects:
+                    kept = [fx if (fx is not None and self._is_global_effect(fx)) else None for fx in cell.effects]
+                    track.set_cell(r, Cell("", None, None, kept))
+                else:
+                    track.set_cell(r, Cell())
+
+    def set_channel_enabled(
+        self,
+        channel: int,
+        enabled: bool,
+        *,
+        subsong: int | None = None,
+    ) -> None:
+        """Mute or unmute ``channel`` in the specified subsong."""
+        _, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        sub.channel_enabled[ch] = validate_bool(enabled, name="enabled")
+
+    # ------------------------------------------------------------------
+    # Bulk editing & cleanup
+    # ------------------------------------------------------------------
+
+    def transpose(
+        self,
+        semitones: int,
+        *,
+        channels: Iterable[int] | None = None,
+        instruments: Iterable[int] | None = None,
+        orders: Iterable[int] | None = None,
+        subsong: int | None = None,
+        clamp: bool = False,
+    ) -> None:
+        """Transpose pitch notes by ``semitones`` without double-transposing shared tracks."""
+        delta = validate_int(semitones, name="semitones")
+        clamp_flag = validate_bool(clamp, name="clamp")
+        if delta == 0:
+            return
+        _, sub = self._resolve_subsong(subsong)
+        ch_set = (
+            set(range(sub.n_channels))
+            if channels is None
+            else {validate_int(c, min_value=0, max_value=sub.n_channels - 1, name="channel") for c in channels}
+        )
+        ins_set = (
+            None
+            if instruments is None
+            else {validate_int(i, min_value=0, name="instrument") for i in instruments}
+        )
+        order_set = (
+            range(sub.n_orders)
+            if orders is None
+            else [validate_int(o, min_value=0, max_value=sub.n_orders - 1, name="order_idx") for o in orders]
+        )
+
+        # Deduplicate Track objects by identity so repeated orders / shared pools transpose once.
+        tracks_to_edit: list[Track] = []
+        seen_ids: set[int] = set()
+        for o in order_set:
+            for ch in ch_set:
+                t_idx = sub.orders.get(o, ch)
+                if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and t_idx == 0:
+                    continue
+                track = sub.get_track(ch, t_idx)
+                if track is not None and id(track) not in seen_ids:
+                    seen_ids.add(id(track))
+                    tracks_to_edit.append(track)
+
+        # Two-pass validate then mutate so failures leave the song unchanged.
+        planned: list[tuple[Track, int, str]] = []
+        for track in tracks_to_edit:
+            for r, cell in track.iter_nonempty():
+                if not cell.note or parse_note(cell.note) is None:
+                    continue
+                if ins_set is not None and cell.instrument not in ins_set:
+                    continue
+                shifted = note_to_semitone(cell.note) + delta
+                if shifted < self.MIN_SEMITONE or shifted > self.MAX_SEMITONE:
+                    if not clamp_flag:
+                        lo = semitone_to_note(self.MIN_SEMITONE)
+                        hi = semitone_to_note(self.MAX_SEMITONE)
+                        raise ValueError(
+                            f"Transposing {cell.note!r} by {delta:+d} leaves allowed range {lo}..{hi}."
+                        )
+                    shifted = max(self.MIN_SEMITONE, min(self.MAX_SEMITONE, shifted))
+                planned.append((track, r, semitone_to_note(shifted)))
+
+        for track, r, new_note in planned:
+            updated = track.peek_cell(r).copy()
+            updated.note = new_note
+            track.set_cell(r, updated)
+
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int = 0,
+        dst_subsong: int | None = None,
+    ) -> None:
+        """Copy one track from ``other`` into this song, validating all cells against this format."""
+        if not isinstance(other, Song):
+            raise TypeError(f"Expected Song for other, got {type(other).__name__}.")
+        _, src_sub = other._resolve_subsong(src_subsong)
+        _, dst_sub = self._resolve_subsong(dst_subsong)
+        src_track = src_sub.get_track(src_channel, src_track_idx)
+        if src_track is None:
+            raise KeyError(f"Source track (channel={src_channel}, track={src_track_idx}) does not exist.")
+        dst_ch = validate_int(dst_channel, min_value=0, max_value=dst_sub.n_channels - 1, name="dst_channel")
+        dst_idx = validate_int(dst_track_idx, min_value=0, name="dst_track_idx")
+        self._guard_mutable_track(dst_sub, dst_idx)
+
+        copied: dict[int, Cell] = {}
+        max_cols = dst_sub.effect_columns[dst_ch]
+        for r, cell in src_track.iter_nonempty():
+            note = self._validate_note_value(cell.note)
+            inst = self._validate_instrument_value(cell.instrument)
+            vol = None if (self.MIN_VOLUME is None or cell.volume is None) else self._validate_volume_value(cell.volume)
+            fx_list = [self._coerce_effect(fx) for fx in cell.effects[:max_cols]]
+            copied[r] = Cell(note, inst, vol, fx_list)
+        dst_sub.set_track(dst_ch, dst_idx, Track._from_cells(src_track.n_rows, copied, name=src_track.name))
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove unreferenced tracks and compact track indices; return old->new index mapping."""
+        _, sub = self._resolve_subsong(subsong)
+        mapping: dict[tuple[int | None, int], int] = {}
+
+        if sub.shared_track_pool:
+            # Shared pools may span multiple subsongs (e.g. HivelyTracker).
+            pool = sub.tracks[0]
+            used: set[int] = set()
+            if self.IMMUTABLE_SHARED_TRACK_ZERO and 0 in pool:
+                used.add(0)
+            for s in self.subsongs:
+                if s.tracks[0] is pool:
+                    for row in s.orders:
+                        used.update(row)
+            ordered = sorted(used)
+            remap = {old: new for new, old in enumerate(ordered)}
+            new_pool: dict[int, Track] = {}
+            for old, new in remap.items():
+                if old in pool:
+                    new_pool[new] = pool[old]
+                mapping[(None, old)] = new
+            pool.clear()
+            pool.update(new_pool)
+            for s in self.subsongs:
+                if s.tracks[0] is pool:
+                    for o in range(s.n_orders):
+                        for ch in range(s.n_channels):
+                            s.orders.set(o, ch, remap[s.orders.get(o, ch)])
+            return mapping
+
+        for ch in range(sub.n_channels):
+            bank = sub.tracks[ch]
+            used_ch = sorted(set(sub.orders.channel_order(ch)))
+            remap_ch = {old: new for new, old in enumerate(used_ch)}
+            new_bank: dict[int, Track] = {}
+            for old, new in remap_ch.items():
+                if old in bank:
+                    new_bank[new] = bank[old]
+                mapping[(ch, old)] = new
+            sub.tracks[ch] = new_bank
+            for o in range(sub.n_orders):
+                sub.orders.set(o, ch, remap_ch[sub.orders.get(o, ch)])
+        return mapping
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Remove instruments unreferenced across all subsongs, renumbering cells accordingly."""
+        used: set[int] = set()
+        for idx in range(len(self.subsongs)):
+            used.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+        kept_indices = [i for i in range(len(self.instruments)) if i in used]
+        remap = {old: new for new, old in enumerate(kept_indices)}
+        self.instruments = [self.instruments[i] for i in kept_indices]
+
+        seen_tracks: set[int] = set()
+        for sub in self.subsongs:
+            for _, _, track in sub.iter_unique_tracks():
+                if id(track) in seen_tracks:
+                    continue
+                seen_tracks.add(id(track))
+                for r, cell in list(track.iter_nonempty()):
+                    if cell.instrument is not None:
+                        new_ins = remap.get(cell.instrument)
+                        updated = cell.copy()
+                        updated.instrument = new_ins
+                        track.set_cell(r, updated)
+        return remap
+
+    # ------------------------------------------------------------------
+    # Inspection, iteration, views, ASCII dump
+    # ------------------------------------------------------------------
+
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        """Decode an effect command into an :class:`EffectInfo`."""
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            raise ValueError("Cannot decode an empty effect.")
+        return EffectInfo(
+            raw=fx.raw(),
+            code=fx.code,
+            param=fx.param,
+            x=fx.x,
+            y=fx.y,
+        )
+
+    def get_used_instruments(
+        self,
+        *,
+        scope: Literal["order", "reachable", "all"] = "order",
+        order: Literal["sorted", "first_use"] = "sorted",
+        subsong: int | None = None,
+    ) -> list[int]:
+        """Return 0-based instrument indices referenced in ``scope``."""
+        if scope not in ("order", "reachable", "all"):
+            raise ValueError(f"Invalid scope {scope!r}; expected 'order', 'reachable', or 'all'.")
+        if order not in ("sorted", "first_use"):
+            raise ValueError(f"Invalid order {order!r}; expected 'sorted' or 'first_use'.")
+
+        _, sub = self._resolve_subsong(subsong)
+        seen: list[int] = []
+        seen_set: set[int] = set()
+
+        def _record(inst: int | None) -> None:
+            if inst is not None and inst not in seen_set:
+                seen_set.add(inst)
+                seen.append(inst)
+
+        if scope == "all":
+            for _, _, track in sub.iter_unique_tracks():
+                for _, cell in track.iter_nonempty():
+                    _record(cell.instrument)
+        elif scope == "order":
+            for o in range(sub.n_orders):
+                for ch in range(sub.n_channels):
+                    ord_track = sub.get_track_at(o, ch)
+                    if ord_track is None:
+                        continue
+                    for _, cell in ord_track.iter_nonempty():
+                        _record(cell.instrument)
+        else:  # reachable
+            for row_view in self._iter_reachable_rows_for_used(subsong):
+                for cell_view in row_view.cells:
+                    _record(cell_view.instrument)
+
+        return sorted(seen) if order == "sorted" else seen
+
+    def _timing_setup(self, subsong_idx: int) -> TimingSetup:
+        """Build a :class:`TimingSetup` for ``subsong_idx`` (override in format subclasses)."""
+        sub = self.subsongs[subsong_idx]
+
+        def _rows_for(order_idx: int) -> int:
+            tracks = [sub.get_track_at(order_idx, ch) for ch in range(sub.n_channels)]
+            return max((tr.n_rows for tr in tracks if tr is not None), default=sub.n_rows)
+
+        def _no_events(order_idx: int, row: int) -> tuple[TimingEvent, ...]:
+            return ()
+
+        return TimingSetup(
+            n_orders=sub.n_orders,
+            n_rows_for_order=_rows_for,
+            row_events=_no_events,
+            tick_hz=sub.tick_hz,
+            speeds=tuple(sub.speeds),
+            start_order=sub.start_order,
+            restart_order=sub.restart_order,
+        )
+
+    def iter_playback_rows(
+        self,
+        *,
+        subsong: int | None = None,
+        include_cells: bool = False,
+        max_steps: int = 250_000,
+    ) -> Iterator[PlaybackRowView]:
+        """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
+        idx, sub = self._resolve_subsong(subsong)
+        want_cells = validate_bool(include_cells, name="include_cells")
+        setup = self._timing_setup(idx)
+        for played in simulate(setup, max_steps=max_steps):
+            cells: tuple[CellView, ...] = ()
+            if want_cells:
+                row_cells: list[CellView] = []
+                for ch in range(sub.n_channels):
+                    tid = sub.orders.get(played.order_idx, ch)
+                    tr = sub.get_track(ch, tid)
+                    if tr is None or played.row >= tr.n_rows:
+                        row_cells.append(CellView(played.order_idx, played.row, ch, tid, "", None, None, ()))
+                    else:
+                        cell = tr.peek_cell(played.row)
+                        row_cells.append(
+                            CellView(
+                                played.order_idx,
+                                played.row,
+                                ch,
+                                tid,
+                                cell.note,
+                                cell.instrument,
+                                cell.volume,
+                                cell.effects,
+                            )
+                        )
+                cells = tuple(row_cells)
+            yield PlaybackRowView(
+                visit_idx=played.visit_idx,
+                subsong_idx=idx,
+                order_idx=played.order_idx,
+                row=played.row,
+                start_sec=played.start_sec,
+                end_sec=played.end_sec,
+                ticks=played.ticks,
+                tick_hz=played.tick_hz,
+                cells=cells,
+            )
+
+    def get_duration(self, *, subsong: int | None = None, max_steps: int = 250_000) -> float:
+        """Compute total playback duration of ``subsong`` in seconds up to halt or first loop."""
+        end = 0.0
+        for row in self.iter_playback_rows(subsong=subsong, include_cells=False, max_steps=max_steps):
+            end = row.end_sec
+        return end
+
+    def _iter_reachable_rows_for_used(self, subsong: int | None) -> Iterator[RowView]:
+        for played in self.iter_playback_rows(subsong=subsong, include_cells=True):
+            yield RowView(played.order_idx, played.row, played.cells)
+
+    def subsong_view(self, subsong: int | None = None) -> SubsongView:
+        idx, sub = self._resolve_subsong(subsong)
+        return SubsongView(
+            index=idx,
+            name=sub.name,
+            n_orders=sub.n_orders,
+            n_rows=sub.n_rows,
+            n_channels=sub.n_channels,
+            tick_hz=sub.tick_hz,
+            speeds=tuple(sub.speeds),
+            effect_columns=tuple(sub.effect_columns),
+            restart_order=sub.restart_order,
+        )
+
+    def view(self) -> SongView:
+        used_all: set[int] = set()
+        sub_views: list[SubsongView] = []
+        for idx in range(len(self.subsongs)):
+            sub_views.append(self.subsong_view(idx))
+            used_all.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+        return SongView(
+            format=self.FORMAT_NAME,
+            title=self.title,
+            author=self.author,
+            system=self.system,
+            tracker=self.tracker,
+            n_subsongs=len(self.subsongs),
+            n_channels=self.n_channels,
+            n_instruments=len(self.instruments),
+            n_used_instruments=len(used_all),
+            n_wavetables=len(self.wavetables),
+            n_samples=len(self.samples),
+            subsongs=tuple(sub_views),
+        )
+
+    def iter_cells(
+        self,
+        *,
+        order_only: bool = True,
+        include_empty: bool = True,
+        subsong: int | None = None,
+    ) -> Iterator[CellView]:
+        """Yield :class:`CellView` snapshots in ``(order_idx, row, channel)`` order."""
+        _, sub = self._resolve_subsong(subsong)
+        if order_only:
+            for o in range(sub.n_orders):
+                row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
+                row_tids = [sub.orders.get(o, ch) for ch in range(sub.n_channels)]
+                n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+                for r in range(n_rows):
+                    for ch in range(sub.n_channels):
+                        tr = row_tracks[ch]
+                        if tr is None or r >= tr.n_rows:
+                            if include_empty:
+                                yield CellView(o, r, ch, row_tids[ch], "", None, None, ())
+                            continue
+                        cell = tr.peek_cell(r)
+                        if include_empty or not cell.is_empty():
+                            yield CellView(
+                                o, r, ch, row_tids[ch], cell.note, cell.instrument, cell.volume, cell.effects
+                            )
+            return
+
+        for ch_u, tid, tr_u in sub.iter_unique_tracks():
+            eff_ch = 0 if ch_u is None else ch_u
+            if include_empty:
+                for r in range(tr_u.n_rows):
+                    cell = tr_u.peek_cell(r)
+                    yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+            else:
+                for r, cell in tr_u.iter_nonempty():
+                    yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+
+    def iter_rows(
+        self,
+        *,
+        order_only: bool = True,
+        subsong: int | None = None,
+    ) -> Iterator[RowView]:
+        """Yield :class:`RowView` snapshots row by row across the subsong's order matrix."""
+        if not order_only:
+            raise ValueError("iter_rows requires order_only=True because per-channel tracks are independent.")
+        _, sub = self._resolve_subsong(subsong)
+        for o in range(sub.n_orders):
+            row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
+            row_tids = [sub.orders.get(o, ch) for ch in range(sub.n_channels)]
+            n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            for r in range(n_rows):
+                cells: list[CellView] = []
+                for ch in range(sub.n_channels):
+                    tr = row_tracks[ch]
+                    if tr is None or r >= tr.n_rows:
+                        cells.append(CellView(o, r, ch, row_tids[ch], "", None, None, ()))
+                    else:
+                        cell = tr.peek_cell(r)
+                        cells.append(
+                            CellView(o, r, ch, row_tids[ch], cell.note, cell.instrument, cell.volume, cell.effects)
+                        )
+                yield RowView(o, r, tuple(cells))
+
+    def iter_effects(
+        self,
+        *,
+        order_only: bool = True,
+        include_empty: bool = False,
+        decoded: bool = False,
+        subsong: int | None = None,
+    ) -> Iterator[EffectView]:
+        """Yield :class:`EffectView` snapshots with explicit ``column: int`` indices."""
+        _, sub = self._resolve_subsong(subsong)
+        for cell_view in self.iter_cells(order_only=order_only, include_empty=include_empty, subsong=subsong):
+            n_cols = sub.effect_columns[cell_view.channel] if include_empty else len(cell_view.effects)
+            for col in range(n_cols):
+                fx = cell_view.get_effect(col)
+                if fx is None:
+                    if include_empty:
+                        yield EffectView(
+                            order_idx=cell_view.order_idx,
+                            row=cell_view.row,
+                            channel=cell_view.channel,
+                            column=col,
+                            code="",
+                            param=None,
+                            raw="",
+                        )
+                    continue
+                if decoded:
+                    info = self.decode_effect(fx)
+                    yield EffectView(
+                        order_idx=cell_view.order_idx,
+                        row=cell_view.row,
+                        channel=cell_view.channel,
+                        column=col,
+                        code=info.code,
+                        param=info.param,
+                        raw=info.raw,
+                        name=info.name,
+                        x=info.x,
+                        y=info.y,
+                        value=info.value,
+                    )
+                else:
+                    yield EffectView(
+                        order_idx=cell_view.order_idx,
+                        row=cell_view.row,
+                        channel=cell_view.channel,
+                        column=col,
+                        code=fx.code,
+                        param=fx.param,
+                        raw=fx.raw(),
+                        x=fx.x,
+                        y=fx.y,
+                    )
+
+    def to_ascii(
+        self,
+        *,
+        order_only: bool = True,
+        include_headers: bool = True,
+        subsong: int | None = None,
+    ) -> str:
+        """Render the subsong as a compact human-readable tracker ASCII table."""
+        idx, sub = self._resolve_subsong(subsong)
+        lines: list[str] = []
+        if include_headers:
+            title_part = f" - {self.title}" if self.title else ""
+            sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
+            lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
+            lines.append(
+                f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
+                f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+            )
+        if not order_only:
+            for ch_u, tid, tr_u in sub.iter_unique_tracks():
+                ch_label = "pool" if ch_u is None else f"ch{ch_u}"
+                lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
+                for r in range(tr_u.n_rows):
+                    lines.append(f"{r:02X} | {tr_u.peek_cell(r)!r}")
+            return "\n".join(lines) + "\n"
+
+        for o in range(sub.n_orders):
+            tracks_spec = " ".join(f"{sub.orders.get(o, ch):02X}" for ch in range(sub.n_channels))
+            lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
+            row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
+            n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            for r in range(n_rows):
+                cols: list[str] = []
+                for ch in range(sub.n_channels):
+                    tr = row_tracks[ch]
+                    cell = tr.peek_cell(r) if (tr is not None and r < tr.n_rows) else Cell()
+                    cols.append(repr(cell))
+                lines.append(f"{r:02X} | " + " | ".join(cols))
+        return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------
+    # Copy & binary I/O
+    # ------------------------------------------------------------------
+
+    def diff(
+        self,
+        other: Song,
+        *,
+        buffers: bool = True,
+        max_differences: int | None = None,
+    ) -> list[SongDifference]:
+        """Compare this song against ``other`` and return structural differences."""
+        return _diff.diff_songs(self, other, buffers=buffers, max_differences=max_differences)
+
+    def copy(self: TSong) -> TSong:
+        """Return a deep copy of this song."""
+        return copy.deepcopy(self)
+
+    def _read_source_bytes(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+    ) -> bytes:
+        if self._preloaded is not None and self._preloaded[0] is source:
+            return self._preloaded[1]
+        return _io.read(source)
+
+    @abstractmethod
+    def load(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> None:
+        """Load module data from a path or readable binary stream into this song."""
+
+    @abstractmethod
+    def to_bytes(self) -> bytes:
+        """Serialize this song into its native binary representation."""
+
+    def save(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+    ) -> None:
+        """Write this song to a filesystem path or writable binary stream."""
+        _io.write(target, self.to_bytes())
+
+    @classmethod
+    def from_file(
+        cls: type[TSong],
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> TSong:
+        """Instantiate and load a song from a path or readable binary stream."""
+        song = cls()
+        song.load(source, filename=filename)
+        return song
+
+    @classmethod
+    def from_bytes(
+        cls: type[TSong],
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+    ) -> TSong:
+        """Instantiate and load a song from in-memory bytes."""
+        song = cls()
+        song.load(io.BytesIO(_io.as_payload(data)), filename=filename)
+        return song
