@@ -3,9 +3,23 @@ API Reference
 
 Public symbols exported by :mod:`pulseroll`.
 
-.. automodule:: pulseroll
+Core Data Model
+---------------
+
+.. automodule:: pulseroll.types
    :members:
-   :imported-members:
+
+.. automodule:: pulseroll.effects
+   :members:
+
+.. automodule:: pulseroll.song
+   :members:
+
+Views
+-----
+
+.. automodule:: pulseroll.views
+   :members:
 
 Exceptions
 ----------

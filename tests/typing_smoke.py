@@ -10,8 +10,22 @@ from typing import TYPE_CHECKING, Any
 
 import pulseroll
 from pulseroll import (
+    Cell,
+    CellView,
+    Effect,
+    EffectInfo,
+    EffectView,
     FormatError,
+    OrderMatrix,
+    PlaybackRowView,
     PulserollError,
+    RowView,
+    Song,
+    SongDifference,
+    SongView,
+    Subsong,
+    SubsongView,
+    Track,
     TruncatedDataError,
     UnsupportedFormatError,
 )
@@ -36,8 +50,24 @@ def check_package() -> str:
     return version
 
 
+def check_core_types() -> None:
+    fx = assert_type(Effect("F", 6), Effect)
+    assert_type(fx.raw(), str)
+    cell = assert_type(Cell("C-4", 0, 15, (fx,)), Cell)
+    assert_type(cell.get_effect(0), "Effect | None")
+    track = assert_type(Track(64), Track)
+    assert_type(track.n_rows, int)
+    orders = assert_type(OrderMatrix(4), OrderMatrix)
+    assert_type(orders[0, 0], int)
+    assert_type(orders[0], "tuple[int, ...]")
+    sub = assert_type(Subsong(4), Subsong)
+    assert_type(sub.n_channels, int)
+    _ = (CellView, EffectInfo, EffectView, PlaybackRowView, RowView, Song, SongDifference, SongView, SubsongView)
+
+
 def main() -> None:
     check_package()
+    check_core_types()
 
 
 if __name__ == "__main__":
