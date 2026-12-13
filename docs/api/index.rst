@@ -9,6 +9,7 @@ Public symbols exported by :mod:`pulseroll`.
    furnace
    famitracker
    ahx
+   dmf
 
 Loading & Probing
 -----------------

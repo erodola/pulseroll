@@ -14,6 +14,17 @@ from pulseroll import (
     AHXSong,
     Cell,
     CellView,
+    DMFC64Params,
+    DMFFMOperator,
+    DMFFMParams,
+    DMFGBParams,
+    DMFInstrument,
+    DMFMacro,
+    DMFSample,
+    DMFSong,
+    DMFSystemInfo,
+    DMFWavetable,
+    DMF_SYSTEM_GENESIS,
     Effect,
     EffectInfo,
     EffectView,
@@ -117,8 +128,24 @@ def check_core_types() -> None:
     assert_type(ahx.to_bytes(), bytes)
     hvl = assert_type(HVLSong(n_channels=8), HVLSong)
     assert_type(hvl.to_bytes(), bytes)
+
+    dmf = assert_type(DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=16), DMFSong)
+    dmf.instruments = [
+        assert_type(DMFInstrument(name="FM", mode=1, fm=DMFFMParams(alg=4)), DMFInstrument),
+        assert_type(DMFInstrument(name="PSG", mode=0, vol_macro=DMFMacro(values=[15, 8])), DMFInstrument),
+    ]
+    dmf.wavetables = [assert_type(DMFWavetable(width=4, max_val=31, data=[0, 10, 20, 31]), DMFWavetable)]
+    dmf.samples = [assert_type(DMFSample(name="Kick", depth=16, data=pcm), DMFSample)]
+    dmf.set_note(0, 0, 0, "C-4", instrument=0, volume=127, effect="0424")
+    assert_type(dmf.to_bytes(), bytes)
+    assert_type(dmf.copy(), DMFSong)
+
     _ = (
         CellView,
+        DMFC64Params,
+        DMFFMOperator,
+        DMFGBParams,
+        DMFSystemInfo,
         EffectInfo,
         EffectView,
         EventKind,

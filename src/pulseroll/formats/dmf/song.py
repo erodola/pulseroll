@@ -1,0 +1,286 @@
+"""DMFSong: format-faithful DefleMask (.dmf) chip-tracker song handler."""
+
+from __future__ import annotations
+
+import os
+from typing import BinaryIO
+
+from ..._validation import validate_bool, validate_int
+from ...effects import Effect, EffectInfo, parse_effect_text
+from ...song import Song
+from ...timing import LoopRules, TimingEvent, TimingSetup
+from ...types import Subsong
+from .codec import (
+    CANONICAL_DMF_VERSION,
+    _compute_dmf_timing,
+    load_dmf_into,
+    serialize_dmf,
+)
+from .effects import DMF_GLOBAL_EFFECTS, decode_dmf_effect, extract_dmf_timing_events
+from .instruments import DMFInstrument, DMFSample, DMFWavetable
+from .systems import DMF_SYSTEM_GENESIS, DMF_SYSTEMS, get_dmf_system
+
+__all__ = ["DMFSong"]
+
+_HEX_DIGITS = frozenset("0123456789ABCDEF")
+
+
+class DMFSong(Song):
+    """DefleMask (``.dmf``) multi-system tracker module."""
+
+    FORMAT_NAME = "dmf"
+    MAX_EFFECT_COLUMNS = 4
+    EFFECT_CODE_WIDTH = 2
+    ALLOW_MISSING_EFFECT_PARAM = True
+    MIN_SEMITONE = -60   # C--5
+    MAX_SEMITONE = 119   # B-9
+    ALLOWED_SPECIAL_NOTES = frozenset({"off", "release", "macro_release"})
+    MIN_VOLUME = 0
+    MAX_VOLUME = 255
+    GLOBAL_EFFECT_CODES = DMF_GLOBAL_EFFECTS
+    MAX_INSTRUMENTS = 128
+    _DIFF_SKIP = frozenset({"format_version", "compressed", "arp_len"})
+    _DIFF_PROPERTIES = (
+        "time_base",
+        "tick_time_1",
+        "tick_time_2",
+        "frames_mode",
+        "custom_hz_enabled",
+        "custom_hz",
+    )
+
+    def __init__(
+        self,
+        *,
+        system_id: int = DMF_SYSTEM_GENESIS,
+        n_rows: int = 64,
+        title: str = "",
+        author: str = "",
+        time_base: int = 0,
+        tick_time_1: int = 6,
+        tick_time_2: int = 6,
+        frames_mode: int = 1,
+        custom_hz_enabled: bool = False,
+        custom_hz: int = 60,
+        compressed: bool = True,
+    ) -> None:
+        sys_id = validate_int(system_id, min_value=0, max_value=255, name="system_id")
+        sys_info = get_dmf_system(sys_id)
+        if sys_info is None:
+            valid = ", ".join(f"0x{k:02X}" for k in sorted(DMF_SYSTEMS))
+            raise ValueError(f"Unknown DefleMask system_id 0x{sys_id:02X} (known: {valid}).")
+        rows = validate_int(n_rows, min_value=1, max_value=256, name="n_rows")
+        tb = validate_int(time_base, min_value=0, max_value=255, name="time_base")
+        t1 = validate_int(tick_time_1, min_value=1, max_value=255, name="tick_time_1")
+        t2 = validate_int(tick_time_2, min_value=1, max_value=255, name="tick_time_2")
+        fm = validate_int(frames_mode, min_value=0, max_value=1, name="frames_mode")
+        chz_en = validate_bool(custom_hz_enabled, name="custom_hz_enabled")
+        chz = validate_int(custom_hz, min_value=1, max_value=999, name="custom_hz")
+        comp = validate_bool(compressed, name="compressed")
+
+        tick_hz, speeds = _compute_dmf_timing(sys_id, tb, t1, t2, fm, chz_en, chz)
+
+        super().__init__(
+            n_channels=sys_info.n_channels,
+            n_rows=rows,
+            title=title,
+            author=author,
+            system=sys_info.name,
+            tracker="DefleMask",
+            tick_hz=tick_hz,
+            speeds=speeds,
+        )
+        self.subsongs = [
+            Subsong(
+                sys_info.n_channels,
+                n_rows=rows,
+                tick_hz=tick_hz,
+                speeds=speeds,
+                channel_names=list(sys_info.channel_names),
+                max_track_idx=127,
+            )
+        ]
+        self.format_version: int = max(CANONICAL_DMF_VERSION, sys_info.min_save_version)
+        self.compressed: bool = comp
+        self.system_id: int = sys_id
+        self._time_base: int = tb
+        self._tick_time_1: int = t1
+        self._tick_time_2: int = t2
+        self._frames_mode: int = fm
+        self._custom_hz_enabled: bool = chz_en
+        self._custom_hz: int = chz
+        self.arp_len: int = 1
+        self.ymu_metadata: dict[str, str] = {}
+        self.pattern_names: dict[tuple[int, int], str] = {}
+        self.instruments: list[DMFInstrument] = []
+        self.wavetables: list[DMFWavetable] = []
+        self.samples: list[DMFSample] = []
+
+    def _sync_subsong_timing(self) -> None:
+        if not self.subsongs:
+            return
+        hz, speeds = _compute_dmf_timing(
+            self.system_id,
+            self._time_base,
+            self._tick_time_1,
+            self._tick_time_2,
+            self._frames_mode,
+            self._custom_hz_enabled,
+            self._custom_hz,
+        )
+        self.subsongs[0].tick_hz = hz
+        self.subsongs[0].speeds = speeds
+
+    @property
+    def time_base(self) -> int:
+        """DefleMask speed multiplier base (effective ticks per row = ``tick_time * (time_base + 1)``)."""
+        return self._time_base
+
+    @time_base.setter
+    def time_base(self, value: int) -> None:
+        self._time_base = validate_int(value, min_value=0, max_value=255, name="time_base")
+        self._sync_subsong_timing()
+
+    @property
+    def tick_time_1(self) -> int:
+        """Even-row tick speed before ``(time_base + 1)`` scaling."""
+        return self._tick_time_1
+
+    @tick_time_1.setter
+    def tick_time_1(self, value: int) -> None:
+        self._tick_time_1 = validate_int(value, min_value=1, max_value=255, name="tick_time_1")
+        self._sync_subsong_timing()
+
+    @property
+    def tick_time_2(self) -> int:
+        """Odd-row tick speed before ``(time_base + 1)`` scaling."""
+        return self._tick_time_2
+
+    @tick_time_2.setter
+    def tick_time_2(self, value: int) -> None:
+        self._tick_time_2 = validate_int(value, min_value=1, max_value=255, name="tick_time_2")
+        self._sync_subsong_timing()
+
+    @property
+    def frames_mode(self) -> int:
+        """Base region clock mode (``0`` = PAL 50 Hz, ``1`` = NTSC 60 Hz)."""
+        return self._frames_mode
+
+    @frames_mode.setter
+    def frames_mode(self, value: int) -> None:
+        self._frames_mode = validate_int(value, min_value=0, max_value=1, name="frames_mode")
+        self._sync_subsong_timing()
+
+    @property
+    def custom_hz_enabled(self) -> bool:
+        """Whether :attr:`custom_hz` overrides :attr:`frames_mode`."""
+        return self._custom_hz_enabled
+
+    @custom_hz_enabled.setter
+    def custom_hz_enabled(self, value: bool) -> None:
+        self._custom_hz_enabled = validate_bool(value, name="custom_hz_enabled")
+        self._sync_subsong_timing()
+
+    @property
+    def custom_hz(self) -> int:
+        """Custom playback tick rate in Hz (1..999) used when :attr:`custom_hz_enabled` is ``True``."""
+        return self._custom_hz
+
+    @custom_hz.setter
+    def custom_hz(self, value: int) -> None:
+        self._custom_hz = validate_int(value, min_value=1, max_value=999, name="custom_hz")
+        self._sync_subsong_timing()
+
+    def add_subsong(self, name: str = "") -> int:
+        raise NotImplementedError("DefleMask (.dmf) supports only one subsong.")
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        if effect is None:
+            return None
+        if isinstance(effect, Effect):
+            fx = effect
+        elif isinstance(effect, str):
+            parsed = parse_effect_text(
+                effect,
+                code_width=self.EFFECT_CODE_WIDTH,
+                allow_missing_param=self.ALLOW_MISSING_EFFECT_PARAM,
+            )
+            if parsed is None:
+                return None
+            fx = parsed
+        else:
+            raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
+
+        if fx.code == "..":
+            if fx.param is None:
+                raise ValueError("DefleMask effect cannot have both empty code ('..') and empty parameter.")
+            return fx
+        if len(fx.code) != 2 or not all(ch in _HEX_DIGITS for ch in fx.code):
+            raise ValueError(f"DefleMask effect code must be 2 uppercase hex digits or '..', got {fx.code!r}.")
+        return fx
+
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            raise ValueError("Cannot decode an empty effect.")
+        return decode_dmf_effect(fx)
+
+    def _timing_setup(self, subsong: int) -> TimingSetup:
+        _, sub = self._resolve_subsong(subsong)
+        n_rows = sub.n_rows
+        tick_hz, _ = _compute_dmf_timing(
+            self.system_id,
+            self._time_base,
+            self._tick_time_1,
+            self._tick_time_2,
+            self._frames_mode,
+            self._custom_hz_enabled,
+            self._custom_hz,
+        )
+        scale = 1 if self.system_id == 0x01 else (self._time_base + 1)
+        spd1 = max(1, self._tick_time_1 * scale)
+        spd2 = max(1, self._tick_time_2 * scale)
+
+        def _rows_for(order_idx: int) -> int:
+            del order_idx
+            return n_rows
+
+        def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
+            fxs: list[Effect] = []
+            for ch in range(sub.n_channels):
+                tr = sub.get_track_at(order_idx, ch)
+                if tr is None or row >= tr.n_rows:
+                    continue
+                cell = tr.peek_cell(row)
+                for fx in cell.effects:
+                    if fx is not None:
+                        fxs.append(fx)
+            if not fxs:
+                return []
+            return extract_dmf_timing_events(
+                fxs,
+                time_base=0 if self.system_id == 0x01 else self._time_base,
+            )
+
+        return TimingSetup(
+            n_orders=sub.n_orders,
+            n_rows_for_order=_rows_for,
+            row_events=_row_events,
+            tick_hz=tick_hz,
+            speeds=(spd1, spd2),
+            start_order=sub.start_order,
+            restart_order=sub.restart_order,
+            loop_rules=LoopRules(reset_loops_on_order_change=True),
+        )
+
+    def load(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> None:
+        raw = self._read_source_bytes(source)
+        load_dmf_into(self, raw)
+
+    def to_bytes(self) -> bytes:
+        return serialize_dmf(self)

@@ -9,6 +9,7 @@
 | Furnace | `FurnaceSong` | `.fur` | 50+ chips (dynamic) | 1–8 per channel | Yes | Supported (`v0.1.0`) |
 | FamiTracker / 0CC / Dn-FamiTracker | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | 2A03 + 6 expansion chips | 1–4 per channel | Yes | Supported (`v0.2.0`) |
 | AHX / HivelyTracker | `AHXSong`, `HVLSong` | `.ahx`, `.hvl` | 4 (AHX) / 4–16 (HVL) | 1 (AHX) / 2 (HVL) | Yes | Supported (`v0.3.0`) |
+| DefleMask | `DMFSong` | `.dmf` | 16 systems (3–17 ch) | 1–4 per channel | No | Supported (`v0.4.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v6, `INFO`, `HEADER` v1–v3, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v5, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`) plus raw pass-through of unknown blocks.
@@ -17,6 +18,11 @@
 ### AHX / HivelyTracker (`.ahx`, `.hvl`)
 - Separate `AHXSong` (4 channels, 1 FX column) and `HVLSong` (4–16 channels, 2 FX columns, stereo panning, mixgain) classes sharing the binary codec.
 - First-class shared track pool (`track_pool`), per-order-entry signed semitone transposes (`orders.get_transpose()`), multi-subsong start positions, 50 Hz × speed multiplier timing, BCD `Bxx`/`Dxx` commands, and native `AHXInstrument` / `PListEntry` synth scripts.
+
+### DefleMask (`.dmf`)
+- Supports zlib-compressed and uncompressed `.dmf` modules across format versions 9–27 (`0x09`–`0x1B`), writing canonical `v24` (auto-upgrading to `v25`/`v26`/`v27` for v25+ systems or pattern names, 6-bit NES+FDS wavetables, or v27 sample cut points).
+- Covers all 16 DefleMask sound systems (Genesis, Genesis Ext. Ch3, SMS, SMS+OPLL, Game Boy, PC Engine, NES, NES+VRC7, NES+FDS, C64 SID 8580/6581, Arcade YM2151+SegaPCM, Neo Geo / Ext. Ch2, MSX2 AY+SCC, plus read-only legacy YMU759).
+- Honest format-native `DMFInstrument` structs (`DMFFMParams`/`DMFFMOperator`, `DMFMacro`, `DMFC64Params`, `DMFGBParams`), lazy `DMFWavetable` and 8-bit/16-bit `DMFSample` decoding with raw wire pass-through, and frame/time-base playback timing (`09xx`, `0Fxx`, `0Bxx`, `0Dxx`).
 
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
