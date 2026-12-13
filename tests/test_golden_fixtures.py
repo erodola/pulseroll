@@ -18,6 +18,7 @@ import pytest
 
 from pulseroll import (
     AHXSong,
+    DMFSong,
     Effect,
     FTMSong,
     FurnaceSong,
@@ -311,3 +312,70 @@ def test_golden_ahx_hvl_verified_in_hvl2wav(name: str) -> None:
                 d2 = wf2.getnframes() / wf2.getframerate()
             assert abs(d1 - d2) <= 0.025
             assert abs(song.get_duration(subsong=sub_idx) - d1) <= 0.025
+
+
+# ---------------------------------------------------------------------------
+# DefleMask (.dmf) golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_dmf_v17_v18_v24_and_v27() -> None:
+    # 1. v17 Game Boy: legacy vol_macro canonicalized to DMFGBParams, arp_len=2, u8 pat_len=4
+    p17 = _fixture("dmf_v17_gb_legacy.dmf")
+    pr17 = probe_file(p17)
+    assert pr17.supported and pr17.detected_format == "dmf"
+    assert pr17.metadata["format_version"] == 17
+    assert pr17.metadata["title"] == "GB v17"
+    s17 = load_song(p17)
+    assert isinstance(s17, DMFSong)
+    assert s17.arp_len == 2 and s17.subsong.n_rows == 4
+    assert s17.get_cell(0, 0, 0).note == "C-4"
+    assert s17.get_cell(0, 0, 0).effects == (Effect("04", 0x24),)
+    assert s17.get_cell(0, 2, 0).note == "off"
+    assert s17.instruments[0].gb is not None
+    assert s17.instruments[0].gb.env_vol == 15
+    assert s17.instruments[0].gb.sound_len == 8  # trailing 0 -> 4*2
+    assert not s17.wavetables[0].is_decoded
+    assert s17.wavetables[0].data == [0, 5, 15, 10]
+    b17 = s17.to_bytes()
+    r17 = load_song_from_bytes(b17)
+    assert s17.diff(r17) == []
+    assert b17 == r17.to_bytes()
+
+    # 2. v18 C64 SID 8580: custom Hz 53, vol_is_cutoff=True, exact 0..100 duty/cutoff
+    s18 = load_song(_fixture("dmf_v18_c64_legacy.dmf"))
+    assert isinstance(s18, DMFSong)
+    assert s18.custom_hz_enabled is True and s18.custom_hz == 53
+    assert s18.subsong.tick_hz == 53.0
+    c64 = s18.instruments[0].c64
+    assert c64 is not None and c64.vol_is_cutoff is True and c64.duty == 50 and c64.cutoff == 64
+    assert s18.get_cell(0, 0, 0).note == "A-4"
+    assert s18.diff(load_song_from_bytes(s18.to_bytes())) == []
+
+    # 3. v24 Genesis: FM + STD, time_base=1 scaling 09 02 (4 ticks) / 0F 04 (8 ticks), 8-bit + 16-bit samples
+    s24 = load_song(_fixture("dmf_v24_genesis.dmf"))
+    assert isinstance(s24, DMFSong)
+    assert s24.time_base == 1
+    assert [r.ticks for r in s24.iter_playback_rows()] == [4, 8, 4, 8]
+    assert not s24.samples[0].is_decoded and not s24.samples[1].is_decoded
+    assert s24.samples[0].depth == 8 and list(s24.samples[0].data) == [0, 127, -128, 0]
+    assert s24.samples[1].depth == 16 and list(s24.samples[1].data) == [0, 12000, -12000, 500]
+    b24 = s24.to_bytes()
+    r24 = load_song_from_bytes(b24)
+    assert s24.diff(r24) == []
+    assert b24 == r24.to_bytes()
+
+    # 4. v27 Genesis: UTF-8 title, pattern name at (0, 0), sample cut_start/cut_end auto-selects v27
+    s27 = load_song(_fixture("dmf_v27_genesis_cuts.dmf"))
+    assert isinstance(s27, DMFSong)
+    assert s27.title == "Café"
+    assert s27.pattern_names == {(0, 0): "Intro"}
+    assert s27.samples[0].cut_start == 1 and s27.samples[0].cut_end == 3
+    b27 = s27.to_bytes()
+    r27 = load_song_from_bytes(b27)
+    assert isinstance(r27, DMFSong)
+    assert r27.format_version == 27
+    assert r27.pattern_names == {(0, 0): "Intro"}
+    assert r27.samples[0].cut_start == 1 and r27.samples[0].cut_end == 3
+    assert s27.diff(r27) == []
+    assert b27 == r27.to_bytes()

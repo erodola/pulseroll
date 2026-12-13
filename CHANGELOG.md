@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+Adds full DefleMask (`.dmf`) format support (`#32`).
+
+### Added
+- **DefleMask `.dmf` (`#32`)**:
+  - Full read, inspect, edit, timing, probe, and write support via `DMFSong` across compressed and uncompressed `.dmf` containers (`v9`–`v27` / `0x09`–`0x1B`), writing canonical `v24` and auto-upgrading to `v25`/`v26`/`v27` when v25+ systems or pattern names, 6-bit NES+FDS wavetables, or v27 sample cut points are used.
+  - All 16 DefleMask target systems (`DMF_SYSTEM_*`, `DMF_SYSTEMS`, `DMFSystemInfo`): Genesis, Genesis Ext. Ch3, SMS, SMS+OPLL, Game Boy, PC Engine, NES, NES+VRC7, NES+FDS, C64 SID 8580/6581, Arcade (YM2151+SegaPCM), Neo Geo / Ext. Ch2, MSX2 (AY+SCC), plus read-only legacy YMU759 (including 13-string metadata and 2-operator FM).
+  - Format-native synthesis structs (`DMFInstrument`, `DMFFMParams`, `DMFFMOperator`, `DMFMacro`, `DMFC64Params`, `DMFGBParams`), lazy `DMFWavetable`, and lazy 8-bit/16-bit `DMFSample` with lossless wire pass-through and in-place mutation cache invalidation.
+  - Effect decoding (`decode_dmf_effect`, `DMF_EFFECT_NAMES`) and frame/time-base playback timing (`time_base`, `tick_time_1`, `tick_time_2`, PAL/NTSC `frames_mode`, custom Hz, `09xx`, `0Fxx`, `0Bxx`, `0Dxx`).
+  - Integrated into two-stage format detection (`probe_file`, `probe_bytes`, `detect_format`, `load_song`), Sphinx API reference (`docs/api/dmf.rst`), non-circular golden `.dmf` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and real-world DefleMask corpus verification.
+
 ## [0.3.1] - 2026-12-13
 
 Audit hardening release addressing binary compatibility, edit-time/save-time parity, timing accuracy, DoS bounds, non-circular golden binary tests, documentation snippets, and release packaging checks.

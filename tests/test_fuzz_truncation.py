@@ -18,6 +18,11 @@ from pulseroll import (
     AHXInstrument,
     AHXSong,
     C64Feature,
+    DMFInstrument,
+    DMFMacro,
+    DMFSample,
+    DMFSong,
+    DMFWavetable,
     FMFeature,
     FMOperator,
     FormatError,
@@ -90,12 +95,25 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     hvl.orders.set(0, 0, 1)
     hvl.set_note(0, 0, 0, "C-3", instrument=0, effect="C40")
 
+    dmf = DMFSong(n_rows=8, title="FuzzDMF")
+    dmf.instruments = [
+        DMFInstrument(name="FM", mode=1),
+        DMFInstrument(name="PSG", mode=0, vol_macro=DMFMacro(values=[15, 8])),
+    ]
+    dmf.wavetables = [DMFWavetable(width=4, max_val=31, data=[0, 10, 20, 31])]
+    dmf.samples = [DMFSample(name="Kick", depth=16, data=as_pcm([0, 1000, -1000, 0], 2))]
+    dmf.set_note(0, 0, 0, "C-4", instrument=0, volume=127, effect="0424")
+    dmf_uncomp = dmf.copy()
+    dmf_uncomp.compressed = False
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
         ("ftm", ftm.to_bytes()),
         ("ahx", ahx.to_bytes()),
         ("hvl", hvl.to_bytes()),
+        ("dmf_compressed", dmf.to_bytes()),
+        ("dmf_uncompressed", dmf_uncomp.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -108,6 +126,10 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "ahx_v1_nonempty_track0.ahx",
         "hvl_v0_basic.hvl",
         "hvl_v1_multisubsong.hvl",
+        "dmf_v17_gb_legacy.dmf",
+        "dmf_v18_c64_legacy.dmf",
+        "dmf_v24_genesis.dmf",
+        "dmf_v27_genesis_cuts.dmf",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():
