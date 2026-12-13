@@ -171,7 +171,7 @@ class SampleBuffer:
     ) -> None:
         self.name: str = name
         self.sample_rate: int = validate_int(sample_rate, min_value=0, name="sample_rate")
-        self.depth: int = validate_int(depth, min_value=1, name="depth")
+        self.depth: int = validate_int(depth, min_value=0, name="depth")
         self.loop_start: int | None = validate_optional_int(loop_start, min_value=0, name="loop_start")
         self.loop_end: int | None = validate_optional_int(loop_end, min_value=0, name="loop_end")
         self.loop_mode: int = validate_int(loop_mode, min_value=0, name="loop_mode")

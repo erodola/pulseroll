@@ -1,0 +1,879 @@
+"""Format-native Furnace instruments (INS2 / legacy INST), wavetables (WAVE), and lazy samples (SMP2 / SMPL)."""
+
+from __future__ import annotations
+
+import array
+import struct
+from dataclasses import dataclass, field
+
+from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
+from ...errors import FormatError
+from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit
+
+__all__ = [
+    "C64Feature",
+    "FDSFeature",
+    "FMFeature",
+    "FMOperator",
+    "FurnaceInstrument",
+    "FurnaceMacro",
+    "FurnaceSample",
+    "FurnaceWavetable",
+    "GBFeature",
+    "GBHwSeqEntry",
+    "N163Feature",
+    "NESFeature",
+    "OPLDrumsFeature",
+    "RawFeatureBlock",
+    "SNESFeature",
+    "SampleMapFeature",
+    "WaveSynthFeature",
+]
+
+
+@dataclass(slots=True)
+class FMOperator:
+    """Parameters for one FM operator inside a Furnace ``FM`` feature block."""
+
+    enabled: bool = True
+    dt: int = 0
+    mult: int = 1
+    ksr: int = 0
+    tl: int = 0
+    sus: int = 0
+    rs: int = 0
+    vib: int = 0
+    ar: int = 31
+    am: int = 0
+    ksl: int = 0
+    dr: int = 0
+    egt: int = 0
+    kvs: int = 0
+    d2r: int = 0
+    sl: int = 0
+    rr: int = 15
+    dvb: int = 0
+    ssg: int = 0
+    dam: int = 0
+    dt2: int = 0
+    ws: int = 0
+
+
+@dataclass(slots=True)
+class FMFeature:
+    """Typed Furnace ``FM`` feature block (OPN2/YM2612, OPM, OPL, OPLL, OPZ)."""
+
+    alg: int = 0
+    fb: int = 0
+    fms: int = 0
+    ams: int = 0
+    opz_t: int = 0
+    fms_res: int = 0
+    opz_sel: int = 0
+    opll_preset: int = 0
+    ops_4: bool = True
+    block: int = 0
+    has_block: bool = True
+    operators: list[FMOperator] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FurnaceMacro:
+    """One macro sequence/ADSR/LFO inside ``MA`` or ``O1``..``O4``."""
+
+    code: int
+    loop: int = 255
+    release: int = 255
+    mode: int = 0
+    flags: int = 0
+    delay: int = 0
+    speed: int = 1
+    data: list[int] = field(default_factory=list)
+
+    @property
+    def word_size_code(self) -> int:
+        return (self.flags >> 6) & 0x03
+
+
+@dataclass(slots=True)
+class C64Feature:
+    """Typed Furnace ``64`` (C64 SID 6581/8580) feature block."""
+
+    flags1: int = 0
+    flags2: int = 0
+    attack: int = 0
+    decay: int = 0
+    sustain: int = 15
+    release: int = 0
+    duty: int = 2048
+    cutoff_res: int = 0
+    extra_byte: int | None = None
+
+
+@dataclass(slots=True)
+class GBHwSeqEntry:
+    """One 3-byte hardware sequence entry inside a Furnace ``GB`` feature block."""
+
+    command: int
+    param1: int
+    param2: int
+
+
+@dataclass(slots=True)
+class GBFeature:
+    """Typed Furnace ``GB`` (Game Boy) feature block."""
+
+    env_vol: int = 15
+    env_dir: int = 0
+    env_len: int = 2
+    sound_len: int = 64
+    flags: int = 0
+    hw_seq: list[GBHwSeqEntry] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class SampleMapFeature:
+    """Typed Furnace ``SM`` (Amiga/sample map) feature block."""
+
+    init_sample: int = 0xFFFF
+    flags: int = 0
+    wave_len: int = 32
+    sample_map: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class OPLDrumsFeature:
+    """Typed Furnace ``LD`` (OPL fixed-frequency drums) feature block."""
+
+    fixed_freq: int = 0
+    kick_freq: int = 0
+    snare_hat_freq: int = 0
+    tom_top_freq: int = 0
+
+
+@dataclass(slots=True)
+class SNESFeature:
+    """Typed Furnace ``SN`` (SNES DSP envelope/GAIN) feature block."""
+
+    attack_decay: int = 0
+    sustain_release: int = 0
+    flags: int = 0
+    gain: int = 0
+    decay2_sustain_mode: int | None = None
+
+
+@dataclass(slots=True)
+class N163Feature:
+    """Typed Furnace ``N1`` (Namco 163) feature block."""
+
+    wave: int = 0
+    wave_pos: int = 0
+    wave_len: int = 32
+    wave_mode: int = 0
+    per_ch_pos_len: bool = False
+    ch_wave_pos: tuple[int, ...] = ()
+    ch_wave_len: tuple[int, ...] = ()
+    has_extra: bool = False
+
+
+@dataclass(slots=True)
+class FDSFeature:
+    """Typed Furnace ``FD`` (FDS / Virtual Boy) feature block."""
+
+    mod_speed: int = 0
+    mod_depth: int = 0
+    init_mod_table: int = 0
+    mod_table: list[int] = field(default_factory=lambda: [0] * 32)
+
+
+@dataclass(slots=True)
+class WaveSynthFeature:
+    """Typed Furnace ``WS`` (wavetable synthesizer) feature block."""
+
+    wave1: int = 0
+    wave2: int = 0
+    rate_divider: int = 1
+    effect: int = 0
+    enabled: int = 0
+    is_global: int = 0
+    speed: int = 0
+    param1: int = 0
+    param2: int = 0
+    param3: int = 0
+    param4: int = 0
+
+
+@dataclass(slots=True)
+class NESFeature:
+    """Typed Furnace ``NE`` (NES DPCM sample map) feature block."""
+
+    use_sample_map: int = 0
+    dpcm_map: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class RawFeatureBlock:
+    """Lossless raw pass-through feature block for exotic/unknown Furnace chip features."""
+
+    code: bytes
+    raw: RawBlock
+
+    @property
+    def data(self) -> bytes:
+        return b"" if self.raw.payload is None else self.raw.payload
+
+
+@dataclass(slots=True)
+class FurnaceInstrument:
+    """Honest format-native Furnace instrument with typed chip feature blocks + raw preservation."""
+
+    name: str = ""
+    type: int = 0
+    format_version: int = 245
+    fm: FMFeature | None = None
+    macros: list[FurnaceMacro] = field(default_factory=list)
+    op_macros: dict[int, list[FurnaceMacro]] = field(default_factory=dict)
+    c64: C64Feature | None = None
+    gb: GBFeature | None = None
+    sample_map: SampleMapFeature | None = None
+    opl_drums: OPLDrumsFeature | None = None
+    snes: SNESFeature | None = None
+    n163: N163Feature | None = None
+    fds: FDSFeature | None = None
+    wave_synth: WaveSynthFeature | None = None
+    nes_dpcm: NESFeature | None = None
+    raw_features: list[RawFeatureBlock] = field(default_factory=list)
+    legacy_raw: RawBlock | None = None
+
+
+def _decode_furnace_wave(raw: bytes) -> list[int]:
+    count = len(raw) // 4
+    if count == 0:
+        return []
+    return list(struct.unpack(f"<{count}i", raw[: count * 4]))
+
+
+class FurnaceWavetable(Wavetable):
+    """Furnace ``WAVE`` wavetable with lazy ``_pending`` 32-bit sample decoding."""
+
+    __slots__ = ("name", "reserved")
+
+    def __init__(
+        self,
+        *,
+        name: str = "",
+        width: int = 32,
+        max_val: int = 31,
+        reserved: int = 0,
+        data: list[int] | None = None,
+        pending_raw: bytes | None = None,
+    ) -> None:
+        self.name: str = name
+        self.reserved: int = reserved
+        if pending_raw is not None:
+            super().__init__(width=width, max_val=max_val, pending=(pending_raw, _decode_furnace_wave))
+        else:
+            super().__init__(width=width, max_val=max_val, data=data)
+
+
+def _decode_fur_pcm16(raw: bytes) -> array.array[int]:
+    usable = raw[:-1] if (len(raw) & 1) else raw
+    return as_pcm(usable, sample_width=2)
+
+
+def _decode_fur_pcm8(raw: bytes) -> array.array[int]:
+    return as_pcm(raw, sample_width=1)
+
+
+def _decode_fur_dpcm1(raw: bytes) -> array.array[int]:
+    return decode_dpcm_1bit(raw)
+
+
+def _decode_fur_raw_i8(raw: bytes) -> array.array[int]:
+    return array.array("b", ((b - 256 if b >= 128 else b) for b in raw))
+
+
+def _decode_fur_sample(depth: int) -> callable:  # type: ignore[valid-type]
+    if depth == 16:
+        return _decode_fur_pcm16
+    if depth == 8:
+        return _decode_fur_pcm8
+    if depth == 1:
+        return _decode_fur_dpcm1
+    return _decode_fur_raw_i8
+
+
+class FurnaceSample(SampleBuffer):
+    """Furnace ``SMP2`` / legacy ``SMPL`` sample with lazy ``_pending`` decoding."""
+
+    __slots__ = ("compat_rate", "c4_rate", "flags", "flags2", "presence", "declared_length", "_raw_payload")
+
+    def __init__(
+        self,
+        *,
+        name: str = "",
+        declared_length: int = 0,
+        compat_rate: int = 8363,
+        c4_rate: int = 8363,
+        depth: int = 16,
+        loop_mode: int = 0,
+        flags: int = 0,
+        flags2: int = 0,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+        presence: tuple[int, int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF),
+        raw_payload: bytes | None = None,
+        data: array.array[int] | None = None,
+    ) -> None:
+        self.compat_rate: int = compat_rate
+        self.c4_rate: int = c4_rate
+        self.flags: int = flags
+        self.flags2: int = flags2
+        self.presence: tuple[int, int, int, int] = presence
+        self.declared_length: int = declared_length
+        self._raw_payload: bytes | None = raw_payload
+        if raw_payload is not None:
+            decoder = _decode_fur_sample(depth)
+            super().__init__(
+                name=name,
+                sample_rate=c4_rate,
+                depth=depth,
+                loop_start=loop_start,
+                loop_end=loop_end,
+                loop_mode=loop_mode,
+                pending=(raw_payload, decoder),
+            )
+        else:
+            super().__init__(
+                name=name,
+                sample_rate=c4_rate,
+                depth=depth,
+                loop_start=loop_start,
+                loop_end=loop_end,
+                loop_mode=loop_mode,
+                data=data,
+            )
+
+
+# ------------------------------------------------------------------
+# Feature block parsers & serializers
+# ------------------------------------------------------------------
+
+
+def _parse_fm_feature(r: BinaryReader) -> FMFeature:
+    flags = r.read_u8()
+    op_count = flags & 0x0F
+    if op_count > 4:
+        raise FormatError(f"Invalid FM operator count {op_count} (expected 0..4).")
+    op_enabled_bits = (flags >> 4) & 0x0F
+    b1 = r.read_u8()
+    b2 = r.read_u8()
+    b3 = r.read_u8()
+    has_block = r.remaining >= 1 + op_count * 8
+    block = r.read_u8() if has_block else 0
+
+    ops: list[FMOperator] = []
+    for i in range(op_count):
+        o0 = r.read_u8()
+        o1 = r.read_u8()
+        o2 = r.read_u8()
+        o3 = r.read_u8()
+        o4 = r.read_u8()
+        o5 = r.read_u8()
+        o6 = r.read_u8()
+        o7 = r.read_u8()
+        ops.append(
+            FMOperator(
+                enabled=bool((op_enabled_bits >> i) & 1),
+                ksr=(o0 >> 7) & 1,
+                dt=(o0 >> 4) & 0x07,
+                mult=o0 & 0x0F,
+                sus=(o1 >> 7) & 1,
+                tl=o1 & 0x7F,
+                rs=(o2 >> 6) & 0x03,
+                vib=(o2 >> 5) & 1,
+                ar=o2 & 0x1F,
+                am=(o3 >> 7) & 1,
+                ksl=(o3 >> 5) & 0x03,
+                dr=o3 & 0x1F,
+                egt=(o4 >> 7) & 1,
+                kvs=(o4 >> 5) & 0x03,
+                d2r=o4 & 0x1F,
+                sl=(o5 >> 4) & 0x0F,
+                rr=o5 & 0x0F,
+                dvb=(o6 >> 4) & 0x0F,
+                ssg=o6 & 0x0F,
+                dam=(o7 >> 5) & 0x07,
+                dt2=(o7 >> 3) & 0x03,
+                ws=o7 & 0x07,
+            )
+        )
+    return FMFeature(
+        alg=(b1 >> 4) & 0x07,
+        fb=b1 & 0x07,
+        fms_res=(b2 >> 6) & 0x03,
+        opz_t=(b2 >> 5) & 1,
+        ams=(b2 >> 3) & 0x03,
+        fms=b2 & 0x07,
+        opz_sel=(b3 >> 6) & 0x03,
+        ops_4=bool((b3 >> 5) & 1),
+        opll_preset=b3 & 0x1F,
+        block=block,
+        has_block=has_block,
+        operators=ops,
+    )
+
+
+def _write_fm_feature(fm: FMFeature) -> bytes:
+    w = BinaryWriter()
+    op_count = len(fm.operators)
+    en_bits = 0
+    for i, op in enumerate(fm.operators):
+        if op.enabled:
+            en_bits |= 1 << i
+    w.write_u8(((en_bits & 0x0F) << 4) | (op_count & 0x0F))
+    w.write_u8(((fm.alg & 0x07) << 4) | (fm.fb & 0x07))
+    w.write_u8(((fm.fms_res & 0x03) << 6) | ((fm.opz_t & 1) << 5) | ((fm.ams & 0x03) << 3) | (fm.fms & 0x07))
+    w.write_u8(((fm.opz_sel & 0x03) << 6) | ((1 if fm.ops_4 else 0) << 5) | (fm.opll_preset & 0x1F))
+    if fm.has_block:
+        w.write_u8(fm.block & 0xFF)
+    for op in fm.operators:
+        w.write_u8(((op.ksr & 1) << 7) | ((op.dt & 0x07) << 4) | (op.mult & 0x0F))
+        w.write_u8(((op.sus & 1) << 7) | (op.tl & 0x7F))
+        w.write_u8(((op.rs & 0x03) << 6) | ((op.vib & 1) << 5) | (op.ar & 0x1F))
+        w.write_u8(((op.am & 1) << 7) | ((op.ksl & 0x03) << 5) | (op.dr & 0x1F))
+        w.write_u8(((op.egt & 1) << 7) | ((op.kvs & 0x03) << 5) | (op.d2r & 0x1F))
+        w.write_u8(((op.sl & 0x0F) << 4) | (op.rr & 0x0F))
+        w.write_u8(((op.dvb & 0x0F) << 4) | (op.ssg & 0x0F))
+        w.write_u8(((op.dam & 0x07) << 5) | ((op.dt2 & 0x03) << 3) | (op.ws & 0x07))
+    return w.to_bytes()
+
+
+def _parse_macro_feature(r: BinaryReader) -> list[FurnaceMacro]:
+    hdr_len = r.read_u16le()
+    if hdr_len < 1:
+        raise FormatError(f"Invalid macro header length {hdr_len}.")
+    macros: list[FurnaceMacro] = []
+    while not r.eof:
+        code = r.read_u8()
+        if code == 0xFF:
+            break
+        length = r.read_u8()
+        loop = r.read_u8()
+        release = r.read_u8()
+        mode = r.read_u8()
+        flags = r.read_u8()
+        delay = r.read_u8()
+        speed = r.read_u8()
+        if hdr_len > 8:
+            r.skip(hdr_len - 8)
+        ws_code = (flags >> 6) & 0x03
+        vals: list[int] = []
+        if ws_code == 0:
+            for _ in range(length):
+                vals.append(r.read_u8())
+        elif ws_code == 1:
+            for _ in range(length):
+                vals.append(r.read_i8())
+        elif ws_code == 2:
+            for _ in range(length):
+                vals.append(r.read_i16le())
+        else:
+            for _ in range(length):
+                vals.append(r.read_i32le())
+        macros.append(
+            FurnaceMacro(
+                code=code,
+                loop=loop,
+                release=release,
+                mode=mode,
+                flags=flags,
+                delay=delay,
+                speed=speed,
+                data=vals,
+            )
+        )
+    return macros
+
+
+def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
+    w = BinaryWriter()
+    w.write_u16le(8)
+    for m in macros:
+        w.write_u8(m.code & 0xFF)
+        w.write_u8(len(m.data) & 0xFF)
+        w.write_u8(m.loop & 0xFF)
+        w.write_u8(m.release & 0xFF)
+        w.write_u8(m.mode & 0xFF)
+        w.write_u8(m.flags & 0xFF)
+        w.write_u8(m.delay & 0xFF)
+        w.write_u8(m.speed & 0xFF)
+        ws_code = m.word_size_code
+        if ws_code == 0:
+            for v in m.data:
+                w.write_u8(v & 0xFF)
+        elif ws_code == 1:
+            for v in m.data:
+                w.write_i8(max(-128, min(127, v)))
+        elif ws_code == 2:
+            for v in m.data:
+                w.write_i16le(max(-32768, min(32767, v)))
+        else:
+            for v in m.data:
+                w.write_i32le(max(-0x80000000, min(0x7FFFFFFF, v)))
+    w.write_u8(0xFF)
+    return w.to_bytes()
+
+
+def _parse_c64_feature(r: BinaryReader) -> C64Feature:
+    f1 = r.read_u8()
+    f2 = r.read_u8()
+    ad = r.read_u8()
+    sr = r.read_u8()
+    duty = r.read_u16le()
+    cut_res = r.read_u16le()
+    extra = r.read_u8() if r.remaining >= 1 else None
+    return C64Feature(
+        flags1=f1,
+        flags2=f2,
+        attack=(ad >> 4) & 0x0F,
+        decay=ad & 0x0F,
+        sustain=(sr >> 4) & 0x0F,
+        release=sr & 0x0F,
+        duty=duty,
+        cutoff_res=cut_res,
+        extra_byte=extra,
+    )
+
+
+def _write_c64_feature(c: C64Feature) -> bytes:
+    w = BinaryWriter()
+    w.write_u8(c.flags1 & 0xFF)
+    w.write_u8(c.flags2 & 0xFF)
+    w.write_u8(((c.attack & 0x0F) << 4) | (c.decay & 0x0F))
+    w.write_u8(((c.sustain & 0x0F) << 4) | (c.release & 0x0F))
+    w.write_u16le(c.duty & 0xFFFF)
+    w.write_u16le(c.cutoff_res & 0xFFFF)
+    if c.extra_byte is not None:
+        w.write_u8(c.extra_byte & 0xFF)
+    return w.to_bytes()
+
+
+def _parse_gb_feature(r: BinaryReader) -> GBFeature:
+    env = r.read_u8()
+    snd_len = r.read_u8()
+    flags = r.read_u8()
+    hw_len = r.read_u8()
+    hw_seq: list[GBHwSeqEntry] = []
+    for _ in range(hw_len):
+        hw_seq.append(GBHwSeqEntry(r.read_u8(), r.read_u8(), r.read_u8()))
+    return GBFeature(
+        env_len=(env >> 5) & 0x07,
+        env_dir=(env >> 4) & 1,
+        env_vol=env & 0x0F,
+        sound_len=snd_len,
+        flags=flags,
+        hw_seq=hw_seq,
+    )
+
+
+def _write_gb_feature(g: GBFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_u8(((g.env_len & 0x07) << 5) | ((g.env_dir & 1) << 4) | (g.env_vol & 0x0F))
+    w.write_u8(g.sound_len & 0xFF)
+    w.write_u8(g.flags & 0xFF)
+    w.write_u8(len(g.hw_seq) & 0xFF)
+    for entry in g.hw_seq:
+        w.write_u8(entry.command & 0xFF)
+        w.write_u8(entry.param1 & 0xFF)
+        w.write_u8(entry.param2 & 0xFF)
+    return w.to_bytes()
+
+
+def _parse_sm_feature(r: BinaryReader) -> SampleMapFeature:
+    init_smp = r.read_u16le()
+    flags = r.read_u8()
+    wave_len = r.read_u8()
+    smap: list[tuple[int, int]] = []
+    if flags & 1:
+        count = r.remaining // 4
+        check_alloc_bound(count, 4, max_bytes=4096, what="SM sample map")
+        for _ in range(count):
+            smap.append((r.read_u16le(), r.read_u16le()))
+    return SampleMapFeature(init_sample=init_smp, flags=flags, wave_len=wave_len, sample_map=smap)
+
+
+def _write_sm_feature(s: SampleMapFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_u16le(s.init_sample & 0xFFFF)
+    w.write_u8(s.flags & 0xFF)
+    w.write_u8(s.wave_len & 0xFF)
+    if s.flags & 1:
+        for note, smp in s.sample_map:
+            w.write_u16le(note & 0xFFFF)
+            w.write_u16le(smp & 0xFFFF)
+    return w.to_bytes()
+
+
+def _parse_ld_feature(r: BinaryReader) -> OPLDrumsFeature:
+    return OPLDrumsFeature(
+        fixed_freq=r.read_u8(),
+        kick_freq=r.read_u16le(),
+        snare_hat_freq=r.read_u16le(),
+        tom_top_freq=r.read_u16le(),
+    )
+
+
+def _write_ld_feature(ld: OPLDrumsFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_u8(ld.fixed_freq & 0xFF)
+    w.write_u16le(ld.kick_freq & 0xFFFF)
+    w.write_u16le(ld.snare_hat_freq & 0xFFFF)
+    w.write_u16le(ld.tom_top_freq & 0xFFFF)
+    return w.to_bytes()
+
+
+def _parse_sn_feature(r: BinaryReader) -> SNESFeature:
+    ad = r.read_u8()
+    sr = r.read_u8()
+    fl = r.read_u8()
+    gain = r.read_u8()
+    d2 = r.read_u8() if r.remaining >= 1 else None
+    return SNESFeature(attack_decay=ad, sustain_release=sr, flags=fl, gain=gain, decay2_sustain_mode=d2)
+
+
+def _write_sn_feature(sn: SNESFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_u8(sn.attack_decay & 0xFF)
+    w.write_u8(sn.sustain_release & 0xFF)
+    w.write_u8(sn.flags & 0xFF)
+    w.write_u8(sn.gain & 0xFF)
+    if sn.decay2_sustain_mode is not None:
+        w.write_u8(sn.decay2_sustain_mode & 0xFF)
+    return w.to_bytes()
+
+
+def _parse_n1_feature(r: BinaryReader) -> N163Feature:
+    wave = r.read_i32le()
+    wpos = r.read_u8()
+    wlen = r.read_u8()
+    wmode = r.read_u8()
+    has_extra = r.remaining >= 1
+    per_ch = False
+    ch_pos: tuple[int, ...] = ()
+    ch_len: tuple[int, ...] = ()
+    if has_extra:
+        per_ch = bool(r.read_u8())
+        if per_ch and r.remaining >= 16:
+            ch_pos = tuple(r.read_u8() for _ in range(8))
+            ch_len = tuple(r.read_u8() for _ in range(8))
+    return N163Feature(
+        wave=wave,
+        wave_pos=wpos,
+        wave_len=wlen,
+        wave_mode=wmode,
+        per_ch_pos_len=per_ch,
+        ch_wave_pos=ch_pos,
+        ch_wave_len=ch_len,
+        has_extra=has_extra,
+    )
+
+
+def _write_n1_feature(n1: N163Feature) -> bytes:
+    w = BinaryWriter()
+    w.write_i32le(n1.wave)
+    w.write_u8(n1.wave_pos & 0xFF)
+    w.write_u8(n1.wave_len & 0xFF)
+    w.write_u8(n1.wave_mode & 0xFF)
+    if n1.has_extra:
+        w.write_u8(1 if n1.per_ch_pos_len else 0)
+        if n1.per_ch_pos_len:
+            for v in (list(n1.ch_wave_pos) + [0] * 8)[:8]:
+                w.write_u8(v & 0xFF)
+            for v in (list(n1.ch_wave_len) + [0] * 8)[:8]:
+                w.write_u8(v & 0xFF)
+    return w.to_bytes()
+
+
+def _parse_fd_feature(r: BinaryReader) -> FDSFeature:
+    mod_speed = r.read_i32le()
+    mod_depth = r.read_i32le()
+    init_mod = r.read_u8()
+    mod_table = [r.read_i8() for _ in range(32)]
+    return FDSFeature(mod_speed=mod_speed, mod_depth=mod_depth, init_mod_table=init_mod, mod_table=mod_table)
+
+
+def _write_fd_feature(fd: FDSFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_i32le(fd.mod_speed)
+    w.write_i32le(fd.mod_depth)
+    w.write_u8(fd.init_mod_table & 0xFF)
+    for v in (fd.mod_table + [0] * 32)[:32]:
+        w.write_i8(max(-128, min(127, v)))
+    return w.to_bytes()
+
+
+def _parse_ws_feature(r: BinaryReader) -> WaveSynthFeature:
+    return WaveSynthFeature(
+        wave1=r.read_i32le(),
+        wave2=r.read_i32le(),
+        rate_divider=r.read_u8(),
+        effect=r.read_u8(),
+        enabled=r.read_u8(),
+        is_global=r.read_u8(),
+        speed=r.read_u8(),
+        param1=r.read_u8(),
+        param2=r.read_u8(),
+        param3=r.read_u8(),
+        param4=r.read_u8(),
+    )
+
+
+def _write_ws_feature(ws: WaveSynthFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_i32le(ws.wave1)
+    w.write_i32le(ws.wave2)
+    w.write_u8(ws.rate_divider & 0xFF)
+    w.write_u8(ws.effect & 0xFF)
+    w.write_u8(ws.enabled & 0xFF)
+    w.write_u8(ws.is_global & 0xFF)
+    w.write_u8(ws.speed & 0xFF)
+    w.write_u8(ws.param1 & 0xFF)
+    w.write_u8(ws.param2 & 0xFF)
+    w.write_u8(ws.param3 & 0xFF)
+    w.write_u8(ws.param4 & 0xFF)
+    return w.to_bytes()
+
+
+def _parse_ne_feature(r: BinaryReader) -> NESFeature:
+    use_map = r.read_u8()
+    dmap: list[tuple[int, int]] = []
+    if use_map:
+        count = r.remaining // 2
+        check_alloc_bound(count, 2, max_bytes=4096, what="NE DPCM map")
+        for _ in range(count):
+            dmap.append((r.read_u8(), r.read_u8()))
+    return NESFeature(use_sample_map=use_map, dpcm_map=dmap)
+
+
+def _write_ne_feature(ne: NESFeature) -> bytes:
+    w = BinaryWriter()
+    w.write_u8(ne.use_sample_map & 0xFF)
+    if ne.use_sample_map:
+        for pitch, delta in ne.dpcm_map:
+            w.write_u8(pitch & 0xFF)
+            w.write_u8(delta & 0xFF)
+    return w.to_bytes()
+
+
+def parse_ins2_block(r: BinaryReader) -> FurnaceInstrument:
+    """Parse a Furnace ``INS2`` block payload (after the 8-byte tag+size header)."""
+    fmt_ver = r.read_u16le()
+    ins_type = r.read_u16le()
+    inst = FurnaceInstrument(type=ins_type, format_version=fmt_ver)
+
+    while r.remaining >= 2:
+        code = r.read_bytes(2)
+        if code == b"EN":
+            break
+        feat_len = r.read_u16le()
+        fr = r.subreader(feat_len)
+        if code == b"NA":
+            inst.name = fr.read_cstr()
+        elif code == b"FM":
+            inst.fm = _parse_fm_feature(fr)
+        elif code == b"MA":
+            inst.macros = _parse_macro_feature(fr)
+        elif code in (b"O1", b"O2", b"O3", b"O4"):
+            inst.op_macros[code[1] - ord("1")] = _parse_macro_feature(fr)
+        elif code == b"64":
+            inst.c64 = _parse_c64_feature(fr)
+        elif code == b"GB":
+            inst.gb = _parse_gb_feature(fr)
+        elif code == b"SM":
+            inst.sample_map = _parse_sm_feature(fr)
+        elif code == b"LD":
+            inst.opl_drums = _parse_ld_feature(fr)
+        elif code == b"SN":
+            inst.snes = _parse_sn_feature(fr)
+        elif code == b"N1":
+            inst.n163 = _parse_n1_feature(fr)
+        elif code == b"FD":
+            inst.fds = _parse_fd_feature(fr)
+        elif code == b"WS":
+            inst.wave_synth = _parse_ws_feature(fr)
+        elif code == b"NE":
+            inst.nes_dpcm = _parse_ne_feature(fr)
+        else:
+            raw_bytes = fr.slice_remaining()
+            inst.raw_features.append(
+                RawFeatureBlock(code=code, raw=RawBlock.capture(code, raw_bytes, expected_len=feat_len))
+            )
+    return inst
+
+
+def parse_legacy_inst_block(r: BinaryReader) -> FurnaceInstrument:
+    """Parse a legacy (<127) Furnace ``INST`` block payload, preserving raw bytes for pass-through."""
+    raw_bytes = r.peek_bytes(r.remaining)
+    fmt_ver = r.read_u16le()
+    ins_type = r.read_u8()
+    _reserved = r.read_u8()
+    name = r.read_cstr()
+    return FurnaceInstrument(
+        name=name,
+        type=ins_type,
+        format_version=fmt_ver,
+        legacy_raw=RawBlock.capture(b"INST", raw_bytes, expected_len=len(raw_bytes)),
+    )
+
+
+def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
+    """Serialize a :class:`FurnaceInstrument` into ``(block_tag, payload_bytes)``."""
+    if inst.legacy_raw is not None and inst.legacy_raw.can_passthrough:
+        assert inst.legacy_raw.payload is not None
+        return b"INST", inst.legacy_raw.payload
+
+    w = BinaryWriter()
+    w.write_u16le(inst.format_version & 0xFFFF)
+    w.write_u16le(inst.type & 0xFFFF)
+
+    def _emit(code: bytes, payload: bytes) -> None:
+        w.write_bytes(code)
+        w.write_u16le(len(payload))
+        w.write_bytes(payload)
+
+    if inst.name:
+        nw = BinaryWriter()
+        nw.write_cstr(inst.name)
+        _emit(b"NA", nw.to_bytes())
+    if inst.fm is not None:
+        _emit(b"FM", _write_fm_feature(inst.fm))
+    if inst.macros:
+        _emit(b"MA", _write_macro_feature(inst.macros))
+    for op_idx in sorted(inst.op_macros):
+        if inst.op_macros[op_idx]:
+            _emit(f"O{op_idx + 1}".encode("ascii"), _write_macro_feature(inst.op_macros[op_idx]))
+    if inst.c64 is not None:
+        _emit(b"64", _write_c64_feature(inst.c64))
+    if inst.gb is not None:
+        _emit(b"GB", _write_gb_feature(inst.gb))
+    if inst.sample_map is not None:
+        _emit(b"SM", _write_sm_feature(inst.sample_map))
+    if inst.opl_drums is not None:
+        _emit(b"LD", _write_ld_feature(inst.opl_drums))
+    if inst.snes is not None:
+        _emit(b"SN", _write_sn_feature(inst.snes))
+    if inst.n163 is not None:
+        _emit(b"N1", _write_n1_feature(inst.n163))
+    if inst.fds is not None:
+        _emit(b"FD", _write_fd_feature(inst.fds))
+    if inst.wave_synth is not None:
+        _emit(b"WS", _write_ws_feature(inst.wave_synth))
+    if inst.nes_dpcm is not None:
+        _emit(b"NE", _write_ne_feature(inst.nes_dpcm))
+    for rf in inst.raw_features:
+        if rf.raw.can_passthrough and rf.raw.payload is not None:
+            _emit(rf.code, rf.raw.payload)
+
+    w.write_bytes(b"EN")
+    return b"INS2", w.to_bytes()

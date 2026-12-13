@@ -3,6 +3,11 @@ API Reference
 
 Public symbols exported by :mod:`pulseroll`.
 
+.. toctree::
+   :maxdepth: 2
+
+   furnace
+
 Loading & Probing
 -----------------
 

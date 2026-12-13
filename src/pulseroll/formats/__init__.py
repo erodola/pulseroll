@@ -7,3 +7,6 @@ __all__: list[str] = []
 
 def register_all() -> None:
     """Register all built-in format detectors and loaders with ``pulseroll.probe``."""
+    from . import furnace
+
+    furnace.register()
