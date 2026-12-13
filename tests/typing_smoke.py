@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import pulseroll
 from pulseroll import (
+    AHXInstrument,
+    AHXSong,
     Cell,
     CellView,
     Effect,
@@ -25,8 +27,10 @@ from pulseroll import (
     FurnaceSong,
     FurnaceSubsong,
     FurnaceWavetable,
+    HVLSong,
     LoopRules,
     OrderMatrix,
+    PListEntry,
     PlaybackRowView,
     PlayedRow,
     ProbeResult,
@@ -95,6 +99,12 @@ def check_core_types() -> None:
     ftm.set_note(0, 0, 0, "C-4", instrument=0)
     assert_type(ftm.to_bytes(), bytes)
     assert_type(ftm.copy(), FTMSong)
+
+    ahx = assert_type(AHXSong(), AHXSong)
+    assert_type(ahx.to_bytes(), bytes)
+    hvl = assert_type(HVLSong(n_channels=8), HVLSong)
+    assert_type(hvl.to_bytes(), bytes)
+    _ = (AHXInstrument, PListEntry)
     _ = (
         CellView,
         EffectInfo,

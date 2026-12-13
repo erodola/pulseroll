@@ -9,6 +9,7 @@ from .errors import (
     TruncatedDataError,
     UnsupportedFormatError,
 )
+from .formats.ahx import AHXInstrument, AHXSong, HVLSong, PListEntry
 from .formats.famitracker import (
     EXP_FDS,
     EXP_MMC5,
@@ -83,6 +84,8 @@ from .views import (
 )
 
 __all__ = [
+    "AHXInstrument",
+    "AHXSong",
     "C64Feature",
     "Cell",
     "CellView",
@@ -115,6 +118,7 @@ __all__ = [
     "FurnaceWavetable",
     "GBFeature",
     "GBHwSeqEntry",
+    "HVLSong",
     "INST_2A03",
     "INST_FDS",
     "INST_N163",
@@ -126,6 +130,7 @@ __all__ = [
     "NESFeature",
     "OPLDrumsFeature",
     "OrderMatrix",
+    "PListEntry",
     "PlaybackRowView",
     "PlayedRow",
     "ProbeResult",

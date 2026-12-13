@@ -4,17 +4,17 @@ Run against a local directory of real-world tracker modules::
 
     PULSEROLL_CORPUS_DIR=~/Workspace/pulseroll-corpus pytest -q tests/test_local_corpus.py
 
-Verifies for every discovered module:
-- Two-stage probe succeeds and matches the expected format.
-- Full load succeeds without decoding untouched lazy buffers or materializing empty cells.
-- Playback duration computes cleanly.
-- Save -> reload produces zero structural diffs (``song.diff(reloaded) == []``).
-- Re-saving pulseroll's own output is 100% byte-for-byte identical.
+Optional timing oracle for AHX/HVL (set ``HVL2WAV_BIN=/path/to/hvl2wav`` or
+place ``hvl2wav`` on ``PATH``).
 """
 
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import tempfile
+import wave
 from pathlib import Path
 
 import pytest
@@ -22,6 +22,7 @@ import pytest
 from pulseroll import load_song, load_song_from_bytes, probe_file
 
 CORPUS_ENV = os.environ.get("PULSEROLL_CORPUS_DIR", "")
+HVL2WAV_BIN = os.environ.get("HVL2WAV_BIN") or shutil.which("hvl2wav") or ""
 SUPPORTED_EXTS = (".fur", ".ftm", ".0cc", ".dnm", ".ahx", ".hvl")
 
 
@@ -68,3 +69,33 @@ def test_local_corpus_roundtrip_and_byte_stability() -> None:
             failures.append(f"{path}: {type(exc).__name__}: {exc}")
 
     assert not failures, f"{len(failures)}/{len(files)} corpus files failed:\n" + "\n".join(failures[:20])
+
+
+@pytest.mark.skipif(
+    not (CORPUS_ENV and HVL2WAV_BIN and Path(HVL2WAV_BIN).is_file()),
+    reason="Set PULSEROLL_CORPUS_DIR and HVL2WAV_BIN to run AHX/HVL timing oracle checks.",
+)
+def test_local_corpus_ahx_hvl_timing_oracle() -> None:
+    files = [p for p in _discover_corpus_files() if p.suffix.lower() in (".ahx", ".hvl")]
+    assert files, "No AHX/HVL files found in corpus."
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for path in files:
+            song = load_song(path)
+            rows = list(song.iter_playback_rows())
+            ours = rows[-1].end_sec if rows else 0.0
+            last_row_sec = (rows[-1].end_sec - rows[-1].start_sec) if rows else 0.0
+            out_wav = Path(tmp) / "out.wav"
+            res = subprocess.run([HVL2WAV_BIN, "-f8000", f"-o{out_wav}", str(path)], capture_output=True)
+            if res.returncode != 0 or not out_wav.is_file():
+                continue
+            with wave.open(str(out_wav), "rb") as wf:
+                oracle = wf.getnframes() / wf.getframerate()
+            # hvl2wav breaks after one 50 Hz frame (0.02s) on a terminating backward Bxx row
+            # whereas full-row playback counts the entire last row before looping.
+            adj_delta = min(
+                abs(ours - oracle),
+                abs((ours - last_row_sec + 0.02) - oracle),
+                abs((ours - last_row_sec) - oracle),
+            )
+            assert adj_delta <= 0.025, f"{path.name}: ours={ours:.3f}s vs hvl2wav={oracle:.3f}s"

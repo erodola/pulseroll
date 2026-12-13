@@ -9,23 +9,43 @@
 
 Built in the same direct, format-faithful spirit as [nodmod](https://github.com/erodola/nodmod) (its sister library for sample-based tracker formats), `pulseroll` models chip-tracker structures natively:
 
-- **Per-channel order matrices** (`orders[order_idx][channel] -> track_idx`), with optional per-entry transposes for formats such as AHX/HivelyTracker.
+- **Per-channel order matrices** (`orders[order_idx][channel] -> track_idx`), with optional per-entry transposes for AHX and HivelyTracker.
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader and writer.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove-driven playback timing** (NTSC/PAL/custom tick rates, groove tables, virtual tempo, jumps, breaks, halts, and loops).
-- **Honest format-native synthesis structs** (chip feature blocks, macro sequences, wavetables, DPCM/PCM samples, PList scripts) with lossless raw-block pass-through.
+- **Honest format-native synthesis structs** (Furnace chip feature blocks, FamiTracker chip instruments & macro sequences, AHX/HVL PList synth scripts) with lossless raw-block pass-through.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge) with PEP 561 `py.typed` typing annotations.
 
 Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`, `.kss`) and raw timestamped register-write logs (`.vgm`, `.ym`, `.dro`, `.imf`) are explicitly out of scope.
 
 **Documentation:** <https://erodola.github.io/pulseroll/>
 
-## Format Roadmap
+## Supported Formats
 
-- **v0.1.0:** Phase 0 core framework + **Furnace** (`.fur`)
-- **v0.2.0:** **FamiTracker / 0CC-FamiTracker / Dn-FamiTracker** (`.ftm`, `.0cc`, `.dnm`)
-- **v0.3.0:** **AHX / HivelyTracker** (`.ahx`, `.hvl`)
-- **Phase 2:** DefleMask (`.dmf`), Vortex Tracker II (`.vt2`), GoatTracker (`.sng`), BambooTracker (`.btm`), AdLib Tracker II / RAD (`.a2m`, `.rad`)
+| Format | Class | Extensions | Channels | FX Columns | Subsongs |
+|---|---|---|---|---|---|
+| **Furnace** | `FurnaceSong` | `.fur` | 50+ chips (dynamic) | 1–8 per channel | Yes |
+| **FamiTracker / 0CC / Dn-FamiTracker** | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | 2A03 + VRC6/VRC7/FDS/MMC5/N163/S5B | 1–4 per channel | Yes |
+| **AHX** | `AHXSong` | `.ahx` | 4 | 1 | Yes |
+| **HivelyTracker** | `HVLSong` | `.hvl` | 4–16 (stereo) | 2 | Yes |
+
+## Quick Start
+
+```python
+from pulseroll import load_song
+
+song = load_song("track.fur")          # .fur, .ftm, .0cc, .dnm, .ahx, .hvl
+print(song.title, song.get_duration())
+
+# Uniform (order_idx, row, channel) coordinates everywhere:
+song.set_note(0, 0, 0, "C-4", instrument=0)
+song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
+song.save("edited.fur")
+```
+
+## Verification Note
+
+Round-trip fidelity, diff invariance, and byte-stability are tested against real-world collections of Furnace, FamiTracker/0CC, AHX, and HivelyTracker modules (`tests/test_local_corpus.py`), with AHX/HivelyTracker playback timing cross-checked against `hvl2wav`.
 
 ## Development
 

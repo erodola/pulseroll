@@ -5,6 +5,7 @@ All notable changes to `pulseroll` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- AHX (`.ahx`) and HivelyTracker (`.hvl`) full read, edit, timing, probe, and write support (`AHXSong`, `HVLSong`, `AHXInstrument`, `PListEntry`, shared track pool, per-order transposes, multi-subsong start positions, 50 Hz × speed multiplier timing, BCD `Bxx`/`Dxx`, and `hvl2wav` oracle verification).
 - FamiTracker / 0CC-FamiTracker / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`) full read, edit, timing, probe, and write support (`FTMSong`, `FTMSubsong`, chip-native `FTMInstrument` for 2A03/VRC6/VRC7/FDS/N163/S5B, `FTMSequence`, lazy `FTMDPCMSample`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, and unknown block pass-through).
 - Furnace (`.fur`) full read, edit, timing, probe, and write support (`FurnaceSong`, `FurnaceSubsong`, `FurnaceChip`, `FurnaceInstrument` with typed feature blocks and lossless `RawFeatureBlock` pass-through, lazy `FurnaceWavetable` / `FurnaceSample`, `INFO`/`INF2`, `SONG`/`SNG2`, `PATR`/`PATN`, `INST`/`INS2`, `SMPL`/`SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
 - Fuzz/truncation test suite (`tests/test_fuzz_truncation.py`), opt-in local corpus verification (`tests/test_local_corpus.py`), and corpus scan benchmark (`benchmarks/scan.py`).
