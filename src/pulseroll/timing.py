@@ -167,6 +167,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         jump_target: int | None = None
         break_target: int | None = None
         halt = False
+        halt_before_ticks = False
         row_delay = 0
         fine_delay = 0
         loop_jump_row: int | None = None
@@ -202,6 +203,8 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
                 break_target = max(0, ev.arg)
             elif kind is EventKind.HALT:
                 halt = True
+                if ev.arg:
+                    halt_before_ticks = True
             elif kind is EventKind.ROW_DELAY:
                 if ev.arg > 0:
                     row_delay = max(row_delay, ev.arg)
@@ -224,7 +227,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
                         loop_count.pop(ch, None)
 
         base_speed = active_speeds[groove_step % len(active_speeds)]
-        ticks = base_speed * (1 + row_delay) + fine_delay
+        ticks = 0 if halt_before_ticks else (base_speed * (1 + row_delay) + fine_delay)
         if row_fn is not None:
             dur = row_fn(order_idx, row, ticks, tick_hz, virtual_tempo)
         else:

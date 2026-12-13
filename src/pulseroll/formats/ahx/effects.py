@@ -1,0 +1,90 @@
+"""AHX and HivelyTracker effect decoding and timing-event extraction."""
+
+from __future__ import annotations
+
+from ...effects import Effect, EffectInfo
+from ...timing import EventKind, TimingEvent
+
+__all__ = [
+    "AHX_EFFECT_NAMES",
+    "AHX_GLOBAL_EFFECTS",
+    "decode_ahx_effect",
+    "extract_ahx_timing_events",
+]
+
+AHX_GLOBAL_EFFECTS: frozenset[str] = frozenset({"0", "B", "D", "F"})
+
+AHX_EFFECT_NAMES: dict[str, str] = {
+    "0": "position_jump_hi",
+    "1": "portamento_up",
+    "2": "portamento_down",
+    "3": "tone_portamento",
+    "4": "override_filter",
+    "5": "tone_porta_volume_slide",
+    "7": "panning",
+    "9": "set_square_offset",
+    "A": "volume_slide",
+    "B": "position_jump",
+    "C": "set_volume",
+    "D": "pattern_break",
+    "E": "extended",
+    "F": "set_speed",
+}
+
+
+def _bcd(val: int) -> int:
+    return (val >> 4) * 10 + (val & 0x0F)
+
+
+def decode_ahx_effect(fx: Effect) -> EffectInfo:
+    """Decode one AHX/HivelyTracker hex effect command into an :class:`EffectInfo`."""
+    name = AHX_EFFECT_NAMES.get(fx.code)
+    value = fx.param
+    if fx.code in ("B", "D") and fx.param is not None:
+        value = _bcd(fx.param)
+    elif fx.code == "F" and fx.param == 0:
+        name = "halt"
+    return EffectInfo(
+        raw=fx.raw(),
+        code=fx.code,
+        param=fx.param,
+        x=fx.x,
+        y=fx.y,
+        name=name,
+        value=value,
+    )
+
+
+def extract_ahx_timing_events(
+    effects: list[Effect],
+    *,
+    track_length: int,
+    current_order: int,
+) -> list[TimingEvent]:
+    """Translate AHX/HivelyTracker row effects into canonical :class:`TimingEvent` objects."""
+    events: list[TimingEvent] = []
+    pos_jump_hi = 0
+    for fx in effects:
+        code = fx.code
+        val = 0 if fx.param is None else fx.param
+        if code == "0":
+            lo = val & 0x0F
+            if 1 <= lo <= 9:
+                pos_jump_hi = lo
+        elif code == "B":
+            target = pos_jump_hi * 100 + _bcd(val)
+            if target <= current_order:
+                events.append(TimingEvent(EventKind.HALT))
+            else:
+                events.append(TimingEvent(EventKind.JUMP_ORDER, arg=target))
+        elif code == "D":
+            row_target = _bcd(val)
+            if row_target > track_length:
+                row_target = 0
+            events.append(TimingEvent(EventKind.BREAK_ROW, arg=row_target))
+        elif code == "F":
+            if val == 0:
+                events.append(TimingEvent(EventKind.HALT, arg=1))
+            else:
+                events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=-1))
+    return events

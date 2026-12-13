@@ -12,11 +12,15 @@ import random
 import pytest
 
 from pulseroll import (
+    AHXInstrument,
+    AHXSong,
     FTMInstrument,
     FTMSong,
     FurnaceInstrument,
     FurnaceSong,
+    HVLSong,
     PulserollError,
+    Track,
     load_song_from_bytes,
     probe_bytes,
 )
@@ -35,11 +39,25 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     dnm = ftm.copy()
     dnm.variant = "dn"
 
+    ahx = AHXSong(n_rows=8, title="FuzzAHX")
+    ahx.instruments = [AHXInstrument(name="Saw")]
+    ahx.track_pool[1] = Track(8)
+    ahx.orders.set(0, 0, 1)
+    ahx.set_note(0, 0, 0, "C-3", instrument=0, effect="F06")
+
+    hvl = HVLSong(n_channels=6, n_rows=8, title="FuzzHVL")
+    hvl.instruments = [AHXInstrument(name="Lead")]
+    hvl.track_pool[1] = Track(8)
+    hvl.orders.set(0, 0, 1)
+    hvl.set_note(0, 0, 0, "C-3", instrument=0, effect="C40")
+
     return [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
         ("ftm", ftm.to_bytes()),
         ("dnm", dnm.to_bytes()),
+        ("ahx", ahx.to_bytes()),
+        ("hvl", hvl.to_bytes()),
     ]
 
 
