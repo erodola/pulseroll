@@ -7,6 +7,7 @@ Public symbols exported by :mod:`pulseroll`.
    :maxdepth: 2
 
    furnace
+   famitracker
 
 Loading & Probing
 -----------------

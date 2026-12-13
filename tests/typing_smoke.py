@@ -17,6 +17,7 @@ from pulseroll import (
     EffectView,
     EventKind,
     FMFeature,
+    FTMSong,
     FormatError,
     FurnaceChip,
     FurnaceInstrument,
@@ -89,6 +90,11 @@ def check_core_types() -> None:
     loaded = assert_type(pulseroll.load_song_from_bytes(raw), Song)
     assert_type(loaded.get_duration(), float)
     assert_type(fur.copy(), FurnaceSong)
+
+    ftm = assert_type(FTMSong(), FTMSong)
+    ftm.set_note(0, 0, 0, "C-4", instrument=0)
+    assert_type(ftm.to_bytes(), bytes)
+    assert_type(ftm.copy(), FTMSong)
     _ = (
         CellView,
         EffectInfo,
