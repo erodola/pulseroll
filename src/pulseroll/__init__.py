@@ -174,4 +174,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.3.0"
