@@ -3,7 +3,11 @@
 [![CI](https://github.com/erodola/pulseroll/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/erodola/pulseroll/actions/workflows/ci.yml?query=branch%3Amain)
 [![Ruff](https://github.com/erodola/pulseroll/actions/workflows/lint.yml/badge.svg?branch=main)](https://github.com/erodola/pulseroll/actions/workflows/lint.yml?query=branch%3Amain)
 [![Docs](https://github.com/erodola/pulseroll/actions/workflows/docs.yml/badge.svg?branch=main&event=push)](https://erodola.github.io/pulseroll/)
-[![License](https://img.shields.io/github/license/erodola/pulseroll)](https://github.com/erodola/pulseroll/blob/main/LICENSE)
+[![Release](https://img.shields.io/github/v/release/erodola/pulseroll?sort=semver)](https://github.com/erodola/pulseroll/releases/latest)
+[![Python versions](https://img.shields.io/pypi/pyversions/pulseroll)](https://pypi.org/project/pulseroll/)
+[![License](https://img.shields.io/pypi/l/pulseroll)](https://pypi.org/project/pulseroll/)
+[![Last Commit](https://img.shields.io/github/last-commit/erodola/pulseroll)](https://github.com/erodola/pulseroll/commits/main)
+[![Formats](https://img.shields.io/badge/formats-4-4c8bf5)](https://github.com/erodola/pulseroll/blob/main/docs/formats.md)
 
 **pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, and writing structured chip-synth and hardware-register tracker modules.
 
@@ -28,6 +32,18 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 | **FamiTracker / 0CC / Dn-FamiTracker** | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | 2A03 + VRC6/VRC7/FDS/MMC5/N163/S5B | 1–4 per channel | Yes |
 | **AHX** | `AHXSong` | `.ahx` | 4 | 1 | Yes |
 | **HivelyTracker** | `HVLSong` | `.hvl` | 4–16 (stereo) | 2 | Yes |
+
+## Installation
+
+```bash
+pip install pulseroll
+```
+
+With optional NumPy support for sample and wavetable arrays:
+
+```bash
+pip install 'pulseroll[numpy]'
+```
 
 ## Quick Start
 
@@ -71,4 +87,4 @@ uv run --python 3.12 --with-requirements docs/requirements.txt sphinx-build -W -
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](https://github.com/erodola/pulseroll/blob/main/LICENSE).
