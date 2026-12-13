@@ -16,7 +16,14 @@ from pulseroll import (
     EffectInfo,
     EffectView,
     EventKind,
+    FMFeature,
     FormatError,
+    FurnaceChip,
+    FurnaceInstrument,
+    FurnaceSample,
+    FurnaceSong,
+    FurnaceSubsong,
+    FurnaceWavetable,
     LoopRules,
     OrderMatrix,
     PlaybackRowView,
@@ -75,17 +82,28 @@ def check_core_types() -> None:
     assert_type(pulseroll.pcm_to_floats(pcm), "list[float]")
     assert_type(pulseroll.probe_bytes(b"unknown"), ProbeResult)
     assert_type(pulseroll.detect_format_from_bytes(b"unknown"), "str | None")
+
+    fur = assert_type(FurnaceSong(chips=[FurnaceChip(0x06, 5)]), FurnaceSong)
+    fur.set_note(0, 0, 0, "C-4", instrument=0)
+    raw = assert_type(fur.to_bytes(), bytes)
+    loaded = assert_type(pulseroll.load_song_from_bytes(raw), Song)
+    assert_type(loaded.get_duration(), float)
+    assert_type(fur.copy(), FurnaceSong)
     _ = (
         CellView,
         EffectInfo,
         EffectView,
         EventKind,
+        FMFeature,
+        FurnaceInstrument,
+        FurnaceSample,
+        FurnaceSubsong,
+        FurnaceWavetable,
         LoopRules,
         PlaybackRowView,
         PlayedRow,
         RowView,
         SampleBuffer,
-        Song,
         SongDifference,
         SongView,
         SubsongView,

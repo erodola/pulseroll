@@ -5,6 +5,8 @@ All notable changes to `pulseroll` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Furnace (`.fur`) full read, edit, timing, probe, and write support (`FurnaceSong`, `FurnaceSubsong`, `FurnaceChip`, `FurnaceInstrument` with typed feature blocks and lossless `RawFeatureBlock` pass-through, lazy `FurnaceWavetable` / `FurnaceSample`, `INFO`/`INF2`, `SONG`/`SNG2`, `PATR`/`PATN`, `INST`/`INS2`, `SMPL`/`SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
+- Fuzz/truncation test suite (`tests/test_fuzz_truncation.py`), opt-in local corpus verification (`tests/test_local_corpus.py`), and corpus scan benchmark (`benchmarks/scan.py`).
 - Structural diff engine (`Song.diff()`), two-stage format detection & probing (`probe_file`, `probe_bytes`, `detect_format`, `detect_format_from_bytes`), automatic loader (`load_song`, `load_song_from_bytes`), and lazy `_pending` `SampleBuffer` / `Wavetable` PCM helpers with optional NumPy bridge (`pcm.py`).
 - Frame/tick/groove-driven playback timing engine (`timing.py`, `Song.iter_playback_rows()`, `Song.get_duration()`).
 - Core chip-tracker data model (`Effect`, `__slots__` `Cell`, lazy sparse `Track._from_cells()`, `OrderMatrix` with optional per-entry transposes, `Subsong`, `Song` ABC with uniform `(order_idx, row, channel)` addressing and variable 1–8 effect columns, frozen `__slots__` views).

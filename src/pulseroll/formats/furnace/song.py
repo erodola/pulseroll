@@ -1,0 +1,185 @@
+"""FurnaceSong: format-faithful Furnace (.fur) chip-tracker song handler."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from typing import BinaryIO
+
+from ..._binary import RawBlock
+from ..._validation import SPECIAL_NOTES, validate_note
+from ...effects import Effect, EffectInfo
+from ...song import Song
+from ...timing import LoopRules, TimingEvent, TimingSetup
+from .blocks import (
+    CANONICAL_FUR_VERSION,
+    FurnaceSubsong,
+    load_furnace_into,
+    serialize_furnace,
+)
+from .chips import FurnaceChip
+from .effects import FURNACE_GLOBAL_EFFECTS, decode_furnace_effect, extract_timing_events
+from .instruments import FurnaceInstrument, FurnaceSample, FurnaceWavetable
+
+__all__ = ["FurnaceSong", "FurnaceSubsong"]
+
+
+class FurnaceSong(Song):
+    """Furnace ``.fur`` multi-chip tracker module."""
+
+    FORMAT_NAME = "fur"
+    MAX_EFFECT_COLUMNS = 8
+    EFFECT_CODE_WIDTH = 2
+    ALLOW_MISSING_EFFECT_PARAM = True
+    MIN_SEMITONE = -60   # C--5
+    MAX_SEMITONE = 119   # B-9
+    ALLOWED_SPECIAL_NOTES = SPECIAL_NOTES
+    MIN_VOLUME = 0
+    MAX_VOLUME = 255
+    GLOBAL_EFFECT_CODES = FURNACE_GLOBAL_EFFECTS
+    MAX_INSTRUMENTS = 256
+    _DIFF_SKIP = frozenset({
+        "format_version",
+        "compressed",
+        "compat_flags_raw",
+        "asset_dirs_raw",
+        "unknown_elements",
+    })
+
+    def __init__(
+        self,
+        *,
+        chips: Sequence[FurnaceChip] | None = None,
+        n_rows: int = 64,
+        title: str = "",
+        author: str = "",
+        system: str = "",
+        tick_hz: float = 60.0,
+        speeds: Sequence[int] = (6,),
+        compressed: bool = True,
+    ) -> None:
+        chip_list = list(chips) if chips is not None else [FurnaceChip(chip_id=0x06, channels=5)]
+        n_channels = sum(c.channels for c in chip_list)
+        super().__init__(
+            n_channels=n_channels,
+            n_rows=n_rows,
+            title=title,
+            author=author,
+            system=system,
+            tracker="Furnace",
+            tick_hz=tick_hz,
+            speeds=speeds,
+        )
+        self.subsongs = [
+            FurnaceSubsong(
+                n_channels,
+                n_rows=n_rows,
+                tick_hz=tick_hz,
+                speeds=list(speeds),
+            )
+        ]
+        self.format_version: int = CANONICAL_FUR_VERSION
+        self.compressed: bool = compressed
+        self.chips: list[FurnaceChip] = chip_list
+        self.category: str = ""
+        self.title_jp: str = ""
+        self.author_jp: str = ""
+        self.system_jp: str = ""
+        self.category_jp: str = ""
+        self.comment: str = ""
+        self.tuning: float = 440.0
+        self.auto_system: bool = True
+        self.master_volume: float = 1.0
+        self.patchbay: list[int] = []
+        self.auto_patchbay: bool = True
+        self.grooves: list[list[int]] = []
+        self.instruments: list[FurnaceInstrument] = []
+        self.wavetables: list[FurnaceWavetable] = []
+        self.samples: list[FurnaceSample] = []
+        self.compat_flags_raw: RawBlock | None = None
+        self.asset_dirs_raw: list[RawBlock] = []
+        self.unknown_elements: list[tuple[int, list[RawBlock]]] = []
+
+    def add_subsong(self, name: str = "") -> int:
+        if not isinstance(name, str):
+            raise TypeError(f"Expected str for subsong name, got {type(name).__name__}.")
+        base = self.subsong
+        new_sub = FurnaceSubsong(
+            base.n_channels,
+            n_rows=base.n_rows,
+            name=name,
+            tick_hz=base.tick_hz,
+            speeds=list(base.speeds),
+            effect_columns=list(base.effect_columns),
+        )
+        self.subsongs.append(new_sub)
+        return len(self.subsongs) - 1
+
+    def _validate_note_value(self, note: object) -> str:
+        if isinstance(note, str) and note.startswith("FREQ:"):
+            raw_val = int(note[5:])
+            if 0 <= raw_val <= 0xFFFFFFFF:
+                return note
+            raise ValueError(f"Invalid raw frequency note {note!r}.")
+        return validate_note(
+            note,
+            min_semitone=self.MIN_SEMITONE,
+            max_semitone=self.MAX_SEMITONE,
+            allowed_special=self.ALLOWED_SPECIAL_NOTES,
+            allow_empty=True,
+        )
+
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            raise ValueError("Cannot decode an empty effect.")
+        return decode_furnace_effect(fx)
+
+    def _timing_setup(self, subsong_idx: int) -> TimingSetup:
+        sub = self.subsongs[subsong_idx]
+        vt_num = sub.virtual_tempo_num if isinstance(sub, FurnaceSubsong) else 150
+        vt_den = sub.virtual_tempo_den if isinstance(sub, FurnaceSubsong) else 150
+        has_grooves = bool(self.grooves)
+        speed_count = len(sub.speeds)
+
+        def _rows_for(order_idx: int) -> int:
+            return sub.n_rows
+
+        def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
+            fxs: list[Effect] = []
+            for ch in range(sub.n_channels):
+                tr = sub.get_track_at(order_idx, ch)
+                if tr is None or row >= tr.n_rows:
+                    continue
+                cell = tr.peek_cell(row)
+                for fx in cell.effects:
+                    if fx is not None and fx.code != "..":
+                        fxs.append(fx)
+            if not fxs:
+                return []
+            return extract_timing_events(fxs, has_grooves=has_grooves, speed_count=speed_count)
+
+        return TimingSetup(
+            n_orders=sub.n_orders,
+            n_rows_for_order=_rows_for,
+            row_events=_row_events,
+            tick_hz=sub.tick_hz,
+            speeds=tuple(sub.speeds),
+            grooves=tuple(tuple(g) for g in self.grooves),
+            virtual_tempo=(max(1, vt_num), max(1, vt_den)),
+            start_order=sub.start_order,
+            restart_order=sub.restart_order,
+            loop_rules=LoopRules(reset_loops_on_order_change=True),
+        )
+
+    def load(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> None:
+        raw = self._read_source_bytes(source)
+        load_furnace_into(self, raw)
+
+    def to_bytes(self) -> bytes:
+        return serialize_furnace(self)
