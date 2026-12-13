@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = [
     "tracker", "chiptune", "module", "music", "furnace", "famitracker",
-    "ahx", "hivelytracker", "deflemask", "chip-synth", "audio",
+    "ahx", "hivelytracker", "chip-synth", "audio",
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

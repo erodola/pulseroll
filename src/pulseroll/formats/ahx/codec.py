@@ -59,6 +59,7 @@ def _hvl_header_problem(data: bytes) -> str | None:
     chnn = (data[8] >> 2) + 4
     trkl = data[10]
     insn = data[12]
+    stereo_mode = data[15]
     if chnn < 4 or chnn > 16:
         return f"Invalid HivelyTracker channel count {chnn}."
     if posn < 1 or posn > 1000:
@@ -67,6 +68,8 @@ def _hvl_header_problem(data: bytes) -> str | None:
         return f"Invalid HivelyTracker track length {trkl}."
     if insn > 64:
         return f"Invalid HivelyTracker instrument count {insn}."
+    if stereo_mode > 4:
+        return f"Invalid HivelyTracker stereo mode {stereo_mode}."
     if name_ptr >= len(data):
         return f"HivelyTracker string table pointer {name_ptr} is past EOF ({len(data)})."
     return None
@@ -182,7 +185,7 @@ def _ahx_fx_encode(code4: int) -> int:
         return 7
     if 0 <= code4 <= 5:
         return code4
-    return 0
+    raise FormatError(f"PList effect code {code4} is not representable in AHX format (valid: 0..5, 12, 15).")
 
 
 def load_ahx_or_hvl(song: _AHXBaseSong, data: bytes, *, expect_hvl: bool) -> None:
@@ -422,6 +425,12 @@ def load_ahx_or_hvl(song: _AHXBaseSong, data: bytes, *, expect_hvl: bool) -> Non
     song.current_subsong = 0
 
 
+def _encode_hex_fx(code: str) -> int:
+    if len(code) != 1 or code not in "0123456789ABCDEF":
+        raise FormatError(f"Invalid AHX/HVL effect code {code!r}; expected single hex digit '0'..'F'.")
+    return int(code, 16)
+
+
 def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
     sub0 = song.subsongs[0]
     orders = sub0.orders
@@ -429,19 +438,46 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
     posn = orders.n_orders
     trkl = sub0.n_rows
     pool = song.track_pool
-    max_tid = max(pool, default=0)
+
+    if is_hvl:
+        if not (4 <= n_channels <= 16):
+            raise FormatError(f"HivelyTracker channel count must be 4..16, got {n_channels}.")
+    else:
+        if n_channels != 4:
+            raise FormatError(f"AHX channel count must be 4, got {n_channels}.")
+    if not (1 <= posn <= 1000):
+        raise FormatError(f"AHX/HVL position count must be 1..1000, got {posn}.")
+    if not (1 <= trkl <= 64):
+        raise FormatError(f"AHX/HVL track length must be 1..64, got {trkl}.")
+    if not (1 <= song.speed_multiplier <= 4):
+        raise FormatError(f"AHX/HVL speed_multiplier must be 1..4, got {song.speed_multiplier}.")
+    if is_hvl:
+        if not (0 <= song.mixgain <= 255):
+            raise FormatError(f"HivelyTracker mixgain must be 0..255, got {song.mixgain}.")
+        if not (0 <= song.stereo_mode <= 4):
+            raise FormatError(f"HivelyTracker stereo_mode must be 0..4, got {song.stereo_mode}.")
+
+    max_order_tid = max((orders.get(o, ch) for o in range(posn) for ch in range(n_channels)), default=0)
+    max_tid = max(max(pool, default=0), max_order_tid)
+    if max_tid > 255:
+        raise FormatError(f"AHX/HVL track index {max_tid} exceeds maximum (255).")
+
     track0 = pool.get(0)
     blank_track0 = track0 is None or track0.is_empty()
     extra_starts = [s.start_order for s in song.subsongs[1:]]
+    if len(extra_starts) > 255:
+        raise FormatError(f"AHX/HVL supports at most 255 extra subsongs, got {len(extra_starts)}.")
     insn = len(song.instruments)
+    if insn > 64:
+        raise FormatError(f"AHX/HVL supports at most 64 instruments, got {insn}.")
 
     w = BinaryWriter()
     if is_hvl:
         w.write_bytes(b"HVL")
-        w.write_u8(min(1, song.format_version))
+        w.write_u8(max(0, min(1, song.format_version)))
     else:
         w.write_bytes(b"THX")
-        w.write_u8(min(1, song.format_version))
+        w.write_u8(max(0, min(2, song.format_version)))
 
     name_ptr_pos = w.tell()
     w.write_u16be(0)  # patched once string table offset is known
@@ -458,28 +494,35 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
     else:
         w.write_u16be(restart)
 
-    w.write_u8(trkl & 0xFF)
-    w.write_u8(max_tid & 0xFF)
-    w.write_u8(insn & 0xFF)
-    w.write_u8(len(extra_starts) & 0xFF)
+    w.write_u8(trkl)
+    w.write_u8(max_tid)
+    w.write_u8(insn)
+    w.write_u8(len(extra_starts))
     if is_hvl:
-        w.write_u8(song.mixgain & 0xFF)
-        w.write_u8(song.stereo_mode & 0xFF)
+        w.write_u8(song.mixgain)
+        w.write_u8(song.stereo_mode)
 
     for st in extra_starts:
-        w.write_u16be(st & 0xFFFF)
+        if not (0 <= st < posn):
+            raise FormatError(f"Subsong start_order {st} out of range 0..{posn - 1}.")
+        w.write_u16be(st)
 
     for o in range(posn):
         for ch in range(n_channels):
-            w.write_u8(orders.get(o, ch) & 0xFF)
+            w.write_u8(orders.get(o, ch))
             w.write_i8(orders.get_transpose(o, ch))
 
+    max_cell_inst = 254 if is_hvl else 62
     for tid in range(max_tid + 1):
         if tid == 0 and blank_track0:
             continue
         tr = pool.get(tid)
         for row in range(trkl):
             cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
+            if cell.instrument is not None and not (0 <= cell.instrument <= max_cell_inst):
+                raise FormatError(
+                    f"Cell instrument {cell.instrument} out of range 0..{max_cell_inst} for {'HVL' if is_hvl else 'AHX'}."
+                )
             if is_hvl:
                 if cell.is_empty():
                     w.write_u8(0x3F)
@@ -488,52 +531,54 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
                 iv = 0 if cell.instrument is None else (cell.instrument + 1)
                 fx0 = cell.get_effect(0)
                 fx1 = cell.get_effect(1)
-                c0 = 0 if fx0 is None else int(fx0.code, 16)
+                c0 = 0 if fx0 is None else _encode_hex_fx(fx0.code)
                 p0 = 0 if (fx0 is None or fx0.param is None) else fx0.param
-                c1 = 0 if fx1 is None else int(fx1.code, 16)
+                c1 = 0 if fx1 is None else _encode_hex_fx(fx1.code)
                 p1 = 0 if (fx1 is None or fx1.param is None) else fx1.param
                 w.write_u8(nv & 0x3F)
-                w.write_u8(iv & 0xFF)
+                w.write_u8(iv)
                 w.write_u8(((c0 & 0x0F) << 4) | (c1 & 0x0F))
-                w.write_u8(p0 & 0xFF)
-                w.write_u8(p1 & 0xFF)
+                w.write_u8(p0)
+                w.write_u8(p1)
             else:
                 nv = _encode_ahx_note(cell.note)
                 iv = 0 if cell.instrument is None else (cell.instrument + 1)
                 fx0 = cell.get_effect(0)
-                c0 = 0 if fx0 is None else int(fx0.code, 16)
+                c0 = 0 if fx0 is None else _encode_hex_fx(fx0.code)
                 p0 = 0 if (fx0 is None or fx0.param is None) else fx0.param
                 w.write_u8(((nv & 0x3F) << 2) | ((iv >> 4) & 0x03))
                 w.write_u8(((iv & 0x0F) << 4) | (c0 & 0x0F))
-                w.write_u8(p0 & 0xFF)
+                w.write_u8(p0)
 
     # Instruments
     for inst in song.instruments:
-        w.write_u8(inst.volume & 0xFF)
+        if len(inst.plist) > 255:
+            raise FormatError(f"AHX/HVL instrument PList length {len(inst.plist)} exceeds maximum (255).")
+        w.write_u8(inst.volume)
         w.write_u8(((inst.filter_speed & 0x1F) << 3) | (inst.wave_length & 0x07))
-        w.write_u8(inst.envelope_a_frames & 0xFF)
-        w.write_u8(inst.envelope_a_volume & 0xFF)
-        w.write_u8(inst.envelope_d_frames & 0xFF)
-        w.write_u8(inst.envelope_d_volume & 0xFF)
-        w.write_u8(inst.envelope_s_frames & 0xFF)
-        w.write_u8(inst.envelope_r_frames & 0xFF)
-        w.write_u8(inst.envelope_r_volume & 0xFF)
+        w.write_u8(inst.envelope_a_frames)
+        w.write_u8(inst.envelope_a_volume)
+        w.write_u8(inst.envelope_d_frames)
+        w.write_u8(inst.envelope_d_volume)
+        w.write_u8(inst.envelope_s_frames)
+        w.write_u8(inst.envelope_r_frames)
+        w.write_u8(inst.envelope_r_volume)
         w.write_zeros(3)
         w.write_u8((((inst.filter_speed >> 5) & 0x01) << 7) | (inst.filter_lower & 0x7F))
-        w.write_u8(inst.vibrato_delay & 0xFF)
+        w.write_u8(inst.vibrato_delay)
         b14 = (
             ((1 if inst.hardcut_release else 0) << 7)
             | ((inst.hardcut_release_frames & 0x07) << 4)
             | (inst.vibrato_depth & 0x0F)
         )
         w.write_u8(b14)
-        w.write_u8(inst.vibrato_speed & 0xFF)
-        w.write_u8(inst.square_lower & 0xFF)
-        w.write_u8(inst.square_upper & 0xFF)
-        w.write_u8(inst.square_speed & 0xFF)
+        w.write_u8(inst.vibrato_speed)
+        w.write_u8(inst.square_lower)
+        w.write_u8(inst.square_upper)
+        w.write_u8(inst.square_speed)
         w.write_u8(inst.filter_upper & 0x3F)
-        w.write_u8(inst.plist_speed & 0xFF)
-        w.write_u8(len(inst.plist) & 0xFF)
+        w.write_u8(inst.plist_speed)
+        w.write_u8(len(inst.plist))
 
         for entry in inst.plist:
             if is_hvl:

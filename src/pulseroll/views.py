@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ._validation import validate_int
 from .effects import Effect
 
 __all__ = [
@@ -50,8 +51,9 @@ class CellView:
 
     def get_effect(self, column: int = 0) -> Effect | None:
         """Return the effect in ``column``, or ``None`` if empty."""
-        if 0 <= column < len(self.effects):
-            return self.effects[column]
+        col = validate_int(column, min_value=0, name="column")
+        if col < len(self.effects):
+            return self.effects[col]
         return None
 
 

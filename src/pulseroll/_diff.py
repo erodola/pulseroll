@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 from typing import TYPE_CHECKING, Any
 
+from ._validation import validate_bool, validate_optional_int
 from .pcm import SampleBuffer, Wavetable
 from .types import Cell, Track
 from .views import SongDifference
@@ -32,6 +33,9 @@ _SUBSONG_DIFF_SKIP: frozenset[str] = frozenset({
 
 class _DiffLimitReached(Exception):
     pass
+
+
+_MISSING: Any = object()
 
 
 def _public_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
@@ -65,9 +69,18 @@ class _DiffCollector:
         if self.limit is not None and len(self.items) >= self.limit:
             raise _DiffLimitReached
 
-    def compare_fields(self, section: str, index: tuple[int, ...], a: dict[str, Any], b: dict[str, Any]) -> None:
+    def compare_fields(
+        self,
+        section: str,
+        index: tuple[int, ...],
+        a: dict[str, Any],
+        b: dict[str, Any],
+        *,
+        prefix: str = "",
+    ) -> None:
         for name in list(a) + [k for k in b if k not in a]:
-            self.compare_value(section, index, name, a.get(name), b.get(name))
+            label = f"{prefix}.{name}" if prefix else name
+            self.compare_value(section, index, label, a.get(name, _MISSING), b.get(name, _MISSING))
 
     def _compare_buffer(self, section: str, index: tuple[int, ...], field: str, a: Any, b: Any) -> None:
         if len(a) != len(b):
@@ -81,25 +94,30 @@ class _DiffCollector:
     def compare_value(self, section: str, index: tuple[int, ...], field: str, a: Any, b: Any) -> None:
         if a is b:
             return
+        if a is _MISSING or b is _MISSING:
+            self.add(section, index, field, None if a is _MISSING else a, None if b is _MISSING else b)
+            return
         if isinstance(a, SampleBuffer) and isinstance(b, SampleBuffer):
-            self.compare_fields(section, index, _public_fields(a), _public_fields(b))
+            prefix = "" if field == section else field
+            self.compare_fields(section, index, _public_fields(a), _public_fields(b), prefix=prefix)
             if self.buffers:
                 pa, pb = a._pending, b._pending
                 if pa is not None and pb is not None and pa[1] is pb[1]:
                     if pa[0] != pb[0]:
                         self._compare_buffer(section, index, f"{field}.raw", pa[0], pb[0])
                 else:
-                    self._compare_buffer(section, index, f"{field}.data", a.data, b.data)
+                    self._compare_buffer(section, index, f"{field}.data", a._decoded_view(), b._decoded_view())
             return
         if isinstance(a, Wavetable) and isinstance(b, Wavetable):
-            self.compare_fields(section, index, _public_fields(a), _public_fields(b))
+            prefix = "" if field == section else field
+            self.compare_fields(section, index, _public_fields(a), _public_fields(b), prefix=prefix)
             if self.buffers:
                 wa, wb = a._pending, b._pending
                 if wa is not None and wb is not None and wa[1] is wb[1]:
                     if wa[0] != wb[0]:
                         self._compare_buffer(section, index, f"{field}.raw", wa[0], wb[0])
                 else:
-                    self._compare_buffer(section, index, f"{field}.data", a.data, b.data)
+                    self._compare_buffer(section, index, f"{field}.data", a._decoded_view(), b._decoded_view())
             return
         if isinstance(a, (array.array, bytes, bytearray, memoryview)) and isinstance(b, type(a)):
             if self.buffers or not field.endswith(("data", "waveform", "pcm")):
@@ -109,23 +127,23 @@ class _DiffCollector:
             if type(a) is not type(b) or len(a) != len(b):
                 self.add(section, index, field, a, b)
                 return
-            if a == b:
+            if self.buffers and a == b:
                 return
             for idx, (x, y) in enumerate(zip(a, b)):
                 self.compare_value(section, index, f"{field}[{idx}]", x, y)
             return
         if isinstance(a, dict) and isinstance(b, dict):
-            if a == b:
+            if self.buffers and a == b:
                 return
             for key in list(a) + [k for k in b if k not in a]:
-                self.compare_value(section, index, f"{field}[{key!r}]", a.get(key), b.get(key))
+                self.compare_value(section, index, f"{field}[{key!r}]", a.get(key, _MISSING), b.get(key, _MISSING))
             return
         if type(a) is type(b) and not isinstance(a, (int, float, str, bool, type(None), type)):
             fa = _public_fields(a)
             fb = _public_fields(b)
             if fa or fb:
                 for key in list(fa) + [k for k in fb if k not in fa]:
-                    self.compare_value(section, index, f"{field}.{key}", fa.get(key), fb.get(key))
+                    self.compare_value(section, index, f"{field}.{key}", fa.get(key, _MISSING), fb.get(key, _MISSING))
                 return
         if a != b:
             self.add(section, index, field, a, b)
@@ -178,12 +196,14 @@ def diff_songs(
     """Compare two songs of the same format and return all structural differences."""
     if type(a) is not type(b):
         raise TypeError(f"Cannot diff songs of different formats: {type(a).__name__} vs {type(b).__name__}.")
-    found = _DiffCollector(max_differences, buffers)
+    buffers_flag = validate_bool(buffers, name="buffers")
+    limit = validate_optional_int(max_differences, min_value=1, name="max_differences")
+    found = _DiffCollector(limit, buffers_flag)
     try:
         skip_song = _SONG_DIFF_SKIP | getattr(a, "_DIFF_SKIP", frozenset())
         found.compare_fields("song", (), _public_fields(a, skip_song), _public_fields(b, skip_song))
 
-        seen_shared_a: set[int] = set()
+        seen_shared_pairs: set[tuple[int, int]] = set()
         for s_idx in range(max(len(a.subsongs), len(b.subsongs))):
             if s_idx >= len(a.subsongs) or s_idx >= len(b.subsongs):
                 found.add("subsong", (s_idx,), "present", s_idx < len(a.subsongs), s_idx < len(b.subsongs))
@@ -213,9 +233,9 @@ def diff_songs(
 
             # Tracks (avoiding duplicate visits for shared pools)
             if sa.shared_track_pool and sb.shared_track_pool:
-                pool_id = id(sa.tracks[0])
-                if pool_id not in seen_shared_a:
-                    seen_shared_a.add(pool_id)
+                pool_pair = (id(sa.tracks[0]), id(sb.tracks[0]))
+                if pool_pair not in seen_shared_pairs:
+                    seen_shared_pairs.add(pool_pair)
                     pa, pb = sa.tracks[0], sb.tracks[0]
                     for tid in sorted(set(pa) | set(pb)):
                         if tid not in pa or tid not in pb:
@@ -227,6 +247,10 @@ def diff_songs(
                     ba, bb = sa.tracks[ch], sb.tracks[ch]
                     for tid in sorted(set(ba) | set(bb)):
                         if tid not in ba or tid not in bb:
+                            tr = bb[tid] if tid in bb else ba[tid]
+                            expected_rows = sb.n_rows if tid in bb else sa.n_rows
+                            if tr.is_empty() and not tr.name and tr.n_rows == expected_rows:
+                                continue
                             found.add("track", (s_idx, ch, tid), "present", tid in ba, tid in bb)
                         else:
                             found.compare_tracks((s_idx, ch, tid), ba[tid], bb[tid])

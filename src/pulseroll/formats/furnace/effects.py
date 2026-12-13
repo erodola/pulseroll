@@ -22,7 +22,6 @@ FURNACE_GLOBAL_EFFECTS: frozenset[str] = frozenset({
     "C2",
     "C3",
     "F0",
-    "F7",
     "FD",
     "FE",
     "FF",
@@ -102,6 +101,8 @@ def extract_timing_events(
 ) -> list[TimingEvent]:
     """Translate Furnace row effects into canonical :class:`TimingEvent` objects."""
     events: list[TimingEvent] = []
+    has_both_09_0f = (not has_grooves) and any(fx.code == "09" for fx in effects) and any(fx.code == "0F" for fx in effects)
+    two_slot = speed_count >= 2 or has_both_09_0f
     for fx in effects:
         code = fx.code
         val = 0 if fx.param is None else fx.param
@@ -109,11 +110,11 @@ def extract_timing_events(
             if has_grooves:
                 events.append(TimingEvent(EventKind.SET_GROOVE, arg=val))
             elif val >= 1:
-                slot = 0 if speed_count >= 2 else -1
+                slot = 0 if two_slot else -1
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=slot))
         elif code == "0F":
             if val >= 1:
-                slot = 1 if speed_count >= 2 else -1
+                slot = 1 if two_slot else -1
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=slot))
         elif code == "0B":
             events.append(TimingEvent(EventKind.JUMP_ORDER, arg=val))

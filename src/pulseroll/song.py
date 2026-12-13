@@ -151,6 +151,7 @@ class Song(ABC):
             effect_columns=list(base.effect_columns),
             shared_track_pool=base.shared_track_pool,
             supports_transposes=base.orders.has_transposes,
+            max_track_idx=base.orders._max_track_idx,
         )
         if base.shared_track_pool:
             new_sub.tracks = [base.tracks[0] for _ in range(base.n_channels)]
@@ -163,6 +164,8 @@ class Song(ABC):
             raise ValueError("Cannot remove the last remaining subsong.")
         target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
         self.subsongs.pop(target)
+        if target < self.current_subsong:
+            self.current_subsong -= 1
         if self.current_subsong >= len(self.subsongs):
             self.current_subsong = len(self.subsongs) - 1
 
@@ -342,6 +345,21 @@ class Song(ABC):
         subsong: int | None = None,
     ) -> None:
         """Write a note (and optionally instrument, volume, and one effect column) at ``(order_idx, row, channel)``."""
+        if effect is not UNSET:
+            # Pre-validate effect/column/global-effect rules before committing note/instrument/volume.
+            _, sub = self._resolve_subsong(subsong)
+            o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
+            self._guard_mutable_track(sub, track_idx)
+            col = validate_int(column, min_value=0, max_value=sub.effect_columns[ch] - 1, name="column")
+            coerced = self._coerce_effect(effect)
+            if coerced is not None:
+                tr = sub.get_track(ch, track_idx)
+                existing = None if (tr is None or r >= tr.n_rows) else tr.peek_cell(r).get_effect(col)
+                if existing is not None and self._is_global_effect(existing) and existing.code != coerced.code:
+                    raise ValueError(
+                        f"Refusing to overwrite global effect {existing.raw()!r} with {coerced.raw()!r}; "
+                        "clear it explicitly or use if_occupied='free_column'/'free_channel'."
+                    )
         self.set_cell(
             order_idx,
             row,
@@ -434,6 +452,10 @@ class Song(ABC):
                     cand_ch = (ch + offset) % sub.n_channels
                     t_idx = sub.orders.get(o, cand_ch)
                     if self.IMMUTABLE_SHARED_TRACK_ZERO and sub.shared_track_pool and t_idx == 0:
+                        continue
+                    cand_tr = sub.get_track(cand_ch, t_idx)
+                    cand_rows = cand_tr.n_rows if cand_tr is not None else sub.n_rows
+                    if r >= cand_rows:
                         continue
                     for cand_col in range(sub.effect_columns[cand_ch]):
                         if _existing_at(cand_ch, cand_col) is None:
@@ -556,8 +578,6 @@ class Song(ABC):
         """Transpose pitch notes by ``semitones`` without double-transposing shared tracks."""
         delta = validate_int(semitones, name="semitones")
         clamp_flag = validate_bool(clamp, name="clamp")
-        if delta == 0:
-            return
         _, sub = self._resolve_subsong(subsong)
         ch_set = (
             set(range(sub.n_channels))
@@ -574,6 +594,8 @@ class Song(ABC):
             if orders is None
             else [validate_int(o, min_value=0, max_value=sub.n_orders - 1, name="order_idx") for o in orders]
         )
+        if delta == 0:
+            return
 
         # Deduplicate Track objects by identity so repeated orders / shared pools transpose once.
         tracks_to_edit: list[Track] = []
@@ -654,7 +676,7 @@ class Song(ABC):
             # Shared pools may span multiple subsongs (e.g. HivelyTracker).
             pool = sub.tracks[0]
             used: set[int] = set()
-            if self.IMMUTABLE_SHARED_TRACK_ZERO and 0 in pool:
+            if self.IMMUTABLE_SHARED_TRACK_ZERO:
                 used.add(0)
             for s in self.subsongs:
                 if s.tracks[0] is pool:
@@ -669,8 +691,10 @@ class Song(ABC):
                 mapping[(None, old)] = new
             pool.clear()
             pool.update(new_pool)
+            seen_orders: set[int] = set()
             for s in self.subsongs:
-                if s.tracks[0] is pool:
+                if s.tracks[0] is pool and id(s.orders) not in seen_orders:
+                    seen_orders.add(id(s.orders))
                     for o in range(s.n_orders):
                         for ch in range(s.n_channels):
                             s.orders.set(o, ch, remap[s.orders.get(o, ch)])
@@ -695,7 +719,8 @@ class Song(ABC):
         used: set[int] = set()
         for idx in range(len(self.subsongs)):
             used.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
-        kept_indices = [i for i in range(len(self.instruments)) if i in used]
+        old_count = len(self.instruments)
+        kept_indices = [i for i in range(old_count) if i in used]
         remap = {old: new for new, old in enumerate(kept_indices)}
         self.instruments = [self.instruments[i] for i in kept_indices]
 
@@ -706,7 +731,7 @@ class Song(ABC):
                     continue
                 seen_tracks.add(id(track))
                 for r, cell in list(track.iter_nonempty()):
-                    if cell.instrument is not None:
+                    if cell.instrument is not None and cell.instrument < old_count:
                         new_ins = remap.get(cell.instrument)
                         updated = cell.copy()
                         updated.instrument = new_ins
@@ -758,12 +783,25 @@ class Song(ABC):
                     _record(cell.instrument)
         elif scope == "order":
             for o in range(sub.n_orders):
-                for ch in range(sub.n_channels):
-                    ord_track = sub.get_track_at(o, ch)
-                    if ord_track is None:
-                        continue
-                    for _, cell in ord_track.iter_nonempty():
-                        _record(cell.instrument)
+                if order == "first_use":
+                    order_hits: list[tuple[int, int, int]] = []
+                    for ch in range(sub.n_channels):
+                        ord_track = sub.get_track_at(o, ch)
+                        if ord_track is None:
+                            continue
+                        for r, cell in ord_track.iter_nonempty():
+                            if cell.instrument is not None:
+                                order_hits.append((r, ch, cell.instrument))
+                    order_hits.sort()
+                    for _, _, inst in order_hits:
+                        _record(inst)
+                else:
+                    for ch in range(sub.n_channels):
+                        ord_track = sub.get_track_at(o, ch)
+                        if ord_track is None:
+                            continue
+                        for _, cell in ord_track.iter_nonempty():
+                            _record(cell.instrument)
         else:  # reachable
             for row_view in self._iter_reachable_rows_for_used(subsong):
                 for cell_view in row_view.cells:

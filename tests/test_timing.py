@@ -137,6 +137,65 @@ def test_runaway_max_steps_guard() -> None:
         list(simulate(setup, max_steps=10))
 
 
+def test_audit_regressions_timing_edge_cases() -> None:
+    import math
+
+    # n_rows_for_order returning 0 terminates immediately (no infinite loop)
+    setup_empty = TimingSetup(
+        n_orders=2,
+        n_rows_for_order=lambda _: 0,
+        row_events=lambda _o, _r: (),
+    )
+    assert list(simulate(setup_empty, max_steps=10)) == []
+
+    # start_order / restart_order reject bool
+    with pytest.raises(TypeError):
+        list(simulate(TimingSetup(n_orders=1, n_rows_for_order=lambda _: 4, row_events=lambda _o, _r: (), start_order=True)))  # type: ignore[arg-type]
+
+    # Non-finite SET_TICK_HZ ignored cleanly
+    rows_inf = list(
+        simulate(
+            TimingSetup(
+                n_orders=1,
+                n_rows_for_order=lambda _: 2,
+                row_events=lambda _o, r: (TimingEvent(EventKind.SET_TICK_HZ, float_arg=math.inf),) if r == 0 else (),
+                tick_hz=50.0,
+                speeds=(5,),
+            )
+        )
+    )
+    assert all(math.isfinite(r.tick_hz) and r.tick_hz == pytest.approx(50.0) for r in rows_inf)
+
+    # BREAK_ROW on final order preserves target row when wrapping to restart_order
+    rows_wrap = list(
+        simulate(
+            TimingSetup(
+                n_orders=1,
+                n_rows_for_order=lambda _: 4,
+                row_events=lambda _o, r: (TimingEvent(EventKind.BREAK_ROW, arg=2),) if r == 0 else (),
+                tick_hz=60.0,
+                speeds=(6,),
+            )
+        )
+    )
+    assert [(r.order_idx, r.row) for r in rows_wrap] == [(0, 0), (0, 2), (0, 3)]
+
+    # stop_at_order_end stops subsong starting at order 1 instead of wrapping into order 0
+    rows_end = list(
+        simulate(
+            TimingSetup(
+                n_orders=2,
+                n_rows_for_order=lambda _: 2,
+                row_events=lambda _o, _r: (),
+                start_order=1,
+                restart_order=0,
+                loop_rules=LoopRules(stop_at_order_end=True),
+            )
+        )
+    )
+    assert [(r.order_idx, r.row) for r in rows_end] == [(1, 0), (1, 1)]
+
+
 def test_song_timing_and_reachable_instruments_stay_lazy() -> None:
     class _TimedSong(Song):
         FORMAT_NAME = "timed"

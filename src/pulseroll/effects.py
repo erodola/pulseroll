@@ -98,15 +98,14 @@ def parse_effect_text(text: str, *, code_width: int = 1, allow_missing_param: bo
     if len(cleaned) < width:
         raise ValueError(f"Effect text {text!r} is too short for code width {width}.")
     code = cleaned[:width]
+    if any(ch.isspace() for ch in code):
+        raise ValueError(f"Effect code in {text!r} must not contain whitespace.")
     rest = cleaned[width:]
     if rest in ("", "..", "--"):
         if not allow_missing_param:
             raise ValueError(f"Effect text {text!r} is missing its 2-digit hex parameter.")
         return Effect(code, None)
-    if len(rest) != 2:
+    if len(rest) != 2 or not all(ch in "0123456789ABCDEF" for ch in rest):
         raise ValueError(f"Invalid effect parameter in {text!r}; expected 2 hex digits.")
-    try:
-        param = int(rest, 16)
-    except ValueError as exc:
-        raise ValueError(f"Invalid hex effect parameter in {text!r}.") from exc
+    param = int(rest, 16)
     return Effect(code, param)

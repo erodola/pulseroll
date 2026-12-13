@@ -30,7 +30,7 @@ class _AHXBaseSong(Song):
     GLOBAL_EFFECT_CODES = AHX_GLOBAL_EFFECTS
     MAX_INSTRUMENTS = 63
     IMMUTABLE_SHARED_TRACK_ZERO = True
-    _DIFF_SKIP = frozenset({"format_version", "track_pool"})
+    _DIFF_SKIP = frozenset({"format_version", "track_pool", "_speed_multiplier"})
 
     def __init__(
         self,
@@ -56,13 +56,42 @@ class _AHXBaseSong(Song):
             shared_track_pool=True,
             supports_transposes=True,
         )
+        self.subsong.orders._max_track_idx = 255
         self.subsong.effect_columns = [fx_columns] * n_channels
         self.track_pool: dict[int, Track] = self.subsong.tracks[0]
         self.format_version: int = 1
-        self.speed_multiplier: int = mult
+        self._speed_multiplier: int = mult
         self.mixgain: int = validate_int(mixgain, min_value=0, max_value=255, name="mixgain")
         self.stereo_mode: int = validate_int(stereo_mode, min_value=0, max_value=4, name="stereo_mode")
         self.instruments: list[AHXInstrument] = []
+
+    @property
+    def speed_multiplier(self) -> int:
+        """Frame timing multiplier (1 = 50 Hz .. 4 = 200 Hz)."""
+        return self._speed_multiplier
+
+    @speed_multiplier.setter
+    def speed_multiplier(self, value: int) -> None:
+        mult = validate_int(value, min_value=1, max_value=4, name="speed_multiplier")
+        self._speed_multiplier = mult
+        for sub in self.subsongs:
+            sub.tick_hz = 50.0 * mult
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        fx = super()._coerce_effect(effect)
+        if fx is None:
+            return None
+        if len(fx.code) != 1 or fx.code not in "0123456789ABCDEF":
+            raise ValueError(f"AHX/HVL effect code must be a single hex digit '0'..'F', got {fx.code!r}.")
+        if fx.code == "0" and fx.param == 0:
+            raise ValueError("AHX/HVL effect '000' encodes an empty slot; pass None to clear.")
+        return fx
+
+    def remove_subsong(self, idx: int) -> None:
+        target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
+        if target == 0:
+            raise ValueError("Cannot remove AHX/HVL subsong 0 (main song).")
+        super().remove_subsong(target)
 
     def add_subsong(self, name: str = "", *, start_order: int = 0) -> int:
         base = self.subsongs[0]
@@ -94,8 +123,13 @@ class _AHXBaseSong(Song):
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]
         trkl = sub.n_rows
+        pos_jump_hi_state = [0]
+        last_order = [-1]
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
+            if order_idx != last_order[0]:
+                pos_jump_hi_state[0] = 0
+                last_order[0] = order_idx
             fxs: list[Effect] = []
             for ch in range(sub.n_channels):
                 tr = sub.get_track_at(order_idx, ch)
@@ -106,7 +140,12 @@ class _AHXBaseSong(Song):
                         fxs.append(fx)
             if not fxs:
                 return []
-            return extract_ahx_timing_events(fxs, track_length=trkl, current_order=order_idx)
+            return extract_ahx_timing_events(
+                fxs,
+                track_length=trkl,
+                current_order=order_idx,
+                pos_jump_hi_state=pos_jump_hi_state,
+            )
 
         return TimingSetup(
             n_orders=sub.n_orders,
@@ -120,6 +159,7 @@ class _AHXBaseSong(Song):
                 reset_loops_on_order_change=True,
                 jump_out_of_range_restarts=True,
                 halt_stops_immediately=True,
+                stop_at_order_end=True,
             ),
         )
 
@@ -129,6 +169,8 @@ class AHXSong(_AHXBaseSong):
 
     FORMAT_NAME = "ahx"
     MAX_EFFECT_COLUMNS = 1
+    MAX_INSTRUMENTS = 63
+    _DIFF_SKIP = frozenset({"format_version", "track_pool", "_speed_multiplier", "mixgain", "stereo_mode"})
 
     def __init__(
         self,
@@ -162,6 +204,7 @@ class HVLSong(_AHXBaseSong):
 
     FORMAT_NAME = "hvl"
     MAX_EFFECT_COLUMNS = 2
+    MAX_INSTRUMENTS = 64
 
     def __init__(
         self,

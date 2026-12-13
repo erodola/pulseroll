@@ -30,7 +30,10 @@ class _FakeFormatSong(Song):
         self.loaded_bytes: bytes = b""
 
     def load(self, source: str | bytes | BinaryIO, *, filename: str = "") -> None:  # type: ignore[override]
-        self.loaded_bytes = self._read_source_bytes(source)
+        data = self._read_source_bytes(source)
+        if not (len(data) >= 8 and data[4:8] in (b"OKAY", b"BETA")):
+            raise FormatError("Damaged synthetic module header.")
+        self.loaded_bytes = data
 
     def to_bytes(self) -> bytes:
         return self.loaded_bytes
@@ -99,7 +102,62 @@ def test_two_stage_detection_and_loader_stream_behavior(monkeypatch: pytest.Monk
     song2 = load_song_from_bytes(b"ALPHOKAY!!")
     assert isinstance(song2, _FakeFormatSong)
 
-    with pytest.raises(UnsupportedFormatError):
+    with pytest.raises(FormatError):
         load_song_from_bytes(b"ALPHBAD!")
     with pytest.raises(FormatError):
         load_song_from_bytes(b"completely_unknown")
+
+    # Registered format with factory=None raises UnsupportedFormatError
+    spec_gamma = _probe._FormatSpec(
+        name="gamma",
+        loader_name="GammaSong",
+        extensions=(".gam",),
+        check_valid=lambda d: d.startswith(b"GAMMA"),
+        check_damaged=lambda d: d.startswith(b"GAM"),
+        probe=lambda p, d: ProbeResult(p, "gamma", False, "GammaSong", (), ("Not implemented yet.",), {}),
+        factory=None,
+    )
+    monkeypatch.setattr(_probe, "_REGISTRY", [spec_alpha, spec_beta, spec_gamma])
+    monkeypatch.setattr(_probe, "_BY_NAME", {"alpha": spec_alpha, "beta": spec_beta, "gamma": spec_gamma})
+    with pytest.raises(UnsupportedFormatError):
+        load_song_from_bytes(b"GAMMA123")
+
+
+def test_load_song_raises_format_error_on_truncated_real_formats_and_honors_hints(tmp_path: pytest.TempPathFactory) -> None:
+    from pathlib import Path
+    from pulseroll import TruncatedDataError
+
+    # Truncated real formats raise FormatError/TruncatedDataError, not UnsupportedFormatError
+    for payload, fname in (
+        (b"-Furnace module-\x00\x00", "x.fur"),
+        (b"FamiTracker Module\x40\x04\x00\x00", "x.ftm"),
+        (b"THX\x00\x00", "x.ahx"),
+        (b"HVL\x01\x00", "x.hvl"),
+    ):
+        with pytest.raises(TruncatedDataError):
+            load_song_from_bytes(payload, filename=fname)
+
+    # filename= hint overrides stream.name and also works on Path objects
+    class _NonSeekable(io.RawIOBase):
+        def __init__(self, data: bytes, name: str) -> None:
+            self._buf = io.BytesIO(data)
+            self.name = name
+
+        def readable(self) -> bool:
+            return True
+
+        def seekable(self) -> bool:
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+    ns = _NonSeekable(b"NOT_A_FUR_FILE", name="wrong.ahx")
+    with pytest.raises(FormatError):
+        load_song(ns, filename="hint.fur")  # type: ignore[arg-type]
+
+    blob = Path(str(tmp_path)) / "blob.bin"
+    blob.write_bytes(b"NOT_A_FUR_FILE")
+    assert detect_format(blob, filename="hint.fur") == "fur"
+    with pytest.raises(FormatError):
+        load_song(blob, filename="hint.fur")

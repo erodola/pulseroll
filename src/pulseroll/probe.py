@@ -44,7 +44,7 @@ class _FormatSpec:
     check_valid: Callable[[bytes], bool]
     check_damaged: Callable[[bytes], bool]
     probe: Callable[[str, bytes], ProbeResult]
-    factory: Callable[[], Song]
+    factory: Callable[[], Song] | None = None
 
 
 _REGISTRY: list[_FormatSpec] = []

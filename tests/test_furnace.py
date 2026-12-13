@@ -190,3 +190,108 @@ def test_furnace_damaged_header_and_zlib_bomb_rejected() -> None:
         song.set_volume(0, 0, 0, True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         song.set_note(0, 0, 0, "C-10")
+
+
+def test_audit_regressions_furnace_roundtrip_timing_and_validation() -> None:
+    import struct
+    from pulseroll import FurnaceSubsong, as_pcm
+    from pulseroll._binary import RawBlock
+    from pulseroll.formats.furnace.blocks import is_valid_fur
+    from pulseroll.formats.furnace.instruments import FMFeature, FMOperator, FurnaceMacro
+
+    # FREQ: notes emit v248 and round-trip cleanly; FREQ:+42 rejected
+    s = FurnaceSong(n_rows=8, compressed=False)
+    s.set_note(0, 0, 0, "FREQ:12345")
+    s.set_note(0, 1, 0, "C-4")
+    raw = s.to_bytes()
+    assert struct.unpack_from("<H", raw, 16)[0] == 248
+    s2 = FurnaceSong.from_bytes(raw)
+    assert s2.get_cell(0, 0, 0).note == "FREQ:12345"
+    assert s2.get_cell(0, 1, 0).note == "C-4"
+    assert s.diff(s2) == []
+
+    with pytest.raises(ValueError):
+        s.set_note(0, 0, 0, "FREQ:+42")
+    with pytest.raises(ValueError):
+        s.set_note(0, 0, 0, "cut")
+    with pytest.raises(ValueError):
+        s.set_effect(0, 0, 0, "GG10")
+    with pytest.raises(ValueError):
+        s.set_effect(0, 0, 0, "....")
+
+    # F7 is per-channel, NOT global (can be overwritten without raising)
+    s.set_effect(0, 2, 0, "F700")
+    s.set_effect(0, 2, 0, "0481", if_occupied="replace")
+    assert s.get_cell(0, 2, 0).effects[0] == Effect("04", 0x81)
+
+    # 09xx + 0Fxx alternating speed from 1-speed song
+    s_swing = FurnaceSong(n_rows=4, speeds=(6,))
+    s_swing.subsong.effect_columns[0] = 2
+    s_swing.set_effect(0, 0, 0, "0905", column=0)
+    s_swing.set_effect(0, 0, 0, "0F07", column=1)
+    assert [r.ticks for r in s_swing.iter_playback_rows()] == [5, 7, 5, 7]
+
+    # 16-bit speeds (>255) preserved
+    s_slow = FurnaceSong(n_rows=4, speeds=(300,), compressed=False)
+    s_slow_rt = FurnaceSong.from_bytes(s_slow.to_bytes())
+    assert s_slow_rt.subsong.speeds == [300]
+
+    # FurnaceSubsong.copy() and add_subsong() preserve subclass & Furnace fields
+    sub = s.subsong
+    assert isinstance(sub, FurnaceSubsong)
+    sub.virtual_tempo_num = 120
+    sub.virtual_tempo_den = 150
+    sub_copy = sub.copy()
+    assert isinstance(sub_copy, FurnaceSubsong)
+    assert sub_copy.virtual_tempo_num == 120
+    new_idx = s.add_subsong("Sub2")
+    assert isinstance(s.subsongs[new_idx], FurnaceSubsong)
+    assert s.subsongs[new_idx].virtual_tempo_num == 120
+
+    # Legacy INST edit invalidates legacy_raw pass-through instead of silently dropping edits
+    legacy_inst = FurnaceInstrument(
+        name="Old",
+        type=0,
+        legacy_raw=RawBlock.capture(b"INST", b"\x63\x00\x00\x00Old\x00"),
+        _legacy_snapshot=("Old", 0),
+    )
+    legacy_inst.name = "Renamed"
+    s_leg = FurnaceSong(n_rows=4, compressed=False)
+    s_leg.instruments = [legacy_inst]
+    assert FurnaceSong.from_bytes(s_leg.to_bytes()).instruments[0].name == "Renamed"
+
+    # FurnaceSample data mutation & c4_rate/sample_rate sync & declared_length parity
+    smp = FurnaceSample(name="PCM", depth=16, c4_rate=16000, data=as_pcm([0, 1000, -1000], 2))
+    assert smp.declared_length == 3
+    smp.sample_rate = 22050
+    assert smp.c4_rate == 22050
+    s_smp = FurnaceSong(n_rows=4, compressed=False)
+    s_smp.samples = [smp]
+    s_smp_rt = FurnaceSong.from_bytes(s_smp.to_bytes())
+    assert s_smp_rt.samples[0].c4_rate == 22050
+    assert s_smp.diff(s_smp_rt) == []
+
+    # Truncated compressed 32-byte header rejected by is_valid_fur & probe_bytes
+    trunc_comp = zlib.compress(b"-Furnace module-" + struct.pack("<HHI8s", 245, 0, 32, b"\x00" * 8))
+    assert not is_valid_fur(trunc_comp)
+    assert not probe_bytes(trunc_comp).supported
+
+    # Malformed SNG2 tick_hz (inf / subnormal) raises FormatError, never raw ValueError
+    base_bytes = bytearray(FurnaceSong(n_rows=4, compressed=False).to_bytes())
+    sng2_pos = base_bytes.index(b"SNG2")
+    for bad_hz in (float("inf"), 1e-10):
+        patched = bytearray(base_bytes)
+        struct.pack_into("<f", patched, sng2_pos + 8, bad_hz)
+        with pytest.raises(FormatError):
+            FurnaceSong.from_bytes(bytes(patched))
+
+    # Save-time bounds validation
+    bad_fm = FurnaceSong(n_rows=4, compressed=False)
+    bad_fm.instruments = [FurnaceInstrument(name="BadFM", fm=FMFeature(operators=[FMOperator()] * 5))]
+    with pytest.raises(FormatError):
+        bad_fm.to_bytes()
+
+    bad_macro = FurnaceSong(n_rows=4, compressed=False)
+    bad_macro.instruments = [FurnaceInstrument(name="BadMA", macros=[FurnaceMacro(code=0, data=[0] * 256)])]
+    with pytest.raises(FormatError):
+        bad_macro.to_bytes()

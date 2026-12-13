@@ -123,7 +123,10 @@ def encode_text_once(
 
     if max_bytes is not None:
         if len(raw) > max_bytes:
-            raw = raw[:max_bytes]
+            if encoding.lower().replace("_", "-") in ("utf-8", "utf8"):
+                raw = raw[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+            else:
+                raw = raw[:max_bytes]
         if pad is not None and len(raw) < max_bytes:
             raw = raw.ljust(max_bytes, bytes([pad]))
     return raw
@@ -144,11 +147,11 @@ def parse_note(note: str) -> tuple[int, int] | None:
         return None
     if octave_str.startswith("-"):
         digits = octave_str[1:]
-        if not digits or not digits.isdigit():
+        if not digits or not (digits.isascii() and digits.isdigit()):
             return None
         octave = -int(digits)
     else:
-        if not octave_str.isdigit():
+        if not (octave_str.isascii() and octave_str.isdigit()):
             return None
         octave = int(octave_str)
     return semitone, octave

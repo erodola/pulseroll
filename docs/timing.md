@@ -1,5 +1,71 @@
-# Timing Model
+# Playback Timing
 
-Chip-tracker playback is driven by **frame tick clocks** (such as NTSC 60 Hz, PAL 50 Hz, custom rates, or VBI multipliers) combined with **speed / groove tables** and flow-control commands (order jumps, row breaks, halts, pattern loops, and row delays).
+`pulseroll.timing` provides a deterministic, frame/tick/groove-driven playback simulator shared across every chip-tracker format.
 
-`pulseroll` models playback simulation directly around `(tick_hz, speeds/grooves, virtual_tempo, loop_rules)` rather than legacy BPM-only formulas. Full documentation for `pulseroll.timing` will be added as Phase 0 lands.
+## Architecture
+
+Each format translates its native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)`, and `simulate()` executes the frame clock, groove cycle, pattern-loop, jump/break, and loop-detection state machine:
+
+```python
+from pulseroll import load_song
+
+song = load_song("module.fur")
+duration = song.get_duration(subsong=0)
+
+for row in song.iter_playback_rows(subsong=0, include_cells=False):
+    print(
+        f"visit={row.visit_idx} ord={row.order_idx} row={row.row} "
+        f"t={row.start_sec:.3f}..{row.end_sec:.3f}s ticks={row.ticks} hz={row.tick_hz:.2f}"
+    )
+```
+
+### Core Primitives
+
+- **`TimingSetup`**: Encapsulates `n_orders`, `n_rows_for_order(order_idx)`, `row_events(order_idx, row)`, initial `tick_hz`, `speeds` tuple (single speed or multi-step groove), `grooves` table, `virtual_tempo=(num, den)`, `start_order`, `restart_order`, and `LoopRules`.
+- **`LoopRules`**: Controls format-specific playback boundaries:
+  - `reset_loops_on_order_change`: Clears per-channel loop state when advancing or jumping across orders.
+  - `jump_out_of_range_restarts`: Wraps out-of-range order jumps to `restart_order` instead of stopping.
+  - `halt_stops_immediately`: Terminates simulation on a `HALT` event.
+  - `stop_at_order_end`: Stops when natural progression or pattern break reaches `n_orders` instead of wrapping to an unvisited `restart_order` (used by AHX and HivelyTracker).
+- **`EventKind`**: `SET_SPEED`, `SET_GROOVE`, `SET_TICK_HZ`, `SET_VIRTUAL_TEMPO`, `JUMP_ORDER`, `BREAK_ROW`, `HALT`, `ROW_DELAY`, `FINE_ROW_DELAY`, `LOOP_START`, and `LOOP_END`.
+- **Cycle termination**: Simulation records `(order_idx, row, active_loop_counters)` and stops cleanly at the first revisit, with a `max_steps` runaway guard (default `250_000`).
+
+---
+
+## Format-Specific Timing Rules
+
+### Furnace (`.fur`)
+
+- **Clock & speeds**: Each `SNG2` / legacy `SONG` subsong defines an explicit `tick_hz` (Hz), a 1–16 entry speed pattern (`1..65535` ticks per row in v240+), and optional virtual tempo `(virtual_tempo_num, virtual_tempo_den)` scaling tick duration by `(den / num) / tick_hz`.
+- **Effects**:
+  - `09xx`: Selects groove `xx` when the module defines grooves; otherwise updates speed slot 0 (or scalar speed).
+  - `0Fxx`: Updates speed slot 1 (alternating with `09xx`) or scalar speed.
+  - `F0xx`: Sets tick rate to `xx / 2.5` Hz (classic ProTracker BPM mapping).
+  - `C0xx`–`C3xx`: Sets exact tick rate `((hi << 8) | xx)` Hz (`1..1023` Hz).
+  - `FDxx` / `FExx`: Updates virtual tempo numerator / denominator.
+  - `0Bxx`: Jumps to order `xx`.
+  - `0Dxx`: Breaks to row `xx` of the next order.
+  - `FFxx`: Halts song playback.
+
+### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
+
+- **Clock & tempo scaling**:
+  - Base engine rate is `60.0` Hz on NTSC (`machine == 0`), `50.0` Hz on PAL (`machine == 1`), or `float(engine_speed)` when a custom refresh rate is set.
+  - Reference BPM (`base_tempo`) is `150.0` for NTSC and `125.0` for PAL. Effective tick rate is `engine_hz * tempo / base_tempo`, or `engine_hz` directly when `tempo == 0`.
+- **Effects**:
+  - `Fxx`: Values `1 <= xx < speed_split_point` (default `32`, `21` in older files) set scalar speed; values `>= speed_split_point` set BPM tempo (`engine_hz * xx / base_tempo`).
+  - `Oxx`: Selects groove `xx` (`0..31`) if defined; undefined groove indices are ignored.
+  - Subsongs with `use_groove=True` use `subsong.speed` (`0..31`, including Groove 0) as the initial groove index.
+  - `Bxx`: Jumps to frame `xx`.
+  - `Dxx`: Skips to row `xx` of the next frame.
+  - `Cxx`: Halts playback.
+
+### AHX & HivelyTracker (`.ahx`, `.hvl`)
+
+- **Clock**: Base tick rate is `50.0 * speed_multiplier` Hz (`speed_multiplier` in `1..4`, giving 50 / 100 / 150 / 200 Hz). Initial speed is 6 ticks per row.
+- **BCD flow control & effects**:
+  - `0xx` (`1 <= (xx & 0x0F) <= 9`): Sets the hundreds digit for a subsequent `Bxx` jump (persists across rows in the same order until consumed by `Bxx` or `Dxx`).
+  - `Bxx`: Position jump to `hundreds * 100 + BCD(xx)`. Backward or self jumps (`target <= current_order`) terminate playback cleanly.
+  - `Dxx`: Pattern break to `BCD(xx)` of the next order (clamped to row 0 if `> track_length`), overriding any earlier `Bxx` on the same row.
+  - `Fxx`: Sets row speed (`1..255`). `F00` halts playback immediately (`0` row ticks).
+- **Multi-subsong end**: Reaching `order_idx == n_orders` terminates the active subsong cleanly (`stop_at_order_end=True`) without wrapping into subsong 0.

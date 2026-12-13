@@ -24,25 +24,20 @@ def load_song(
     an explicit ``filename`` hint always wins over ``stream.name``.
     """
     _probe._ensure_builtins_registered()
-    if _io.is_reader(source):
-        data = _io.read(source)
-        name = _io.stream_name(source, filename)
-        label = name or "<stream>"
-    else:
-        data = _io.read(source)
-        name = os.fsdecode(source) if isinstance(source, (str, bytes, os.PathLike)) else ""
-        label = name or "<stream>"
+    data = _io.read(source)
+    name = _probe._detection_name(source, filename)
+    label = name or "<stream>"
 
     detected = _probe._detect_format_from_data(name, data)
     if detected is None:
         raise FormatError(f"Unrecognized chip-tracker module format: {label!r}.")
 
-    result = _probe._probe_data(label, data, name)
-    if not result.supported:
-        details = "; ".join(result.errors) if result.errors else "unsupported module variant."
+    spec = _probe._BY_NAME[detected]
+    if spec.factory is None:
+        result = _probe._probe_data(label, data, name)
+        details = "; ".join(result.errors) if result.errors else "format loader is not implemented."
         raise UnsupportedFormatError(f"Unsupported {detected.upper()} module ({label!r}): {details}")
 
-    spec = _probe._BY_NAME[detected]
     song = spec.factory()
     song._preloaded = (source, data)
     try:

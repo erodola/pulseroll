@@ -5,7 +5,8 @@ from __future__ import annotations
 import array
 from dataclasses import dataclass, field
 
-from ...pcm import SampleBuffer, decode_dpcm_1bit
+from ..._validation import validate_int
+from ...pcm import SampleBuffer, decode_dpcm_1bit, encode_dpcm_1bit
 
 __all__ = [
     "FTMBookmark",
@@ -46,9 +47,9 @@ def _decode_ftm_dpcm(raw: bytes) -> array.array[int]:
 
 
 class FTMDPCMSample(SampleBuffer):
-    """FamiTracker 1-bit DPCM sample with lazy ``_pending`` decoding."""
+    """FamiTracker 1-bit DPCM sample with lazy ``_pending`` decoding and lossless raw preservation."""
 
-    __slots__ = ("index",)
+    __slots__ = ("index", "_raw_dpcm")
 
     def __init__(
         self,
@@ -58,13 +59,16 @@ class FTMDPCMSample(SampleBuffer):
         raw_payload: bytes | None = None,
         data: array.array[int] | None = None,
     ) -> None:
-        self.index: int = index
+        self.index: int = validate_int(index, min_value=0, max_value=63, name="index")
+        self._raw_dpcm: bytes | None = bytes(raw_payload) if raw_payload is not None else None
+        if raw_payload is not None and data is not None:
+            raise ValueError("Cannot pass both raw_payload and data to FTMDPCMSample.")
         if raw_payload is not None:
             super().__init__(
                 name=name,
                 sample_rate=33144,
                 depth=1,
-                pending=(raw_payload, _decode_ftm_dpcm),
+                pending=(self._raw_dpcm, _decode_ftm_dpcm),  # type: ignore[arg-type]
             )
         else:
             super().__init__(
@@ -73,6 +77,22 @@ class FTMDPCMSample(SampleBuffer):
                 depth=1,
                 data=data,
             )
+
+    def _on_data_mutated(self, value: array.array[int]) -> None:
+        self._raw_dpcm = None
+
+    def encoded_dpcm_bytes(self) -> bytes:
+        """Return lossless raw 1-bit DPCM bytes if unedited, or delta-encode ``self.data``."""
+        if self._raw_dpcm is not None:
+            return self._raw_dpcm
+        return encode_dpcm_1bit(self.data, initial_level=64)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FTMDPCMSample):
+            return NotImplemented
+        if self.index != other.index:
+            return False
+        return super().__eq__(other)
 
 
 @dataclass(slots=True)

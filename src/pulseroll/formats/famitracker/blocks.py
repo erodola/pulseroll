@@ -6,12 +6,12 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
-from ..._validation import NOTE_NAMES, parse_note, semitone_to_note
+from ..._validation import encode_text_once, parse_note, semitone_to_note, validate_int
 from ...effects import Effect
-from ...errors import FormatError, TruncatedDataError
+from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
 from ...types import Cell, OrderMatrix, Subsong, Track
-from .effects import FTM_EFFECT_CODE_TO_ID, FTM_EFFECT_ID_TO_CODE
+from .effects import FTM_EFFECT_ID_TO_CODE, effect_code_to_id
 from .instruments import (
     INST_2A03,
     INST_FDS,
@@ -37,7 +37,10 @@ __all__ = [
     "EXP_VRC6",
     "EXP_VRC7",
     "FTMSubsong",
+    "FTM_INST_HOLD",
     "FTM_MAGIC",
+    "canonical_channel_ids",
+    "channel_name_for_id",
     "is_damaged_ftm",
     "is_valid_ftm",
     "probe_ftm",
@@ -72,31 +75,37 @@ class FTMSubsong(Subsong):
         orders: OrderMatrix | None = None,
         tracks: list[dict[int, Track]] | None = None,
         effect_columns: list[int] | None = None,
+        channel_names: list[str] | None = None,
         speed: int = 6,
         tempo: int = 150,
         engine_hz: float = 60.0,
+        base_tempo: float = 150.0,
         use_groove: bool = False,
         highlight_a: int = 4,
         highlight_b: int = 16,
     ) -> None:
-        eff_hz = engine_hz * max(1, tempo) / 150.0
+        spd = validate_int(speed, min_value=0, max_value=255, name="speed")
+        tmp = validate_int(tempo, min_value=0, max_value=255, name="tempo")
+        rows = validate_int(n_rows, min_value=1, max_value=256, name="n_rows")
+        eff_hz = engine_hz if tmp == 0 else (engine_hz * tmp / base_tempo)
         super().__init__(
             n_channels,
-            n_rows=n_rows,
+            n_rows=rows,
             name=name,
             orders=orders,
             tracks=tracks if tracks is not None else [{} for _ in range(n_channels)],
             shared_track_pool=False,
             effect_columns=effect_columns,
+            channel_names=channel_names,
             tick_hz=eff_hz,
-            speeds=[max(1, speed)],
+            speeds=[max(1, spd)],
             highlight_a=highlight_a,
             highlight_b=highlight_b,
             supports_transposes=False,
             max_track_idx=255,
         )
-        self.speed: int = max(1, speed)
-        self.tempo: int = max(1, tempo)
+        self.speed: int = spd
+        self.tempo: int = tmp
         self.use_groove: bool = use_groove
 
 
@@ -153,20 +162,63 @@ def probe_ftm(path: str, data: bytes) -> ProbeResult:
 
 def expected_channels_for_expansion(expansion: int, n163_channels: int = 0) -> int:
     """Compute total channel count for 2A03 + FamiTracker expansion chips."""
-    total = 5  # 2A03: Pulse 1, Pulse 2, Triangle, Noise, DPCM
+    return len(canonical_channel_ids(expansion, n163_channels))
+
+
+def canonical_channel_ids(expansion: int, n163_channels: int = 0) -> list[int]:
+    """Return canonical FamiTracker ``HEADER`` ``chan_id_t`` values for ``expansion``."""
+    ids = [0, 1, 2, 3, 4]  # 2A03: Pulse 1, Pulse 2, Triangle, Noise, DPCM
     if expansion & EXP_VRC6:
-        total += 3
+        ids.extend([5, 6, 7])
     if expansion & EXP_VRC7:
-        total += 6
+        ids.extend([20, 21, 22, 23, 24, 25])
     if expansion & EXP_FDS:
-        total += 1
+        ids.append(19)
     if expansion & EXP_MMC5:
-        total += 2
+        ids.extend([8, 9])
     if expansion & EXP_N163:
-        total += max(1, min(8, n163_channels))
+        cnt = max(1, min(8, n163_channels))
+        ids.extend(range(11, 11 + cnt))
     if expansion & EXP_S5B:
-        total += 3
-    return total
+        ids.extend([26, 27, 28])
+    return ids
+
+
+_FTM_CHANNEL_NAMES: dict[int, str] = {
+    0: "Pulse 1",
+    1: "Pulse 2",
+    2: "Triangle",
+    3: "Noise",
+    4: "DPCM",
+    5: "VRC6 Pulse 1",
+    6: "VRC6 Pulse 2",
+    7: "VRC6 Sawtooth",
+    8: "MMC5 Pulse 1",
+    9: "MMC5 Pulse 2",
+    11: "N163 Wave 1",
+    12: "N163 Wave 2",
+    13: "N163 Wave 3",
+    14: "N163 Wave 4",
+    15: "N163 Wave 5",
+    16: "N163 Wave 6",
+    17: "N163 Wave 7",
+    18: "N163 Wave 8",
+    19: "FDS",
+    20: "VRC7 FM 1",
+    21: "VRC7 FM 2",
+    22: "VRC7 FM 3",
+    23: "VRC7 FM 4",
+    24: "VRC7 FM 5",
+    25: "VRC7 FM 6",
+    26: "S5B Square 1",
+    27: "S5B Square 2",
+    28: "S5B Square 3",
+}
+
+
+def channel_name_for_id(chan_id: int) -> str:
+    """Return the human-readable channel name for a FamiTracker ``chan_id_t`` value."""
+    return _FTM_CHANNEL_NAMES.get(chan_id, f"Channel {chan_id}")
 
 
 def _expansion_system_name(expansion: int) -> str:
@@ -234,20 +286,27 @@ def _read_blocks(data: bytes) -> tuple[int, str, list[tuple[bytes, int, bytes]]]
     else:
         raise FormatError(f"Invalid FamiTracker magic: {magic!r}.")
     file_version = r.read_u32le()
+    if not (0x0100 <= file_version <= 0x0600):
+        raise UnsupportedFormatError(f"Unsupported FamiTracker file version 0x{file_version:04X}.")
     blocks: list[tuple[bytes, int, bytes]] = []
-    while r.remaining >= 3:
-        if r.peek_bytes(3) == b"END":
+    saw_end = False
+    while not r.eof:
+        if r.remaining >= 3 and r.peek_bytes(3) == b"END":
+            saw_end = True
             break
         if r.remaining < 24:
             raise TruncatedDataError("Truncated FamiTracker block header.")
         raw_id = r.read_bytes(16)
         tag = raw_id.split(b"\x00", 1)[0]
         if tag == b"END":
+            saw_end = True
             break
         bver = r.read_u32le()
         bsize = r.read_u32le()
         payload = r.read_bytes(bsize)
         blocks.append((tag, bver, payload))
+    if not saw_end:
+        raise TruncatedDataError("Truncated FamiTracker module: missing END marker.")
     return file_version, variant, blocks
 
 
@@ -309,15 +368,19 @@ def _parse_sequences_block(r: BinaryReader, bver: int, chip: str) -> list[FTMSeq
         )
 
     if bver == 5:
+        # In v5, pass 2 writes a fixed 128 x 5 table of (release: i32le, setting: u32le).
+        rel_table: dict[tuple[int, int], tuple[int, int]] = {}
+        for s_idx in range(128):
+            for s_type in range(5):
+                rel_table[(s_idx, s_type)] = (r.read_i32le(), r.read_u32le())
+        for seq in indices_counts:
+            if (seq.index, seq.seq_type) in rel_table:
+                seq.release, seq.setting = rel_table[(seq.index, seq.seq_type)]
+    elif bver >= 6:
+        # In v6, release & setting are stored in a second pass for each sequence in the same order.
         for seq in indices_counts:
             seq.release = r.read_i32le()
             seq.setting = r.read_u32le()
-    elif bver >= 6:
-        # In v6, release & setting are stored in a second pass for each sequence in the same order
-        for seq in indices_counts:
-            if r.remaining >= 8:
-                seq.release = r.read_i32le()
-                seq.setting = r.read_u32le()
 
     return indices_counts
 
@@ -327,6 +390,7 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
     file_version, variant, blocks = _read_blocks(data)
     song.file_version = file_version
     song.variant = variant
+    song.tracker = "Dn-FamiTracker" if variant == "dn" else "FamiTracker"
     song.load_warnings = []
 
     by_tag: dict[bytes, list[tuple[int, bytes]]] = {}
@@ -386,7 +450,7 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
         pe_ver, pe_pay = by_tag[b"PARAMS_EXTRA"][0]
         per = BinaryReader(pe_pay)
         song.linear_pitch = bool(per.read_u32le())
-        if pe_ver >= 2 and per.remaining >= 2:
+        if pe_ver >= 2:
             song.global_semitone = per.read_i8()
             song.global_cent = per.read_i8()
 
@@ -496,7 +560,9 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
                 wsize = inr.read_u32le()
                 wpos = inr.read_u32le()
                 wcount = inr.read_u32le()
-                check_alloc_bound(wcount * wsize, 1, max_bytes=1024 * 1024, what="N163 waves")
+                if wsize > 256 or wcount > 64:
+                    raise FormatError(f"Invalid N163 wavetable dimensions (size={wsize}, count={wcount}).")
+                check_alloc_bound(wcount, max(1, wsize), max_bytes=1024 * 1024, what="N163 waves")
                 inst.n163_wave_size = wsize
                 inst.n163_wave_pos = wpos
                 inst.n163_waves = [[inr.read_u8() for _ in range(wsize)] for _ in range(wcount)]
@@ -527,6 +593,8 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
 
     # 8. FRAMES -> build FTMSubsong list
     engine_hz = song.effective_engine_hz()
+    base_tempo = song.base_tempo()
+    ch_names = [channel_name_for_id(cid) for cid in channel_ids]
     subsongs: list[FTMSubsong] = []
     if b"FRAMES" in by_tag:
         fver, fpay = by_tag[b"FRAMES"][0]
@@ -534,7 +602,7 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
         for t in range(n_tracks):
             n_frames = fr.read_u32le()
             speed = fr.read_u32le()
-            tempo = fr.read_u32le() if fver >= 3 else 150
+            tempo = fr.read_u32le() if fver >= 3 else int(base_tempo)
             n_rows = 64 if fver == 1 else fr.read_u32le()
             if fver == 1 and speed == 0:
                 speed = old_speed
@@ -542,6 +610,10 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
                 raise FormatError(f"Invalid FamiTracker frame count {n_frames}.")
             if n_rows < 1 or n_rows > 256:
                 raise FormatError(f"Invalid FamiTracker pattern length {n_rows}.")
+            if speed > 255:
+                raise FormatError(f"Invalid FamiTracker speed {speed}.")
+            if tempo > 255:
+                raise FormatError(f"Invalid FamiTracker tempo {tempo}.")
             rows: list[list[int]] = []
             for _ in range(n_frames):
                 rows.append([fr.read_u8() for _ in range(n_channels)])
@@ -554,15 +626,17 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
                     orders=om,
                     tracks=[{} for _ in range(n_channels)],
                     effect_columns=fx_cols_per_track[t],
-                    speed=max(1, speed),
-                    tempo=max(1, tempo),
+                    channel_names=list(ch_names),
+                    speed=speed,
+                    tempo=tempo,
                     engine_hz=engine_hz,
+                    base_tempo=base_tempo,
                     highlight_a=min(255, hl_a),
                     highlight_b=min(255, hl_b),
                 )
             )
     if not subsongs:
-        subsongs = [FTMSubsong(n_channels, engine_hz=engine_hz)]
+        subsongs = [FTMSubsong(n_channels, channel_names=list(ch_names), engine_hz=engine_hz, base_tempo=base_tempo)]
     song.subsongs = subsongs  # type: ignore[assignment]
     song.current_subsong = 0
 
@@ -582,9 +656,11 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
             check_alloc_bound(items, 8, max_bytes=4 * 1024 * 1024, what="FTM pattern items")
             if not (0 <= t_idx < len(subsongs)) or not (0 <= ch < n_channels):
                 raise FormatError(f"FTM pattern targets out-of-range (track={t_idx}, ch={ch}).")
+            if pat_idx > 255:
+                raise FormatError(f"FTM pattern index {pat_idx} exceeds maximum (255).")
             sub = subsongs[t_idx]
             fx_cols = sub.effect_columns[ch]
-            is_noise = ch == 3
+            is_noise = ch < len(channel_ids) and channel_ids[ch] == 3
             cells: dict[int, Cell] = {}
             for _ in range(items):
                 row = ptr_r.read_u32le()
@@ -602,7 +678,12 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
                         code = FTM_EFFECT_ID_TO_CODE.get(ef_id, "?")
                         fxs.append(Effect(code, ef_param))
                 note = _decode_ftm_note(nv, ov, is_noise=is_noise)
-                inst_val: int | None = None if iv >= FTM_INST_NONE else iv
+                if iv == FTM_INST_HOLD:
+                    inst_val: int | None = FTM_INST_HOLD
+                elif iv >= FTM_INST_NONE:
+                    inst_val = None
+                else:
+                    inst_val = iv
                 vol_val: int | None = None if vv >= FTM_VOL_NONE else vv
                 if row < sub.n_rows:
                     cell = Cell(note, inst_val, vol_val, fxs)
@@ -616,9 +697,15 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
         _, gpay = by_tag[b"GROOVES"][0]
         gr = BinaryReader(gpay)
         gcount = gr.read_u8()
+        if gcount > 32:
+            raise FormatError(f"Invalid FamiTracker groove count {gcount}.")
         for _ in range(gcount):
             gidx = gr.read_u8()
             gsize = gr.read_u8()
+            if gidx > 31:
+                raise FormatError(f"Invalid FamiTracker groove index {gidx}.")
+            if gsize < 1 or gsize > 128:
+                raise FormatError(f"Invalid FamiTracker groove length {gsize}.")
             song.grooves[gidx] = [max(1, gr.read_u8()) for _ in range(gsize)]
         if not gr.eof:
             g_tracks = gr.read_u8()
@@ -628,6 +715,12 @@ def load_ftm_into(song: FTMSong, data: bytes) -> None:
                     subsongs[t].use_groove = flag
                     if flag and subsongs[t].speed in song.grooves:
                         subsongs[t].speeds = list(song.grooves[subsongs[t].speed])
+
+    # Clamp non-groove speed==0 to 1 only after GROOVES (where speed==0 selects Groove 0).
+    for sub in subsongs:
+        if not sub.use_groove and sub.speed == 0:
+            sub.speed = 1
+            sub.speeds = [1]
 
     # 11. BOOKMARKS (0CC/Dn)
     song.bookmarks = []
@@ -656,11 +749,10 @@ def _write_block(w: BinaryWriter, tag: bytes, version: int, payload: bytes) -> N
 
 def serialize_ftm(song: FTMSong) -> bytes:
     """Serialize ``song`` to canonical FamiTracker 0x0440 binary format."""
-    w = BinaryWriter()
-    magic = DN_FTM_MAGIC if song.variant == "dn" else FTM_MAGIC
-    w.write_bytes(magic)
-    w.write_u32le(CANONICAL_FTM_VERSION)
+    if not (1 <= len(song.subsongs) <= 64):
+        raise FormatError(f"FamiTracker supports 1..64 subsongs, got {len(song.subsongs)}.")
 
+    base_tempo = song.base_tempo()
     subsongs: list[FTMSubsong] = [
         s if isinstance(s, FTMSubsong) else FTMSubsong(
             s.n_channels,
@@ -670,14 +762,36 @@ def serialize_ftm(song: FTMSong) -> bytes:
             tracks=s.tracks,
             effect_columns=s.effect_columns,
             speed=s.speeds[0] if s.speeds else 6,
-            tempo=150,
+            tempo=int(base_tempo),
             engine_hz=song.effective_engine_hz(),
+            base_tempo=base_tempo,
             highlight_a=s.highlight_a,
             highlight_b=s.highlight_b,
         )
         for s in song.subsongs
     ]
     n_channels = subsongs[0].n_channels
+    if not (1 <= n_channels <= 64):
+        raise FormatError(f"FamiTracker channel count must be 1..64, got {n_channels}.")
+    for sub in subsongs:
+        if sub.n_channels != n_channels:
+            raise FormatError(f"All FamiTracker subsongs must have {n_channels} channels, got {sub.n_channels}.")
+        if not (1 <= sub.n_rows <= 256):
+            raise FormatError(f"FamiTracker pattern length must be 1..256, got {sub.n_rows}.")
+        if not (1 <= sub.n_orders <= 256):
+            raise FormatError(f"FamiTracker frame count must be 1..256, got {sub.n_orders}.")
+        if not (0 <= sub.speed <= 255):
+            raise FormatError(f"FamiTracker subsong speed must be 0..255, got {sub.speed}.")
+        if not (0 <= sub.tempo <= 255):
+            raise FormatError(f"FamiTracker subsong tempo must be 0..255, got {sub.tempo}.")
+        for ch_idx, fc in enumerate(sub.effect_columns):
+            if not (1 <= fc <= 4):
+                raise FormatError(f"FamiTracker effect columns must be 1..4 (channel {ch_idx} has {fc}).")
+
+    w = BinaryWriter()
+    magic = DN_FTM_MAGIC if song.variant == "dn" else FTM_MAGIC
+    w.write_bytes(magic)
+    w.write_u32le(CANONICAL_FTM_VERSION)
 
     # 1. PARAMS (v6)
     pw = BinaryWriter()
@@ -705,19 +819,24 @@ def serialize_ftm(song: FTMSong) -> bytes:
     hw.write_u8(len(subsongs) - 1)
     for sub in subsongs:
         hw.write_cstr(sub.name, encoding="latin-1", what="Track name")
-    ch_ids = (song.channel_ids + list(range(n_channels)))[:n_channels]
+    default_ids = canonical_channel_ids(song.expansion, song.n163_channels)
+    ch_ids = (song.channel_ids + default_ids + list(range(n_channels)))[:n_channels]
     for ch in range(n_channels):
         hw.write_u8(ch_ids[ch] & 0xFF)
         for sub in subsongs:
-            hw.write_u8((sub.effect_columns[ch] - 1) & 0xFF)
+            hw.write_u8(sub.effect_columns[ch] - 1)
     _write_block(w, b"HEADER", 3, hw.to_bytes())
 
     # 4. INSTRUMENTS (v6)
+    if len(song.instruments) > 64:
+        raise FormatError(f"FamiTracker supports at most 64 instruments, got {len(song.instruments)}.")
     ins_w = BinaryWriter()
     ins_w.write_u32le(len(song.instruments))
     for inst in song.instruments:
+        if inst.inst_type not in (INST_2A03, INST_VRC6, INST_VRC7, INST_FDS, INST_N163, INST_S5B):
+            raise FormatError(f"Unsupported FamiTracker instrument type {inst.inst_type}.")
         ins_w.write_u32le(inst.index)
-        ins_w.write_u8(inst.inst_type & 0xFF)
+        ins_w.write_u8(inst.inst_type)
         if inst.inst_type in (INST_2A03, INST_VRC6, INST_S5B):
             ins_w.write_u32le(len(inst.sequences))
             for en, sidx in inst.sequences:
@@ -744,13 +863,19 @@ def serialize_ftm(song: FTMSong) -> bytes:
             while len(seqs_fds) < 3:
                 seqs_fds.append(FTMSequence(index=inst.index, seq_type=len(seqs_fds), chip="fds"))
             for seq in seqs_fds[:3]:
-                ins_w.write_u8(len(seq.data) & 0xFF)
+                if len(seq.data) > 252:
+                    raise FormatError(f"FDS sequence length {len(seq.data)} exceeds maximum (252).")
+                ins_w.write_u8(len(seq.data))
                 ins_w.write_i32le(seq.loop)
                 ins_w.write_i32le(seq.release)
                 ins_w.write_u32le(seq.setting)
                 for v in seq.data:
                     ins_w.write_i8(max(-128, min(127, v)))
         elif inst.inst_type == INST_N163:
+            if inst.n163_wave_size > 256 or len(inst.n163_waves) > 64:
+                raise FormatError(
+                    f"Invalid N163 wavetable dimensions (size={inst.n163_wave_size}, count={len(inst.n163_waves)})."
+                )
             ins_w.write_u32le(len(inst.sequences))
             for en, sidx in inst.sequences:
                 ins_w.write_u8(1 if en else 0)
@@ -761,7 +886,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
             for wave in inst.n163_waves:
                 for b in (wave + [0] * inst.n163_wave_size)[: inst.n163_wave_size]:
                     ins_w.write_u8(b & 0xFF)
-        name_bytes = inst.name.encode("latin-1", errors="replace")
+        name_bytes = encode_text_once(inst.name, encoding="latin-1", what="Instrument name")
         ins_w.write_u32le(len(name_bytes))
         ins_w.write_bytes(name_bytes)
     _write_block(w, b"INSTRUMENTS", 6, ins_w.to_bytes())
@@ -769,7 +894,11 @@ def serialize_ftm(song: FTMSong) -> bytes:
     # 5. SEQUENCES per chip
     by_chip: dict[str, list[FTMSequence]] = {"2a03": [], "vrc6": [], "n163": [], "s5b": []}
     for seq in song.sequences:
-        by_chip.setdefault(seq.chip, []).append(seq)
+        if seq.chip not in by_chip:
+            raise FormatError(f"Unsupported FamiTracker sequence chip {seq.chip!r}; expected 2a03/vrc6/n163/s5b.")
+        if len(seq.data) > 252:
+            raise FormatError(f"FamiTracker sequence length {len(seq.data)} exceeds maximum (252).")
+        by_chip[seq.chip].append(seq)
 
     def _emit_seq_v6(tag: bytes, seqs: list[FTMSequence]) -> None:
         sw = BinaryWriter()
@@ -777,7 +906,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
         for s in seqs:
             sw.write_u32le(s.index)
             sw.write_u32le(s.seq_type)
-            sw.write_u8(len(s.data) & 0xFF)
+            sw.write_u8(len(s.data))
             sw.write_i32le(s.loop)
             for v in s.data:
                 sw.write_i8(max(-128, min(127, v)))
@@ -792,7 +921,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
         for s in seqs:
             sw.write_u32le(s.index)
             sw.write_u32le(s.seq_type)
-            sw.write_u8(len(s.data) & 0xFF)
+            sw.write_u8(len(s.data))
             sw.write_i32le(s.loop)
             sw.write_i32le(s.release)
             sw.write_u32le(s.setting)
@@ -825,7 +954,10 @@ def serialize_ftm(song: FTMSong) -> bytes:
     for t_idx, sub in enumerate(subsongs):
         for ch in range(n_channels):
             fx_cols = sub.effect_columns[ch]
+            chan_id = ch_ids[ch]
             for pat_idx in sorted(sub.tracks[ch]):
+                if pat_idx > 255:
+                    raise FormatError(f"FamiTracker pattern index {pat_idx} exceeds maximum (255).")
                 track = sub.tracks[ch][pat_idx]
                 nonempty = list(track.iter_nonempty())
                 if not nonempty:
@@ -839,7 +971,12 @@ def serialize_ftm(song: FTMSong) -> bytes:
                     nv, ov = _encode_ftm_note(cell.note)
                     pat_w.write_u8(nv & 0xFF)
                     pat_w.write_u8(ov & 0xFF)
-                    pat_w.write_u8(FTM_INST_NONE if cell.instrument is None else (cell.instrument & 0xFF))
+                    if cell.instrument is None:
+                        pat_w.write_u8(FTM_INST_NONE)
+                    elif cell.instrument == FTM_INST_HOLD or 0 <= cell.instrument < FTM_INST_NONE:
+                        pat_w.write_u8(cell.instrument)
+                    else:
+                        raise FormatError(f"Invalid FamiTracker instrument index {cell.instrument}.")
                     pat_w.write_u8(FTM_VOL_NONE if cell.volume is None else (cell.volume & 0xFF))
                     for col in range(fx_cols):
                         fx = cell.get_effect(col)
@@ -847,20 +984,24 @@ def serialize_ftm(song: FTMSong) -> bytes:
                             pat_w.write_u8(0)
                             pat_w.write_u8(0)
                         else:
-                            pat_w.write_u8(FTM_EFFECT_CODE_TO_ID.get(fx.code, 0))
+                            ef_id = effect_code_to_id(fx.code, channel_id=chan_id)
+                            if ef_id is None:
+                                raise FormatError(f"Unsupported FamiTracker effect code {fx.code!r}.")
+                            pat_w.write_u8(ef_id)
                             pat_w.write_u8(0 if fx.param is None else (fx.param & 0xFF))
     _write_block(w, b"PATTERNS", 5, pat_w.to_bytes())
 
     # 8. DPCM SAMPLES (v1)
+    if len(song.samples) > 64:
+        raise FormatError(f"FamiTracker supports at most 64 DPCM samples, got {len(song.samples)}.")
     dw = BinaryWriter()
-    dw.write_u8(len(song.samples) & 0xFF)
+    dw.write_u8(len(song.samples))
     for dpcm_smp in song.samples:
-        dw.write_u8(dpcm_smp.index & 0xFF)
-        nbytes = dpcm_smp.name.encode("latin-1", errors="replace")
+        dw.write_u8(dpcm_smp.index)
+        nbytes = encode_text_once(dpcm_smp.name, encoding="latin-1", what="DPCM sample name")
         dw.write_u32le(len(nbytes))
         dw.write_bytes(nbytes)
-        pending = dpcm_smp.raw_pending_bytes()
-        raw_dpcm = pending if pending is not None else b""
+        raw_dpcm = dpcm_smp.encoded_dpcm_bytes()
         dw.write_u32le(len(raw_dpcm))
         dw.write_bytes(raw_dpcm)
     _write_block(w, b"DPCM SAMPLES", 1, dw.to_bytes())
@@ -873,15 +1014,21 @@ def serialize_ftm(song: FTMSong) -> bytes:
         _write_block(w, b"COMMENTS", 1, cw.to_bytes())
 
     if song.grooves:
+        if len(song.grooves) > 32:
+            raise FormatError(f"FamiTracker supports at most 32 grooves, got {len(song.grooves)}.")
         gw = BinaryWriter()
-        gw.write_u8(len(song.grooves) & 0xFF)
+        gw.write_u8(len(song.grooves))
         for gidx in sorted(song.grooves):
+            if not (0 <= gidx <= 31):
+                raise FormatError(f"FamiTracker groove index must be 0..31, got {gidx}.")
             entries = song.grooves[gidx]
-            gw.write_u8(gidx & 0xFF)
-            gw.write_u8(len(entries) & 0xFF)
+            if not (1 <= len(entries) <= 128):
+                raise FormatError(f"FamiTracker groove length must be 1..128, got {len(entries)}.")
+            gw.write_u8(gidx)
+            gw.write_u8(len(entries))
             for e in entries:
-                gw.write_u8(e & 0xFF)
-        gw.write_u8(len(subsongs) & 0xFF)
+                gw.write_u8(validate_int(e, min_value=1, max_value=255, name="groove entry"))
+        gw.write_u8(len(subsongs))
         for sub in subsongs:
             gw.write_u8(1 if sub.use_groove else 0)
         _write_block(w, b"GROOVES", 1, gw.to_bytes())
@@ -912,6 +1059,3 @@ def serialize_ftm(song: FTMSong) -> bytes:
 
     w.write_bytes(b"END")
     return w.to_bytes()
-
-
-_VALID_NOTE_PREFIXES = frozenset(NOTE_NAMES)

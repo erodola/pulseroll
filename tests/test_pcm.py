@@ -98,3 +98,50 @@ def test_optional_numpy_bridge() -> None:
     wt = Wavetable(width=3, max_val=10, data=[0, 5, 10])
     wt_np = wt.to_numpy(normalized=True)
     assert wt_np.tolist() == pytest.approx([-1.0, 0.0, 1.0])
+
+    # SampleBuffer.from_numpy & Wavetable.from_numpy
+    buf = SampleBuffer.from_numpy(arr_f, name="Lead", sample_rate=16000, sample_width=2)
+    assert buf.name == "Lead" and buf.depth == 16 and buf.data == pcm16
+
+    wt2 = Wavetable.from_numpy(wt_np, max_val=10, normalized=True)
+    assert wt2.data == [0, 5, 10]
+
+    # uint8 & big-endian int16 support
+    u8 = np.array([0, 128, 255], dtype=np.uint8)
+    assert list(numpy_to_pcm(u8, sample_width=1)) == [-128, 0, 127]
+    be16 = np.array([-1000, 1000], dtype=">i2")
+    assert list(numpy_to_pcm(be16, sample_width=2)) == [-1000, 1000]
+
+
+def test_audit_regressions_pcm_validation_and_dpcm_roundtrip() -> None:
+    import math
+    from pulseroll import encode_dpcm_1bit
+
+    # floats_to_pcm rejects inf and bool
+    with pytest.raises(ValueError):
+        floats_to_pcm([math.inf])
+    with pytest.raises(TypeError):
+        floats_to_pcm([True])  # type: ignore[list-item]
+
+    # Conflicting data + pending rejected
+    with pytest.raises(ValueError):
+        SampleBuffer(data=as_pcm([0, 1], 1), pending=(b"\x00\x01", lambda r: as_pcm(r, 1)))
+    with pytest.raises(ValueError):
+        Wavetable(data=[0, 1], pending=(b"\x00\x01", list))
+
+    # Mismatched Wavetable width vs len(data) rejected
+    with pytest.raises(ValueError):
+        Wavetable(width=32, data=[1, 2, 3])
+
+    # Comparing lazy vs decoded SampleBuffer does NOT mutate lazy state
+    lazy = SampleBuffer(depth=8, pending=(b"\x01\x02", lambda r: as_pcm(r, 1)))
+    decoded = SampleBuffer(depth=8, data=as_pcm([1, 2], 1))
+    assert lazy == decoded
+    assert not lazy.is_decoded
+
+    # encode_dpcm_1bit round-trips cleanly
+    orig_bits = b"\xaa\x55\xff\x00"
+    pcm = decode_dpcm_1bit(orig_bits)
+    re_encoded = encode_dpcm_1bit(pcm)
+    assert len(re_encoded) == len(orig_bits)
+    assert decode_dpcm_1bit(re_encoded) == pcm

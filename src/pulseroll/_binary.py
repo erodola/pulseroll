@@ -53,6 +53,8 @@ class BinaryReader:
         end: int | None = None,
     ) -> None:
         view = memoryview(data)
+        if not view.c_contiguous:
+            view = memoryview(view.tobytes())
         if view.format != "B" or view.ndim != 1:
             view = view.cast("B")
         total = len(view)
@@ -308,7 +310,11 @@ class BinaryWriter:
     def write_f32le(self, value: float) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"Expected float or int for f32le, got {type(value).__name__}.")
-        self._buf.extend(_F32LE.pack(float(value)))
+        try:
+            packed = _F32LE.pack(float(value))
+        except OverflowError as exc:
+            raise ValueError(f"Float {value!r} out of 32-bit IEEE-754 range.") from exc
+        self._buf.extend(packed)
 
     def write_f64le(self, value: float) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -386,8 +392,9 @@ def safe_zlib_decompress(
     limit = validate_int(max_output_bytes, min_value=0, name="max_output_bytes")
     decompressor = zlib.decompressobj(wbits)
     try:
-        out = decompressor.decompress(data, limit)
-        if decompressor.unconsumed_tail:
+        # Pass limit + 1 because zlib interprets max_length=0 as unlimited.
+        out = decompressor.decompress(data, limit + 1)
+        if len(out) > limit or decompressor.unconsumed_tail:
             raise FormatError(f"Decompressed zlib payload exceeds maximum allowed size ({limit} bytes).")
         tail = decompressor.flush()
     except zlib.error as exc:
@@ -522,6 +529,8 @@ class RawBlock:
         """Capture raw bytes only if ``len(data)`` matches ``expected_len`` (when provided)."""
         if not isinstance(tag, bytes):
             raise TypeError(f"Expected bytes for tag, got {type(tag).__name__}.")
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"Expected bytes-like object for data, got {type(data).__name__}.")
         if expected_len is not None:
             expected = validate_int(expected_len, min_value=0, name="expected_len")
             if len(data) != expected:
