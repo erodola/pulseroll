@@ -303,7 +303,7 @@ def test_goattracker_effects_and_validation_parity() -> None:
     with pytest.raises(ValueError):
         GoatOrderStep(pattern=208)
     with pytest.raises(ValueError):
-        GoatOrderStep(pattern=0, repeat=17)
+        GoatOrderStep(pattern=0, repeat=18)
     with pytest.raises(ValueError):
         GoatOrderStep(pattern=0, transpose=15)
     with pytest.raises(ValueError):
@@ -454,4 +454,93 @@ def test_goattracker_v061_audit_regressions() -> None:
     assert s_gap.subsong.n_rows == 4
     s_gap_rt = load_song_from_bytes(s_gap.to_bytes())
     assert s_gap.diff(s_gap_rt) == []
+
+
+def test_goattracker_v093_wave2_audit_regressions() -> None:
+    from pulseroll import Cell, TruncatedDataError
+
+    # 1. Order-list 0xD0 (R0 = 16 extra repeats / 17 plays) decodes, times, and round-trips as 0xD0
+    base = GoatTrackerSong(n_rows=4, pal=True)
+    raw = bytearray(base.to_bytes())
+    # Offset 101 is ch0 order list: replace [2, 0x00, 0xFF, 0x00] with [3, 0xD0, 0x00, 0xFF, 0x00]
+    raw[101:105] = bytes([3, 0xD0, 0x00, 0xFF, 0x00])
+    s_r0 = load_song_from_bytes(bytes(raw))
+    assert isinstance(s_r0, GoatTrackerSong)
+    assert s_r0.get_order_list(0).steps[0].repeat == 17
+    # 17 plays * 4 rows * 6 ticks / 50 Hz = 8.16s
+    assert s_r0.get_duration() == pytest.approx(17 * 4 * 6 / 50.0)
+    saved_r0 = s_r0.to_bytes()
+    assert saved_r0[101:106] == bytes([3, 0xD0, 0x00, 0xFF, 0x00])
+    assert s_r0.diff(load_song_from_bytes(saved_r0)) == []
+
+    # 2. Flexible GT2 order-list streams: trailing transpose, REPEAT-before-TRANSPOSE,
+    #    consecutive transposes, and mid-group loop_offset (RST 01)
+    def _with_ch0_order(order_bytes: bytes) -> GoatTrackerSong:
+        buf = bytearray(GoatTrackerSong(n_rows=4, pal=True).to_bytes())
+        buf[101:105] = bytes([len(order_bytes) - 1]) + order_bytes
+        loaded = load_song_from_bytes(bytes(buf))
+        assert isinstance(loaded, GoatTrackerSong)
+        return loaded
+
+    # 2a. Trailing transpose before 0xFF
+    s_trail = _with_ch0_order(bytes([0x00, 0xF0, 0xFF, 0x00]))
+    assert s_trail.get_order_list(0).trailing_transpose == 0
+    assert s_trail.to_bytes()[101:106] == bytes([3, 0x00, 0xF0, 0xFF, 0x00])
+    assert s_trail.diff(load_song_from_bytes(s_trail.to_bytes())) == []
+
+    # 2b. REPEAT before TRANSPOSE + mid-group loop_offset landing on transpose (offset 1)
+    s_rbt = _with_ch0_order(bytes([0xD1, 0xF5, 0x00, 0xFF, 0x01]))
+    ol_rbt = s_rbt.get_order_list(0)
+    assert ol_rbt.steps[0] == GoatOrderStep(pattern=0, repeat=2, transpose=5, repeat_before_transpose=True)
+    assert ol_rbt.loop_step == 0 and ol_rbt.loop_prefix_skip == 1
+    assert s_rbt.to_bytes()[101:107] == bytes([4, 0xD1, 0xF5, 0x00, 0xFF, 0x01])
+    assert s_rbt.diff(load_song_from_bytes(s_rbt.to_bytes())) == []
+
+    # 2c. Consecutive transposes (last wins)
+    s_consec = _with_ch0_order(bytes([0xF2, 0xF5, 0x00, 0xFF, 0x00]))
+    assert s_consec.get_order_list(0).steps[0].transpose == 5
+    assert s_consec.diff(load_song_from_bytes(s_consec.to_bytes())) == []
+
+    # 2d. Mid-group loop_offset skipping initial transpose: [0xF5, 0x00, 0xFF, 0x01]
+    s_mid = _with_ch0_order(bytes([0xF5, 0x00, 0xFF, 0x01]))
+    assert s_mid.get_order_list(0).loop_prefix_skip == 1
+    assert s_mid.to_bytes()[101:106] == bytes([3, 0xF5, 0x00, 0xFF, 0x01])
+    assert s_mid.diff(load_song_from_bytes(s_mid.to_bytes())) == []
+
+    # 3. song.orders mutations synchronize bidirectionally into order_lists, get_cell, playback, and to_bytes()
+    s_ord = GoatTrackerSong(n_rows=4, pal=True)
+    s_ord.subsong.set_track(0, 3, Track._from_cells(4, {0: Cell(note="E-4")}))
+    s_ord.orders[0, 0] = 3
+    s_ord.orders.append_order([3, 1, 2])
+    s_ord.orders.set_transpose(0, 0, 5)
+    assert s_ord.get_cell(0, 0, 0).note == "E-4"
+    assert s_ord.get_order_list(0).steps[0].pattern == 3
+    assert s_ord.get_order_list(0).steps[0].transpose == 5
+    assert s_ord.get_order_list(0).steps[1].pattern == 3
+    assert s_ord.orders.get_transpose(1, 0) == 5  # sticky transpose projected to step 1
+    rt_ord = load_song_from_bytes(s_ord.to_bytes())
+    assert s_ord.diff(rt_ord) == []
+
+    # 4. Instrument 63 ad == 2 initial-tempo override uses 3 ticks (no funktempo!) matching subsong.speeds
+    s_ad2 = GoatTrackerSong(n_rows=4, pal=True)
+    s_ad2.instruments = [GoatInstrument() for _ in range(63)]
+    s_ad2.instruments[62].ad = 2
+    s_ad2.instruments[62].wave_ptr = 0
+    rt_ad2 = load_song_from_bytes(s_ad2.to_bytes())
+    assert isinstance(rt_ad2, GoatTrackerSong)
+    assert rt_ad2.subsong.speeds == [3]
+    assert [r.ticks for r in rt_ad2.iter_playback_rows()] == [3, 3, 3, 3]
+    assert rt_ad2.get_duration() == pytest.approx(12 / 50.0)
+
+    # 5. Truncated headers raise TruncatedDataError; corrupt 6-ch file surfaces 6-ch error
+    with pytest.raises(TruncatedDataError):
+        GoatTrackerSong.from_bytes(b"GTS")
+    with pytest.raises(TruncatedDataError):
+        load_song_from_bytes(b"GTS5" + b"\x00" * 20)
+    stereo_raw = bytearray(GoatTrackerSong(n_channels=6, n_rows=4).to_bytes())
+    # Corrupt last pattern's 0xFF end sentinel -> 6ch parses all the way to patterns, 3ch fails early
+    stereo_raw[-4] = 0xAA
+    with pytest.raises(FormatError, match="end sentinel"):
+        load_song_from_bytes(bytes(stereo_raw))
+
 

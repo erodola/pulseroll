@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
@@ -102,7 +103,7 @@ def _decode_rad_note(note_byte: int, *, strict: bool) -> tuple[str, bool]:
             raise FormatError("Invalid RAD v2 note number 0.")
         return "", False
     if notenum == 15:
-        return "off", retrig
+        return "off", False
     if notenum in (13, 14):
         if strict:
             raise FormatError(f"Invalid RAD v2 note number {notenum}.")
@@ -115,7 +116,9 @@ def _encode_rad_note(note: object, *, retrigger: bool = False) -> int:
     if not isinstance(note, str):
         raise FormatError(f"Expected str for RAD note, got {type(note).__name__}.")
     if note == "off":
-        return 0x0F | (0x80 if retrigger else 0)
+        if retrigger:
+            raise FormatError("RAD retrigger flag is not valid on note='off'.")
+        return 0x0F
     try:
         semi = note_to_semitone(note)
     except ValueError as exc:
@@ -131,6 +134,7 @@ def _parse_v2_pattern(
     r: BinaryReader,
     *,
     allow_chan_ge_9: bool,
+    single_cell_per_row: bool = False,
     label: str,
 ) -> tuple[dict[tuple[int, int], Cell], set[tuple[int, int]]]:
     if r.remaining < 2:
@@ -144,6 +148,7 @@ def _parse_v2_pattern(
 
     cells: dict[tuple[int, int], Cell] = {}
     retriggers: set[tuple[int, int]] = set()
+    seen_rows: set[int] = set()
     while True:
         if r.tell() >= pat_end:
             raise TruncatedDataError(f"Truncated line header in RAD {label}.")
@@ -151,6 +156,10 @@ def _parse_v2_pattern(
         row = linedef & 0x7F
         if row >= RAD_PATTERN_ROWS:
             raise FormatError(f"Invalid row index {row} in RAD {label} (expected 0..63).")
+        if single_cell_per_row:
+            if row in seen_rows:
+                raise FormatError(f"Duplicate row {row} in single-cell RAD channel {label}.")
+            seen_rows.add(row)
 
         while True:
             if r.tell() >= pat_end:
@@ -189,12 +198,12 @@ def _parse_v2_pattern(
             cell = Cell(note=note_str, instrument=inst_val, effects=fxs)
             if not cell.is_empty():
                 cells[(row, ch)] = cell
-                if retrig and inst_val is None:
+                if retrig and inst_val is None and note_str != "off":
                     retriggers.add((row, ch))
                 else:
                     retriggers.discard((row, ch))
 
-            if chandef & 0x80:
+            if single_cell_per_row or (chandef & 0x80):
                 break
         if linedef & 0x80:
             break
@@ -204,12 +213,23 @@ def _parse_v2_pattern(
     return cells, retriggers
 
 
-def _parse_v1_pattern(data: bytes, offset: int, *, label: str) -> dict[tuple[int, int], Cell]:
+def _parse_v1_pattern(
+    data: bytes,
+    offset: int,
+    *,
+    min_offset: int,
+    label: str,
+) -> dict[tuple[int, int], Cell]:
+    if offset < min_offset:
+        raise FormatError(
+            f"RAD v1 {label} offset {offset} points before pattern data start ({min_offset})."
+        )
     if offset >= len(data):
         raise TruncatedDataError(f"RAD v1 {label} offset {offset} is past end of file ({len(data)}).")
     r = BinaryReader(data)
     r.seek(offset)
     cells: dict[tuple[int, int], Cell] = {}
+    last_row = -1
     while True:
         if r.remaining < 1:
             raise TruncatedDataError(f"Truncated line header in RAD v1 {label}.")
@@ -217,6 +237,10 @@ def _parse_v1_pattern(data: bytes, offset: int, *, label: str) -> dict[tuple[int
         row = linedef & 0x7F
         if row >= RAD_PATTERN_ROWS:
             raise FormatError(f"Invalid row index {row} in RAD v1 {label} (expected 0..63).")
+        if row <= last_row:
+            raise FormatError(f"Non-ascending or duplicate row {row} in RAD v1 {label} (previous={last_row}).")
+        last_row = row
+        seen_ch: set[int] = set()
         while True:
             if r.remaining < 3:
                 raise TruncatedDataError(f"Truncated cell in RAD v1 {label}.")
@@ -224,6 +248,9 @@ def _parse_v1_pattern(data: bytes, offset: int, *, label: str) -> dict[tuple[int
             ch = chandef & 0x0F
             if ch >= RAD_N_CHANNELS:
                 raise FormatError(f"Invalid channel {ch} in RAD v1 {label} (expected 0..8).")
+            if ch in seen_ch:
+                raise FormatError(f"Duplicate channel {ch} on row {row} in RAD v1 {label}.")
+            seen_ch.add(ch)
             b_note = r.read_u8()
             b_inst_fx = r.read_u8()
             note_str, _ = _decode_rad_note(b_note & 0x7F, strict=False)
@@ -299,9 +326,10 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
         description = decode_rad_description(data[r.tell() : nul_pos])
         r.seek(nul_pos + 1)
 
-    # Instruments (strictly increasing 1-based slot indices, terminated by 0)
+    # Instruments (strictly increasing in v2.1; unique arbitrary order in v1.0; terminated by 0)
     instruments: list[RADInstrument] = []
     last_inst = 0
+    seen_insts: set[int] = set()
     max_inst_num = RAD_MAX_INSTRUMENTS if is_v2 else RAD_MAX_INSTRUMENTS_V1
     while True:
         if r.remaining < 1:
@@ -309,11 +337,19 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
         inst_num = r.read_u8()
         if inst_num == 0:
             break
-        if inst_num > max_inst_num or inst_num <= last_inst:
-            raise FormatError(
-                f"Invalid or out-of-order RAD instrument number {inst_num} (previous={last_inst}, max={max_inst_num})."
-            )
-        last_inst = inst_num
+        if is_v2:
+            if inst_num > max_inst_num or inst_num <= last_inst:
+                raise FormatError(
+                    f"Invalid or out-of-order RAD instrument number {inst_num} "
+                    f"(previous={last_inst}, max={max_inst_num})."
+                )
+            last_inst = inst_num
+        else:
+            if inst_num > max_inst_num or inst_num in seen_insts:
+                raise FormatError(
+                    f"Invalid or duplicate RAD v1 instrument number {inst_num} (max={max_inst_num})."
+                )
+            seen_insts.add(inst_num)
 
         if is_v2:
             if r.remaining < 1:
@@ -348,6 +384,8 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
                 detune = (det_riff >> 4) & 0x0F
                 riff_speed = det_riff & 0x0F
                 vol = r.read_u8()
+                if vol > 64:
+                    raise FormatError(f"Invalid RAD v2 instrument {inst_num} volume {vol} (expected 0..64).")
                 ops = []
                 for _ in range(4):
                     o0, o1, o2, o3, o4 = r.read_bytes(5)
@@ -403,12 +441,15 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
                 )
             )
 
+    if not is_v2 and len(instruments) > 1:
+        instruments.sort(key=lambda ins: ins.index)
+
     # Order list (0..128 entries; 0x80 | target = jump marker)
     if r.remaining < 1:
         raise TruncatedDataError("Truncated RAD order list size.")
     order_size = r.read_u8()
-    if order_size == 0 or order_size > RAD_MAX_ORDERS:
-        raise FormatError(f"RAD order list size {order_size} out of range 1..{RAD_MAX_ORDERS}.")
+    if order_size > RAD_MAX_ORDERS:
+        raise FormatError(f"RAD order list size {order_size} out of range 0..{RAD_MAX_ORDERS}.")
     if r.remaining < order_size:
         raise TruncatedDataError("Truncated RAD order list entries.")
     raw_orders = list(r.read_bytes(order_size))
@@ -451,9 +492,18 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
         if r.remaining < 64:
             raise TruncatedDataError("Truncated RAD v1 32-entry pattern offset table.")
         ptrs = [r.read_u16le() for _ in range(RAD_MAX_PATTERNS_V1)]
+        pat_data_start = r.tell()
+        v1_cache: dict[int, dict[tuple[int, int], Cell]] = {}
         for pat_num, ptr in enumerate(ptrs):
             if ptr != 0:
-                patterns[pat_num] = _parse_v1_pattern(data, ptr, label=f"pattern {pat_num}")
+                if ptr not in v1_cache:
+                    v1_cache[ptr] = _parse_v1_pattern(
+                        data,
+                        ptr,
+                        min_offset=pat_data_start,
+                        label=f"pattern {pat_num}",
+                    )
+                patterns[pat_num] = {k: v.copy() for k, v in v1_cache[ptr].items()}
 
     # Riffs (v2.1 only)
     riffs: dict[tuple[int, int], RADRiff] = {}
@@ -473,7 +523,12 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
             key = (riff_track, riff_chan)
             if key in riffs:
                 raise FormatError(f"Duplicate RAD v2 riff ID 0x{riff_id:02X}.")
-            r_cells, r_retrig = _parse_v2_pattern(r, allow_chan_ge_9=True, label=f"riff 0x{riff_id:02X}")
+            r_cells, r_retrig = _parse_v2_pattern(
+                r,
+                allow_chan_ge_9=True,
+                single_cell_per_row=True,
+                label=f"riff 0x{riff_id:02X}",
+            )
             if r_cells:
                 riffs[key] = RADRiff(cells=r_cells, retrigger_cells=r_retrig)
 
@@ -573,6 +628,72 @@ def probe_rad(path: str, data: bytes) -> ProbeResult:
     )
 
 
+class _RADOrderMatrix(OrderMatrix):
+    """OrderMatrix supporting RAD v2.1 0-order modules and keeping ``order_jumps`` synchronized."""
+
+    __slots__ = ("_order_jumps",)
+
+    def __init__(
+        self,
+        order_jumps: dict[int, int],
+        n_channels: int,
+        rows: Sequence[Sequence[int]],
+        *,
+        max_track_idx: int = RAD_MAX_PATTERNS - 1,
+    ) -> None:
+        self._order_jumps: dict[int, int] | None = None
+        if len(rows) == 0:
+            self._n_channels = validate_int(n_channels, min_value=1, name="n_channels")
+            self._max_track_idx = validate_int(max_track_idx, min_value=0, name="max_track_idx")
+            self._rows = []
+            self._transposes = None
+        else:
+            super().__init__(n_channels, rows, supports_transposes=False, max_track_idx=max_track_idx)
+        self._order_jumps = order_jumps
+
+    def insert_order(
+        self,
+        order_idx: int,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> None:
+        super().insert_order(order_idx, row, transposes=transposes)
+        if self._order_jumps is not None and self._order_jumps:
+            updated: dict[int, int] = {}
+            for k, t in self._order_jumps.items():
+                nk = k + 1 if k >= order_idx else k
+                nt = t + 1 if t >= order_idx else t
+                updated[nk] = nt
+            self._order_jumps.clear()
+            self._order_jumps.update(updated)
+
+    def remove_order(self, order_idx: int) -> None:
+        super().remove_order(order_idx)
+        if self._order_jumps is not None and self._order_jumps:
+            new_len = len(self._rows)
+            updated: dict[int, int] = {}
+            for k, t in self._order_jumps.items():
+                if k == order_idx:
+                    continue
+                nk = k - 1 if k > order_idx else k
+                if t > order_idx:
+                    nt = t - 1
+                elif t == order_idx:
+                    nt = min(t, new_len - 1)
+                else:
+                    nt = t
+                if 0 <= nt < new_len:
+                    updated[nk] = nt
+            self._order_jumps.clear()
+            self._order_jumps.update(updated)
+
+    def copy(self) -> OrderMatrix:
+        if not self._rows:
+            return _RADOrderMatrix({}, self._n_channels, [], max_track_idx=self._max_track_idx)
+        return super().copy()
+
+
 def load_rad_into(song: RADSong, data: bytes) -> None:
     """Parse a RAD v1.0 or v2.1 binary buffer into ``song``."""
     parsed = _parse_rad_raw(data)
@@ -605,8 +726,9 @@ def load_rad_into(song: RADSong, data: bytes) -> None:
             if per_ch[ch]:
                 tracks[ch][pat_idx] = Track._from_cells(RAD_PATTERN_ROWS, per_ch[ch])
 
+    jumps_copy = dict(order_jumps)
     order_rows = [[p] * RAD_N_CHANNELS for p in order_pats]
-    orders = OrderMatrix(RAD_N_CHANNELS, order_rows, max_track_idx=RAD_MAX_PATTERNS - 1)
+    orders = _RADOrderMatrix(jumps_copy, RAD_N_CHANNELS, order_rows, max_track_idx=RAD_MAX_PATTERNS - 1)
     tick_hz = RAD_SLOW_TIMER_HZ if slow_timer else (RAD_DEFAULT_HZ if bpm is None else (bpm * 2.0 / 5.0))
 
     sub = Subsong(
@@ -639,7 +761,7 @@ def load_rad_into(song: RADSong, data: bytes) -> None:
     song.instruments = list(instruments)
     song.wavetables = []
     song.samples = []
-    song.order_jumps = dict(order_jumps)
+    song.order_jumps = jumps_copy
     song.retrigger_cells = {k: set(v) for k, v in retrigger_cells.items()}
     song.riffs = dict(riffs)
     song.subsongs = [sub]
@@ -745,7 +867,7 @@ def _serialize_v2_pattern_cells(
             w.write_u8(chandef)
 
             if has_note:
-                retrig = (row, ch) in valid_retriggers and not has_inst
+                retrig = (row, ch) in valid_retriggers and not has_inst and cell.note != "off"
                 w.write_u8(_encode_rad_note(cell.note, retrigger=retrig))
             if has_inst:
                 try:
@@ -777,10 +899,17 @@ def serialize_rad(song: RADSong) -> bytes:
     sub = song.subsongs[0]
     if not isinstance(sub, Subsong):
         raise FormatError(f"Expected Subsong at subsongs[0], got {type(sub).__name__}.")
-    if sub.n_channels != RAD_N_CHANNELS:
-        raise FormatError(f"RAD requires {RAD_N_CHANNELS} channels, got {sub.n_channels}.")
-    if not isinstance(sub.orders, OrderMatrix) or sub.orders.n_channels != RAD_N_CHANNELS:
-        raise FormatError(f"RAD requires a {RAD_N_CHANNELS}-channel OrderMatrix.")
+    if not isinstance(sub.orders, OrderMatrix):
+        raise FormatError(f"RAD requires an OrderMatrix, got {type(sub.orders).__name__}.")
+    try:
+        sub_n_ch = sub.n_channels
+        ord_n_ch = sub.orders.n_channels
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise FormatError(f"Corrupted RAD Subsong/OrderMatrix: {exc}") from exc
+    if isinstance(sub_n_ch, bool) or sub_n_ch != RAD_N_CHANNELS:
+        raise FormatError(f"RAD requires {RAD_N_CHANNELS} channels, got {sub_n_ch}.")
+    if isinstance(ord_n_ch, bool) or ord_n_ch != RAD_N_CHANNELS:
+        raise FormatError(f"RAD requires a {RAD_N_CHANNELS}-channel OrderMatrix, got {ord_n_ch}.")
     if not isinstance(sub.tracks, list) or len(sub.tracks) != RAD_N_CHANNELS:
         raise FormatError(f"RAD requires {RAD_N_CHANNELS} channel track banks.")
     if not isinstance(song.instruments, list) or len(song.instruments) > RAD_MAX_INSTRUMENTS:
@@ -847,7 +976,7 @@ def serialize_rad(song: RADSong) -> bytes:
             fb1 = validate_int(ins.feedback[1], min_value=0, max_value=15, name="feedback[1]")
             det = validate_int(ins.detune, min_value=0, max_value=15, name="detune")
             rspd = validate_int(ins.riff_speed, min_value=0, max_value=15, name="riff_speed")
-            vol = validate_int(ins.volume, min_value=0, max_value=255, name="volume")
+            vol = validate_int(ins.volume, min_value=0, max_value=64, name="volume")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
 
@@ -904,13 +1033,16 @@ def serialize_rad(song: RADSong) -> bytes:
             w.write_bytes(riff_payload)
     w.write_u8(0)  # end of instrument list
 
-    # Order list (1..128 entries)
-    n_orders = sub.n_orders
-    if not (1 <= n_orders <= RAD_MAX_ORDERS):
-        raise FormatError(f"RAD order list length {n_orders} out of range 1..{RAD_MAX_ORDERS}.")
+    # Order list (0..128 entries)
+    try:
+        n_orders = validate_int(sub.n_orders, min_value=0, max_value=RAD_MAX_ORDERS, name="n_orders")
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise FormatError(f"Invalid RAD order list length: {exc}") from exc
 
     validated_jumps: dict[int, int] = {}
     for k, target in song.order_jumps.items():
+        if n_orders == 0:
+            raise FormatError("RAD order_jumps cannot be non-empty when order list length is 0.")
         try:
             o_idx = validate_int(k, min_value=0, max_value=n_orders - 1, name="order_jump_pos")
             t_idx = validate_int(target, min_value=0, max_value=n_orders - 1, name="order_jump_target")

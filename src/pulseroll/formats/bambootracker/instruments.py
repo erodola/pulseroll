@@ -38,7 +38,7 @@ MAX_BTM_INSTRUMENTS = 128
 MAX_BTM_PATTERNS = 256
 MAX_BTM_ORDERS = 256
 MAX_BTM_PATTERN_ROWS = 256
-MAX_BTM_GROOVES = 256
+MAX_BTM_GROOVES = 128
 MAX_BTM_SONGS = 255
 
 FM_OPSEQ_PARAM_NAMES: tuple[str, ...] = (
@@ -309,6 +309,8 @@ class BTMSequence:
                 validate_int(v, min_value=-0x80000000, max_value=0x7FFFFFFF, name="subdata[]")
                 for v in self.subdata
             ]
+        elif self.prop_id in (PROP_SSG_WAVEFORM, PROP_SSG_ENVELOPE):
+            self.subdata = [-1] * len(self.data)
         if not isinstance(self.loops, list):
             raise TypeError(f"Expected list for loops, got {type(self.loops).__name__}.")
         for i, lp in enumerate(self.loops):
@@ -321,6 +323,11 @@ class BTMSequence:
                 f"not INSTPROP 0x{self.prop_id:02X}."
             )
         self.release_pos = validate_int(self.release_pos, min_value=0, max_value=0xFFFF, name="release_pos")
+        if self.release_type != 0 and self.release_pos >= len(self.data):
+            raise ValueError(
+                f"BTMSequence release_pos ({self.release_pos}) must be < len(data) ({len(self.data)}) "
+                f"when release_type={self.release_type}."
+            )
         self.seq_type = validate_int(self.seq_type, min_value=0, max_value=2, name="seq_type")
 
 
@@ -542,6 +549,8 @@ class BTMADPCMSample(SampleBuffer):
     def raw_adpcm_bytes(self) -> bytes:
         """Return the YM2608 4-bit ADPCM byte payload (passing through raw bytes when unedited)."""
         if self._raw_adpcm is not None and not self._data_was_mutated():
+            if not isinstance(self._raw_adpcm, bytes):
+                raise TypeError(f"Expected bytes for _raw_adpcm, got {type(self._raw_adpcm).__name__}.")
             return self._raw_adpcm
         return encode_ym2608_adpcm(self.data)
 
@@ -801,6 +810,9 @@ class BTMSubsong(Subsong):
         self._use_tempo: bool = use_t
         self._tick_hz: float = tmp / 2.5
         self._speeds: list[int] = [spd]
+        self._owner: Any = None
+        self._sub_highlight_a: int = validate_int(highlight_a, min_value=0, max_value=255, name="highlight_a")
+        self._sub_highlight_b: int = validate_int(highlight_b, min_value=0, max_value=255, name="highlight_b")
         self.bookmarks: list[BTMBookmark] = bm_list
         self.key_signatures: list[BTMKeySignature] = ks_list
 
@@ -892,6 +904,38 @@ class BTMSubsong(Subsong):
     @groove_idx.setter
     def groove_idx(self, value: int) -> None:
         self._groove_idx = validate_int(value, min_value=0, max_value=127, name="groove_idx")
+
+    @property
+    def highlight_a(self) -> int:
+        """Primary pattern highlight interval (synchronized with owning :class:`BambooTrackerSong`)."""
+        return self._sub_highlight_a
+
+    @highlight_a.setter
+    def highlight_a(self, value: int) -> None:
+        v = validate_int(value, min_value=0, max_value=255, name="highlight_a")
+        self._sub_highlight_a = v
+        owner = self._owner
+        if owner is not None:
+            owner._highlight_a = v
+            for sibling in owner.subsongs:
+                if sibling is not self and isinstance(sibling, BTMSubsong):
+                    sibling._sub_highlight_a = v
+
+    @property
+    def highlight_b(self) -> int:
+        """Secondary pattern highlight interval (synchronized with owning :class:`BambooTrackerSong`)."""
+        return self._sub_highlight_b
+
+    @highlight_b.setter
+    def highlight_b(self, value: int) -> None:
+        v = validate_int(value, min_value=0, max_value=255, name="highlight_b")
+        self._sub_highlight_b = v
+        owner = self._owner
+        if owner is not None:
+            owner._highlight_b = v
+            for sibling in owner.subsongs:
+                if sibling is not self and isinstance(sibling, BTMSubsong):
+                    sibling._sub_highlight_b = v
 
 
 def validate_mixer_level(value: float, name: str) -> float:

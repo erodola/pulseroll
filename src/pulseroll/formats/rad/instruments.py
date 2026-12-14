@@ -155,8 +155,8 @@ class RADRiff:
             self.cells.pop((r, c), None)
             self.retrigger_cells.discard((r, c))
         else:
-            if retrig and (not cell.note or cell.instrument is not None):
-                raise ValueError("RAD retrigger=True requires a non-empty note and instrument=None.")
+            if retrig and (not cell.note or cell.note == "off" or cell.instrument is not None):
+                raise ValueError("RAD retrigger=True requires a pitch note (not 'off') and instrument=None.")
             self.cells[(r, c)] = cell.copy()
             if retrig:
                 self.retrigger_cells.add((r, c))
@@ -220,7 +220,7 @@ class RADInstrument:
         )
         self.detune = validate_int(self.detune, min_value=0, max_value=15, name="detune")
         self.riff_speed = validate_int(self.riff_speed, min_value=0, max_value=15, name="riff_speed")
-        self.volume = validate_int(self.volume, min_value=0, max_value=255, name="volume")
+        self.volume = validate_int(self.volume, min_value=0, max_value=64, name="volume")
         if not isinstance(self.operators, list) or len(self.operators) != 4:
             raise ValueError("RADInstrument requires exactly 4 RADOPLOperator entries.")
         for i, op in enumerate(self.operators):
@@ -246,6 +246,8 @@ class RADInstrument:
 
 def validate_rad_effect(effect: Effect) -> tuple[int, int]:
     """Validate and convert an :class:`Effect` into RAD ``(cmd_int, param)`` bytes."""
+    if not isinstance(effect.code, str):
+        raise TypeError(f"Expected str for effect.code, got {type(effect.code).__name__}.")
     code = effect.code.upper()
     if len(code) != 1:
         raise ValueError(f"RAD effect code must be 1 character ('1'..'9' or 'A'..'V'), got {effect.code!r}.")

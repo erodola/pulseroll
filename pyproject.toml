@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulseroll"
-version = "0.9.2"
+version = "0.9.3"
 description = "Zero-dependency Python library for reading, inspecting, editing, timing, and writing structured chip-synth and hardware-register tracker modules."
 readme = "README.md"
 license = "MIT"

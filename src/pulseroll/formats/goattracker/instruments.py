@@ -143,25 +143,38 @@ class GoatOrderStep:
     """One logical entry in a per-channel GoatTracker 2 order list.
 
     :param pattern: Shared-pool pattern index (``0..207``).
-    :param repeat: Consecutive plays of ``pattern`` (``1..16``; values ``> 1``
-        emit a ``0xD0..0xDF`` repeat prefix byte).
+    :param repeat: Consecutive plays of ``pattern`` (``1..17``; values ``2..16``
+        emit ``0xD1..0xDF``, and ``17`` emits ``0xD0`` / ``R0`` = 16 extra repeats).
     :param transpose: Optional sticky semitone transpose command (``-16..+14``;
         emits ``0xE0..0xFE`` immediately before this entry), or ``None`` to
         leave the channel's running transpose unchanged.
+    :param repeat_before_transpose: When both ``repeat > 1`` and ``transpose``
+        are present, emit the repeat byte before the transpose byte (preserving
+        real-world GoatTracker 2 modifier order).
     """
 
     pattern: int = 0
     repeat: int = 1
     transpose: int | None = None
+    repeat_before_transpose: bool = False
 
     def __post_init__(self) -> None:
         self.pattern = validate_int(self.pattern, min_value=0, max_value=MAX_GT_PATTERNS - 1, name="pattern")
-        self.repeat = validate_int(self.repeat, min_value=1, max_value=16, name="repeat")
+        self.repeat = validate_int(self.repeat, min_value=1, max_value=17, name="repeat")
         if self.transpose is not None:
             self.transpose = validate_int(self.transpose, min_value=-16, max_value=14, name="transpose")
+        if not isinstance(self.repeat_before_transpose, bool):
+            raise TypeError(
+                f"Expected bool for repeat_before_transpose, got {type(self.repeat_before_transpose).__name__}."
+            )
 
     def copy(self) -> GoatOrderStep:
-        return GoatOrderStep(pattern=self.pattern, repeat=self.repeat, transpose=self.transpose)
+        return GoatOrderStep(
+            pattern=self.pattern,
+            repeat=self.repeat,
+            transpose=self.transpose,
+            repeat_before_transpose=self.repeat_before_transpose,
+        )
 
 
 @dataclass
@@ -172,10 +185,18 @@ class GoatOrderList:
     :param loop_step: Step index (``0..len(steps)``) where playback resumes
         after the final step; ``len(steps)`` encodes a halt/stop marker
         pointing at the ``0xFF`` end byte.
+    :param trailing_transpose: Optional sticky transpose byte (``-16..+14``)
+        emitted immediately before the ``0xFF`` loop/end marker (used to reset
+        sticky transpose before looping).
+    :param loop_prefix_skip: Number of leading modifier bytes (``0..2``) skipped
+        within ``steps[loop_step]`` when ``loop_offset`` lands mid-group (e.g.,
+        jumping past an initial transpose onto the pattern byte itself).
     """
 
     steps: list[GoatOrderStep] = field(default_factory=lambda: [GoatOrderStep(0)])
     loop_step: int = 0
+    trailing_transpose: int | None = None
+    loop_prefix_skip: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.steps, list):
@@ -184,6 +205,11 @@ class GoatOrderList:
             if not isinstance(step, GoatOrderStep):
                 raise TypeError(f"Expected GoatOrderStep at steps[{idx}], got {type(step).__name__}.")
         self.loop_step = validate_int(self.loop_step, min_value=0, max_value=len(self.steps), name="loop_step")
+        if self.trailing_transpose is not None:
+            self.trailing_transpose = validate_int(
+                self.trailing_transpose, min_value=-16, max_value=14, name="trailing_transpose"
+            )
+        self.loop_prefix_skip = validate_int(self.loop_prefix_skip, min_value=0, max_value=2, name="loop_prefix_skip")
 
     @property
     def halts(self) -> bool:
@@ -191,4 +217,9 @@ class GoatOrderList:
         return self.loop_step >= len(self.steps)
 
     def copy(self) -> GoatOrderList:
-        return GoatOrderList(steps=[s.copy() for s in self.steps], loop_step=self.loop_step)
+        return GoatOrderList(
+            steps=[s.copy() for s in self.steps],
+            loop_step=self.loop_step,
+            trailing_transpose=self.trailing_transpose,
+            loop_prefix_skip=self.loop_prefix_skip,
+        )

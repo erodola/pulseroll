@@ -101,13 +101,14 @@ def extract_btm_timing_events(
     events: list[TimingEvent] = []
     for fx in effects:
         code = fx.code.upper()
+        if code == "0C":
+            events.append(TimingEvent(EventKind.HALT))
+            continue
         if fx.param is None:
             continue
         p = fx.param
         if code == "0B":
             events.append(TimingEvent(EventKind.JUMP_ORDER, arg=p))
-        elif code == "0C":
-            events.append(TimingEvent(EventKind.HALT))
         elif code == "0D":
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=p))
         elif code == "0F":

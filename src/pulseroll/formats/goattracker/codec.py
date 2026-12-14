@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
 from ..._validation import encode_text_once, note_to_semitone, semitone_to_note, validate_int
 from ...effects import Effect
-from ...errors import FormatError, UnsupportedFormatError
+from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
 from ...types import Cell, OrderMatrix, Subsong, Track
 from .instruments import (
@@ -104,46 +105,91 @@ def _decode_order_list(raw: bytes, *, sub_idx: int, ch_idx: int) -> GoatOrderLis
     body = raw[:-2]
 
     steps: list[GoatOrderStep] = []
-    offset_to_step: dict[int, int] = {}
+    offset_to_target: dict[int, tuple[int, int]] = {}
+    trailing_transpose: int | None = None
     pos = 0
     n_body = len(body)
     while pos < n_body:
         step_idx = len(steps)
-        offset_to_step[pos] = step_idx
+        step_start = pos
         transpose: int | None = None
         repeat = 1
+        tr_pos: int | None = None
+        rep_pos: int | None = None
 
-        if _TRANS_DOWN <= body[pos] <= _TRANS_MAX:
-            transpose = body[pos] - _TRANS_ZERO
-            pos += 1
-            if pos >= n_body:
-                raise FormatError(
-                    f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) has trailing transpose without pattern."
-                )
-            offset_to_step.setdefault(pos, step_idx)
+        while pos < n_body:
+            b = body[pos]
+            if _TRANS_DOWN <= b <= _TRANS_MAX:
+                transpose = b - _TRANS_ZERO
+                tr_pos = pos
+                pos += 1
+            elif _REPEAT_BASE <= b <= _REPEAT_END:
+                repeat = 17 if b == _REPEAT_BASE else (b - _REPEAT_BASE) + 1
+                rep_pos = pos
+                pos += 1
+            else:
+                break
 
-        if _REPEAT_BASE <= body[pos] <= _REPEAT_END:
-            repeat = (body[pos] - _REPEAT_BASE) + 1
-            pos += 1
-            if pos >= n_body:
-                raise FormatError(
-                    f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) has trailing repeat without pattern."
-                )
-            offset_to_step.setdefault(pos, step_idx)
+        if pos >= n_body:
+            # Trailing modifier byte(s) before 0xFF (e.g. sticky transpose reset before loop).
+            trailing_transpose = transpose
+            break
 
         pat = body[pos]
         if pat >= MAX_GT_PATTERNS:
             raise FormatError(
                 f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) has invalid byte 0x{pat:02X} at offset {pos}."
             )
+        pat_pos = pos
         pos += 1
-        steps.append(GoatOrderStep(pattern=pat, repeat=repeat, transpose=transpose))
+
+        has_tr = transpose is not None
+        has_rep = repeat > 1
+        rep_first = has_tr and has_rep and (rep_pos is not None and tr_pos is not None and rep_pos < tr_pos)
+        step_enc_len = 1 + (1 if has_tr else 0) + (1 if has_rep else 0)
+
+        for raw_p in range(step_start, pat_pos + 1):
+            if raw_p == pat_pos:
+                sub_off = step_enc_len - 1
+            elif rep_first:
+                if rep_pos is not None and raw_p <= rep_pos:
+                    sub_off = 0
+                elif tr_pos is not None and raw_p <= tr_pos:
+                    sub_off = 1
+                else:
+                    sub_off = step_enc_len - 1
+            else:
+                if has_tr and tr_pos is not None and raw_p <= tr_pos:
+                    sub_off = 0
+                elif has_rep and rep_pos is not None and raw_p <= rep_pos:
+                    sub_off = 1 if has_tr else 0
+                else:
+                    sub_off = step_enc_len - 1
+            offset_to_target[raw_p] = (step_idx, sub_off)
+
+        steps.append(
+            GoatOrderStep(
+                pattern=pat,
+                repeat=repeat,
+                transpose=transpose,
+                repeat_before_transpose=rep_first,
+            )
+        )
 
     if loop_offset >= n_body:
         loop_step = len(steps)
+        loop_prefix_skip = 0
+    elif loop_offset in offset_to_target:
+        loop_step, loop_prefix_skip = offset_to_target[loop_offset]
     else:
-        loop_step = offset_to_step.get(loop_offset, len(steps))
-    return GoatOrderList(steps=steps, loop_step=loop_step)
+        loop_step = len(steps)
+        loop_prefix_skip = 0
+    return GoatOrderList(
+        steps=steps,
+        loop_step=loop_step,
+        trailing_transpose=trailing_transpose,
+        loop_prefix_skip=loop_prefix_skip,
+    )
 
 
 def _encode_order_list(order_list: GoatOrderList, *, sub_idx: int, ch_idx: int) -> bytes:
@@ -161,11 +207,28 @@ def _encode_order_list(order_list: GoatOrderList, *, sub_idx: int, ch_idx: int) 
             max_value=len(order_list.steps),
             name=f"order_lists[{sub_idx}][{ch_idx}].loop_step",
         )
+        trailing_tr = (
+            None
+            if order_list.trailing_transpose is None
+            else validate_int(
+                order_list.trailing_transpose,
+                min_value=-16,
+                max_value=14,
+                name=f"order_lists[{sub_idx}][{ch_idx}].trailing_transpose",
+            )
+        )
+        loop_prefix_skip = validate_int(
+            order_list.loop_prefix_skip,
+            min_value=0,
+            max_value=2,
+            name=f"order_lists[{sub_idx}][{ch_idx}].loop_prefix_skip",
+        )
     except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
 
     body = bytearray()
     step_offsets: list[int] = []
+    step_prefix_lens: list[int] = []
     for s_idx, step in enumerate(order_list.steps):
         if not isinstance(step, GoatOrderStep):
             raise FormatError(
@@ -174,27 +237,48 @@ def _encode_order_list(order_list: GoatOrderList, *, sub_idx: int, ch_idx: int) 
             )
         try:
             pat = validate_int(step.pattern, min_value=0, max_value=MAX_GT_PATTERNS - 1, name="pattern")
-            rep = validate_int(step.repeat, min_value=1, max_value=16, name="repeat")
+            rep = validate_int(step.repeat, min_value=1, max_value=17, name="repeat")
             tr = (
                 None
                 if step.transpose is None
                 else validate_int(step.transpose, min_value=-16, max_value=14, name="transpose")
             )
+            if not isinstance(step.repeat_before_transpose, bool):
+                raise TypeError("repeat_before_transpose must be a bool.")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         step_offsets.append(len(body))
-        if tr is not None:
-            body.append(_TRANS_ZERO + tr)
-        if rep > 1:
-            body.append(_REPEAT_BASE + (rep - 1))
+        rep_byte = (_REPEAT_BASE if rep == 17 else _REPEAT_BASE + (rep - 1)) if rep > 1 else None
+        tr_byte = (_TRANS_ZERO + tr) if tr is not None else None
+        prefix_len = (1 if rep_byte is not None else 0) + (1 if tr_byte is not None else 0)
+        step_prefix_lens.append(prefix_len)
+        if step.repeat_before_transpose and rep_byte is not None and tr_byte is not None:
+            body.append(rep_byte)
+            body.append(tr_byte)
+        else:
+            if tr_byte is not None:
+                body.append(tr_byte)
+            if rep_byte is not None:
+                body.append(rep_byte)
         body.append(pat)
+
+    if trailing_tr is not None:
+        body.append(_TRANS_ZERO + trailing_tr)
 
     if len(body) > MAX_GT_ORDER_BYTES:
         raise FormatError(
             f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) encodes to {len(body)} bytes "
             f"(maximum {MAX_GT_ORDER_BYTES})."
         )
-    loop_offset = len(body) if loop_step >= len(step_offsets) else step_offsets[loop_step]
+    if loop_step >= len(step_offsets):
+        loop_offset = len(body)
+    else:
+        if loop_prefix_skip > step_prefix_lens[loop_step]:
+            raise FormatError(
+                f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) loop_prefix_skip={loop_prefix_skip} "
+                f"exceeds prefix length {step_prefix_lens[loop_step]} of step {loop_step}."
+            )
+        loop_offset = step_offsets[loop_step] + loop_prefix_skip
     length_byte = len(body) + 1  # number of bytes including 0xFF end marker (1..255)
     return bytes([length_byte]) + bytes(body) + bytes([_LOOP_SONG, loop_offset])
 
@@ -245,15 +329,28 @@ class _ParsedGT2:
     patterns: dict[int, Track]
 
 
-def _parse_gt2_variant(data: bytes, *, n_channels: int) -> tuple[_ParsedGT2, int]:
+def _parse_gt2_variant(
+    data: bytes,
+    *,
+    n_channels: int,
+    progress_out: list[int] | None = None,
+) -> tuple[_ParsedGT2, int]:
     """Attempt to parse ``data`` as a GoatTracker 2 module with ``n_channels`` (3 or 6)."""
     if len(data) < 101:
-        raise FormatError(f"Truncated GoatTracker 2 header ({len(data)} bytes; minimum 101).")
+        raise TruncatedDataError(f"Truncated GoatTracker 2 header ({len(data)} bytes; minimum 101).")
     magic = data[:4]
     if magic not in GT2_SUPPORTED_MAGICS:
         raise FormatError(f"Unsupported GoatTracker magic {magic!r}.")
 
     r = BinaryReader(data)
+    try:
+        return _parse_gt2_variant_body(r, magic=magic, n_channels=n_channels)
+    finally:
+        if progress_out is not None:
+            progress_out.append(r.tell())
+
+
+def _parse_gt2_variant_body(r: BinaryReader, *, magic: bytes, n_channels: int) -> tuple[_ParsedGT2, int]:
     r.skip(4)
     title = _decode_cstr(r.read_bytes(MAX_GT_HEADER_STR_LEN))
     author = _decode_cstr(r.read_bytes(MAX_GT_HEADER_STR_LEN))
@@ -419,7 +516,7 @@ def _parse_gt2_variant(data: bytes, *, n_channels: int) -> tuple[_ParsedGT2, int
 def _parse_gt2(data: bytes) -> _ParsedGT2:
     """Parse ``data`` as GoatTracker 2 (3-channel mono ``GTS2``–``GTS5`` or 6-channel stereo ``GTS3``–``GTS5``)."""
     if len(data) < 4:
-        raise FormatError("Truncated GoatTracker file (fewer than 4 bytes).")
+        raise TruncatedDataError("Truncated GoatTracker file (fewer than 4 bytes).")
     magic = data[:4]
     if magic == b"GTS!":
         raise UnsupportedFormatError(
@@ -429,30 +526,39 @@ def _parse_gt2(data: bytes) -> _ParsedGT2:
         raise FormatError(f"Not a GoatTracker 2 (.sng) module (magic {magic!r}).")
 
     err_3ch: FormatError | None = None
+    prog_3ch: list[int] = []
+    err_3ch_trailing = False
     gtultra_detected = False
 
     try:
-        parsed3, rem3 = _parse_gt2_variant(data, n_channels=3)
+        parsed3, rem3 = _parse_gt2_variant(data, n_channels=3, progress_out=prog_3ch)
         if rem3 == 0:
             return parsed3
         if magic == b"GTS5" and data[len(data) - rem3] in _GTULTRA_CHUNK_IDS:
             gtultra_detected = True
         else:
+            err_3ch_trailing = True
             err_3ch = FormatError(
                 f"Unexpected {rem3} trailing byte(s) in GoatTracker 2 module after pattern data."
             )
     except FormatError as exc:
         err_3ch = exc
 
+    err_6ch: FormatError | None = None
+    prog_6ch: list[int] = []
     if magic in (b"GTS3", b"GTS4", b"GTS5"):
         try:
-            parsed6, rem6 = _parse_gt2_variant(data, n_channels=6)
+            parsed6, rem6 = _parse_gt2_variant(data, n_channels=6, progress_out=prog_6ch)
             if rem6 == 0:
                 return parsed6
             if magic == b"GTS5" and data[len(data) - rem6] in _GTULTRA_CHUNK_IDS:
                 gtultra_detected = True
-        except FormatError:
-            pass
+            else:
+                err_6ch = FormatError(
+                    f"Unexpected {rem6} trailing byte(s) in 6-channel GoatTracker 2 module after pattern data."
+                )
+        except FormatError as exc:
+            err_6ch = exc
 
     if gtultra_detected:
         raise UnsupportedFormatError(
@@ -460,6 +566,10 @@ def _parse_gt2(data: bytes) -> _ParsedGT2:
             "standard GoatTracker 2 ('GTS2'-'GTS5') files are supported."
         )
     assert err_3ch is not None
+    p3 = prog_3ch[0] if prog_3ch else 0
+    p6 = prog_6ch[0] if prog_6ch else 0
+    if err_6ch is not None and (p6 > p3 or (err_3ch_trailing and p6 >= p3)):
+        raise err_6ch
     raise err_3ch
 
 
@@ -539,12 +649,138 @@ def probe_goattracker(path: str, data: bytes) -> ProbeResult:
     )
 
 
+class _GoatOrderMatrix(OrderMatrix):
+    """OrderMatrix view synchronized bidirectionally with a subsong's native :class:`GoatOrderList`s."""
+
+    __slots__ = ("_channel_orders",)
+
+    def __init__(
+        self,
+        channel_orders: list[GoatOrderList],
+        n_channels: int,
+        rows: Sequence[Sequence[int]],
+        *,
+        transposes: Sequence[Sequence[int]] | None = None,
+        max_track_idx: int = MAX_GT_PATTERNS - 1,
+    ) -> None:
+        self._channel_orders: list[GoatOrderList] | None = None
+        super().__init__(
+            n_channels,
+            rows,
+            transposes=transposes,
+            supports_transposes=True,
+            max_track_idx=max_track_idx,
+        )
+        self._channel_orders = channel_orders
+
+    def _ensure_step(self, ch: int, target_idx: int) -> None:
+        assert self._channel_orders is not None
+        ol = self._channel_orders[ch]
+        for k in range(len(ol.steps), target_idx + 1):
+            ol.steps.append(GoatOrderStep(pattern=self._rows[k][ch], repeat=1, transpose=None))
+
+    def _sync_channel_transposes(self, ch: int) -> None:
+        assert self._channel_orders is not None and self._transposes is not None
+        ol = self._channel_orders[ch]
+        running_tr = 0
+        for o in range(len(self._rows)):
+            if o < len(ol.steps) and ol.steps[o].transpose is not None:
+                running_tr = ol.steps[o].transpose  # type: ignore[assignment]
+            self._transposes[o][ch] = running_tr
+
+    def set(self, order_idx: int, channel: int, track_idx: int) -> None:
+        super().set(order_idx, channel, track_idx)
+        if self._channel_orders is not None:
+            o, ch = self._validate_coords(order_idx, channel)
+            self._ensure_step(ch, o)
+            self._channel_orders[ch].steps[o].pattern = self._rows[o][ch]
+
+    def set_transpose(self, order_idx: int, channel: int, semitones: int) -> None:
+        if self._channel_orders is not None:
+            validate_int(semitones, min_value=-16, max_value=14, name="semitones")
+        super().set_transpose(order_idx, channel, semitones)
+        if self._channel_orders is not None:
+            o, ch = self._validate_coords(order_idx, channel)
+            self._ensure_step(ch, o)
+            self._channel_orders[ch].steps[o].transpose = int(semitones)
+            self._sync_channel_transposes(ch)
+
+    def append_order(
+        self,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> int:
+        if self._channel_orders is not None and transposes is not None:
+            if len(transposes) != self._n_channels:
+                raise ValueError(f"Expected {self._n_channels} transpose values, got {len(transposes)}.")
+            for v in transposes:
+                validate_int(v, min_value=-16, max_value=14, name="semitones")
+        prev_len = len(self._rows)
+        new_idx = super().append_order(row, transposes=transposes)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                for k in range(len(ol.steps), prev_len):
+                    ol.steps.append(GoatOrderStep(pattern=self._rows[k][ch], repeat=1, transpose=None))
+                tr_val = None if transposes is None else int(transposes[ch])
+                ol.steps.append(GoatOrderStep(pattern=self._rows[new_idx][ch], repeat=1, transpose=tr_val))
+                self._sync_channel_transposes(ch)
+        return new_idx
+
+    def insert_order(
+        self,
+        order_idx: int,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> None:
+        if self._channel_orders is not None and transposes is not None:
+            if len(transposes) != self._n_channels:
+                raise ValueError(f"Expected {self._n_channels} transpose values, got {len(transposes)}.")
+            for v in transposes:
+                validate_int(v, min_value=-16, max_value=14, name="semitones")
+        prev_len = len(self._rows)
+        super().insert_order(order_idx, row, transposes=transposes)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                was_halt = ol.loop_step >= len(ol.steps)
+                for k in range(len(ol.steps), prev_len):
+                    row_src = k if k < order_idx else k + 1
+                    ol.steps.append(GoatOrderStep(pattern=self._rows[row_src][ch], repeat=1, transpose=None))
+                tr_val = None if transposes is None else int(transposes[ch])
+                ol.steps.insert(order_idx, GoatOrderStep(pattern=self._rows[order_idx][ch], repeat=1, transpose=tr_val))
+                if was_halt:
+                    ol.loop_step = len(ol.steps)
+                elif ol.loop_step >= order_idx:
+                    ol.loop_step += 1
+                self._sync_channel_transposes(ch)
+
+    def remove_order(self, order_idx: int) -> None:
+        super().remove_order(order_idx)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                if order_idx < len(ol.steps):
+                    was_halt = ol.loop_step >= len(ol.steps)
+                    ol.steps.pop(order_idx)
+                    if was_halt:
+                        ol.loop_step = len(ol.steps)
+                    elif ol.loop_step > order_idx:
+                        ol.loop_step -= 1
+                    elif ol.loop_step >= len(ol.steps):
+                        ol.loop_step = len(ol.steps)
+                    ol.loop_prefix_skip = 0
+                self._sync_channel_transposes(ch)
+
+
 def build_subsong_orders(
     channel_orders: list[GoatOrderList],
     *,
     n_channels: int,
 ) -> tuple[OrderMatrix, int]:
-    """Project per-channel :class:`GoatOrderList` entries into a rectangular :class:`OrderMatrix`."""
+    """Project per-channel :class:`GoatOrderList` entries into a synchronized :class:`OrderMatrix`."""
     n_orders = max((len(ol.steps) for ol in channel_orders), default=1)
     n_orders = max(1, n_orders)
     per_ch_pats: list[list[int]] = []
@@ -574,7 +810,8 @@ def build_subsong_orders(
     restart = 0
     if channel_orders and channel_orders[0].loop_step < len(channel_orders[0].steps):
         restart = channel_orders[0].loop_step
-    matrix = OrderMatrix(
+    matrix = _GoatOrderMatrix(
+        channel_orders,
         n_channels,
         rows,
         transposes=tr_rows,
@@ -598,7 +835,8 @@ def load_goattracker_into(song: GoatTrackerSong, data: bytes) -> None:
         and parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
         and parsed.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
     ):
-        init_speed = parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad
+        ad_val = parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad
+        init_speed = (ad_val - 1 if ad_val >= 3 else ad_val) + 1
 
     subsongs: list[Subsong] = []
     for sub_idx, ch_orders in enumerate(parsed.order_lists):

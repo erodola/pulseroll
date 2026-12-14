@@ -379,7 +379,7 @@ def _read_sequence_entry(
                 sub = r.read_i32le()
             else:
                 _need(2)
-                sub = r.read_u16le()
+                sub = r.read_i16le()
             data.append(val)
             subdata.append(sub)
     elif PROP_FM_OPSEQ_START <= prop_id <= PROP_FM_OPSEQ_END:
@@ -415,13 +415,13 @@ def _read_sequence_entry(
                 _need(4)
                 r.skip(4)
     elif prop_id in (PROP_FM_PAN, PROP_ADPCM_PAN):
-        if prop_id == PROP_FM_PAN and seq_len == 0:
-            raise FormatError("FM pan sequence cannot have length 0.")
+        if seq_len == 0:
+            raise FormatError(f"Pan sequence (INSTPROP 0x{prop_id:02X}) cannot have length 0.")
         for _ in range(seq_len):
             _need(2)
             val = r.read_u16le()
-            if prop_id == PROP_FM_PAN and val > 3:
-                raise FormatError(f"Invalid FM pan value {val} (expected 0..3).")
+            if val > 3:
+                raise FormatError(f"Invalid pan value {val} in INSTPROP 0x{prop_id:02X} (expected 0..3).")
             data.append(val)
     else:  # PROP_ADPCM_ARPEGGIO, PROP_ADPCM_PITCH
         for _ in range(seq_len):
@@ -1078,8 +1078,9 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
             raise FormatError(
                 f"Subsong {s_idx} references out-of-range groove {sub.groove_idx} (only {len(grooves)} groove(s))."
             )
-        sub.highlight_a = hl_a_clamped
-        sub.highlight_b = hl_b_clamped
+        sub._sub_highlight_a = hl_a_clamped
+        sub._sub_highlight_b = hl_b_clamped
+        sub._owner = song
 
     song.title = title
     song.author = author
@@ -1126,14 +1127,16 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
         raise FormatError(f"Expected list for BTMSequence.data in INSTPROP 0x{prop_id:02X}.")
     if len(seq.data) > 0xFFFF:
         raise FormatError(f"INSTPROP 0x{prop_id:02X} sequence length {len(seq.data)} exceeds 65535.")
-    if prop_id == PROP_FM_PAN and len(seq.data) == 0:
-        raise FormatError("FM pan sequence cannot be empty.")
+    if prop_id in (PROP_FM_PAN, PROP_ADPCM_PAN) and len(seq.data) == 0:
+        raise FormatError(f"Pan sequence (INSTPROP 0x{prop_id:02X}) cannot be empty.")
 
     body = BinaryWriter()
     body.write_u16le(len(seq.data))
     has_subdata = prop_id in (PROP_SSG_WAVEFORM, PROP_SSG_ENVELOPE)
     if has_subdata:
-        sub_list = seq.subdata if seq.subdata is not None else [0] * len(seq.data)
+        if seq.subdata is None:
+            raise FormatError(f"INSTPROP 0x{prop_id:02X} requires non-None subdata matching data length.")
+        sub_list = seq.subdata
         if not isinstance(sub_list, list) or len(sub_list) != len(seq.data):
             raise FormatError(f"INSTPROP 0x{prop_id:02X} subdata length must match data length.")
         for v, s in zip(seq.data, sub_list):
@@ -1150,8 +1153,8 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
                 iv = validate_int(v, min_value=0, max_value=0xFFFF, name="seq.data[]")
             except (TypeError, ValueError) as exc:
                 raise FormatError(str(exc)) from exc
-            if prop_id == PROP_FM_PAN and iv > 3:
-                raise FormatError(f"FM pan sequence value {iv} exceeds 3.")
+            if prop_id in (PROP_FM_PAN, PROP_ADPCM_PAN) and iv > 3:
+                raise FormatError(f"Pan sequence (INSTPROP 0x{prop_id:02X}) value {iv} exceeds 3.")
             body.write_u16le(iv)
 
     if not isinstance(seq.loops, list):
@@ -1180,6 +1183,11 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
         raise FormatError(str(exc)) from exc
     if rel_type in (2, 3) and prop_id not in (PROP_SSG_ENVELOPE, PROP_ADPCM_ENVELOPE):
         raise FormatError(f"Unsupported release type {rel_type} for INSTPROP 0x{prop_id:02X}.")
+    if rel_type != 0 and rel_pos >= len(seq.data):
+        raise FormatError(
+            f"INSTPROP 0x{prop_id:02X} release_pos ({rel_pos}) must be < len(data) ({len(seq.data)}) "
+            f"when release_type={rel_type}."
+        )
     body.write_u8(rel_type)
     if rel_type != 0:
         body.write_u16le(rel_pos)
@@ -1461,6 +1469,11 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
             raise FormatError(f"Unsupported BambooTracker INSTPROP sequence property ID 0x{pid:02X}.")
         if not isinstance(seq, BTMSequence):
             raise FormatError(f"Expected BTMSequence at sequences[{key!r}].")
+        if seq.prop_id != pid or seq.index != sidx:
+            raise FormatError(
+                f"BTMSequence key (0x{pid:02X}, {sidx}) mismatches sequence fields "
+                f"(prop_id=0x{seq.prop_id:02X}, index={seq.index})."
+            )
         seqs_by_prop.setdefault(pid, []).append((sidx, seq))
 
     # Emit sequence subsections in canonical BambooTracker order, inserting ADPCM samples at 0x40
@@ -1492,7 +1505,14 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
                         re = validate_int(smp.repeat_end, min_value=0, max_value=0xFFFF, name="repeat_end")
                     except (TypeError, ValueError) as exc:
                         raise FormatError(str(exc)) from exc
-                    raw_s = smp.raw_adpcm_bytes()
+                    try:
+                        raw_s = smp.raw_adpcm_bytes()
+                    except (TypeError, ValueError, AttributeError, AssertionError) as exc:
+                        raise FormatError(f"Invalid ADPCM sample {smp.index} payload: {exc}") from exc
+                    if not isinstance(raw_s, bytes):
+                        raise FormatError(
+                            f"Expected bytes for ADPCM sample {smp.index} payload, got {type(raw_s).__name__}."
+                        )
                     if len(raw_s) > _MAX_SAMPLE_BYTES:
                         raise FormatError(
                             f"ADPCM sample {smp.index} ({len(raw_s)} bytes) exceeds {_MAX_SAMPLE_BYTES}-byte limit."
@@ -1519,6 +1539,8 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
         prop_w.write_u8(pid)
         prop_w.write_u8(len(entries))
         for sidx, seq in entries:
+            if pid in (PROP_SSG_WAVEFORM, PROP_SSG_ENVELOPE) and seq.subdata is None:
+                raise FormatError(f"INSTPROP 0x{pid:02X} sequence {sidx} requires non-None subdata.")
             try:
                 seq_copy = BTMSequence(
                     prop_id=pid,
@@ -1696,10 +1718,17 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
                     for col_i, fx in enumerate(cell.effects):
                         if fx is None:
                             continue
+                        if col_i >= fx_cols:
+                            raise FormatError(
+                                f"Cell at ({s_idx}, {ch}, {pid_v}, {row_idx}) has effect in column {col_i} "
+                                f"beyond subsong.effect_columns[{ch}]={fx_cols}."
+                            )
                         if not isinstance(fx, Effect):
                             raise FormatError(f"Expected Effect at column {col_i}, got {type(fx).__name__}.")
-                        if len(fx.code) != 2 or not fx.code.isascii():
-                            raise FormatError(f"BambooTracker effect code must be 2 ASCII chars, got {fx.code!r}.")
+                        if not isinstance(fx.code, str) or len(fx.code) != 2 or not all(0x21 <= ord(c) <= 0x7E for c in fx.code):
+                            raise FormatError(
+                                f"BambooTracker effect code must be 2 printable non-space ASCII chars, got {fx.code!r}."
+                            )
                         if fx.code != "--":
                             ev_flag |= 0x0008 << (col_i * 2)
                             step_w.write_bytes(fx.code.upper().encode("ascii"))
