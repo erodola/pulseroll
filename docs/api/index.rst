@@ -10,6 +10,7 @@ Public symbols exported by :mod:`pulseroll`.
    famitracker
    ahx
    dmf
+   vt2
 
 Loading & Probing
 -----------------

@@ -46,7 +46,7 @@ song.remove_unused_instruments()
 
 ## Multi-Subsong & Shared Track Pools
 
-- **Per-channel track banks** (Furnace, FamiTracker, DefleMask): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]`.
+- **Per-channel track banks** (Furnace, FamiTracker, DefleMask, Vortex Tracker II): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]`.
 - **Shared track pools** (AHX, HivelyTracker): All channels and subsongs share `song.track_pool` (`dict[int, Track]`) with immutable empty track `0` and per-position signed semitone transposes (`orders.set_transpose(order_idx, channel, semitones)`).
 
 ```python

@@ -4,6 +4,17 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+Adds full Vortex Tracker II (`.vt2`) AY-3-8910 / YM2149 and TurboSound dual-chip format support (`#33`).
+
+### Added
+- **Vortex Tracker II `.vt2` (`#33`)**:
+  - Plain-text `.vt2` parser, two-stage probe (rejecting generic `.ini` files and binary NUL data), and canonical writer via `VT2Song`, supporting CRLF/LF line endings, UTF-8 and Windows-1251 (`cp1251`) Cyrillic text, `Noise=HEX`/`DEC`, 48-char envelope-as-note rows, `[Info]...[/Info]` blocks, `Colors=`, unknown `[Module]` keys, variable per-pattern lengths (`1..256`), and TurboSound dual-chip (`second_chip`) modules.
+  - Format-native AY synthesis dataclasses (`VT2Sample`, `VT2SampleLine`, `VT2Ornament`), row-level hardware envelope/noise (`get_row_envelope`/`set_row_envelope`, `get_row_noise`/`set_row_noise`) and per-channel envelope/ornament (`get_cell_envelope`/`set_cell_envelope`, `get_cell_ornament`/`set_cell_ornament`) helpers.
+  - Effect decoding (`decode_vt2_effect`, `VT2_EFFECT_NAMES`), dot-notation effect coercion (`"B..3"` -> `Effect("B0", 3)`), and millihertz interrupt-rate timing (`int_freq / 1000.0` Hz, `speed`, `Bxxx`, `PlayOrder` loop marker `L`, and variable pattern lengths).
+  - Recursive nested-`Song` diffing in `_diff.py` for TurboSound `second_chip`, Sphinx API reference (`docs/api/vt2.rst`), non-circular golden `.vt2` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and 13-module real-world Vortex Tracker II corpus verification.
+
 ## [0.4.1] - 2026-12-13
 
 Post-release audit hardening release addressing DefleMask codec edge cases, core PCM/probe parity, and documentation (`#40`, `#41`, `#42`).

@@ -1,0 +1,43 @@
+[Module]
+VortexTrackerII=1
+Version=3.6
+Title=Turbo Chip 1
+Author=Tester
+NoteTable=1
+ChipFreq=1750000
+IntFreq=50000
+Speed=3
+Noise=HEX
+PlayOrder=L0
+
+[Ornament1]
+L0
+
+[Sample1]
+T.. +000_ +00_ F_ L
+
+[Pattern0]
+....|..|C-4 1..F ....|--- .... ....|--- .... ....
+....|..|--- .... ....|--- .... ....|--- .... ....
+
+[Module]
+VortexTrackerII=1
+Version=3.6
+Title=Turbo Chip 2
+Author=Tester
+NoteTable=1
+ChipFreq=1750000
+IntFreq=50000
+Speed=3
+Noise=HEX
+PlayOrder=L0
+
+[Ornament1]
+L0,12
+
+[Sample1]
+T.E +000_ +00_ F_ L
+
+[Pattern0]
+C-2|0A|G-4 181E ....|--- .... ....|--- .... ....
+....|..|--- .... ....|--- .... ....|--- .... ....

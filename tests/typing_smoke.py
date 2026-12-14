@@ -64,6 +64,10 @@ from pulseroll import (
     Track,
     TruncatedDataError,
     UnsupportedFormatError,
+    VT2Ornament,
+    VT2Sample,
+    VT2SampleLine,
+    VT2Song,
     Wavetable,
 )
 
@@ -139,6 +143,13 @@ def check_core_types() -> None:
     dmf.set_note(0, 0, 0, "C-4", instrument=0, volume=127, effect="0424")
     assert_type(dmf.to_bytes(), bytes)
     assert_type(dmf.copy(), DMFSong)
+
+    vt2 = assert_type(VT2Song(n_rows=8), VT2Song)
+    vt2.ornaments = [assert_type(VT2Ornament(index=1, values=[0, 3, 7]), VT2Ornament)]
+    vt2.instruments = [assert_type(VT2Sample(index=1, lines=[VT2SampleLine(tone=True, volume=15)]), VT2Sample)]
+    vt2.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="B..3")
+    assert_type(vt2.to_bytes(), bytes)
+    assert_type(vt2.copy(), VT2Song)
 
     _ = (
         CellView,

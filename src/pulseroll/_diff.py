@@ -161,6 +161,13 @@ class _DiffCollector:
             for key in list(a) + [k for k in b if k not in a]:
                 self.compare_value(section, index, f"{field}[{key!r}]", a.get(key, _MISSING), b.get(key, _MISSING))
             return
+        if type(a) is type(b) and hasattr(a, "subsongs") and hasattr(a, "FORMAT_NAME"):
+            from .song import Song
+
+            if isinstance(a, Song) and isinstance(b, Song):
+                for nested in diff_songs(a, b, buffers=self.buffers):
+                    self.add(f"{field}.{nested.section}", nested.index, nested.field, nested.a, nested.b)
+                return
         if type(a) is type(b) and not isinstance(a, (int, float, str, bool, type(None), type)):
             fa = _public_fields(a)
             fb = _public_fields(b)

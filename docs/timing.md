@@ -80,3 +80,11 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `0Fxx` (`xx >= 1`): Updates speed slot 1 to `xx * (time_base + 1)`.
   - `0Bxx`: Jumps to order `xx`.
   - `0Dxx`: Breaks to row `xx` of the next order.
+
+### Vortex Tracker II (`.vt2`)
+
+- **Clock & interrupt rate**: Playback runs at `int_freq / 1000.0` Hz (`int_freq` in millihertz, defaulting to `50000` -> `50.0` Hz, commonly `48828` -> `48.828` Hz on ZX Spectrum 128K). Initial speed is `speed` (`1..255` ticks per row).
+- **Variable pattern lengths & loop order**: Each `[PatternN]` may have its own row count (`1..256`), and `PlayOrder` marks the loop restart position via `L` (`restart_order`).
+- **Effects**:
+  - `Bxxx` (`param >= 1`): Updates playback speed to `param` ticks per row.
+  - TurboSound dual-chip modules expose timing independently on `song` and `song.second_chip`.
