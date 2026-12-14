@@ -342,3 +342,154 @@ def test_a2m_save_time_validation_parity_and_instance_reuse() -> None:
     entry = A2MFMRegEntry(fm_data=A2MFMOPLData(waveform_car=3), freq_slide=-5, panning=1, duration=2)
     tab = A2MFMRegTable(length=1, entries=[entry])
     assert not tab.is_empty()
+
+
+def test_a2m_v091_codec_compression_serializer_and_timing_fixes() -> None:
+    from pulseroll.formats.a2m.codec import _parse_a2m_songdata
+    from pulseroll.formats.a2m.compression import _lzh_make_decode_table
+
+    # 1. LZH Huffman table rejects all-zero and 2^16-wrapping over-subscribed tables
+    left = [0] * 1021
+    right = [0] * 1021
+    with pytest.raises(FormatError):
+        _lzh_make_decode_table(19, [0] * 19, 8, left, right)
+    oversub = [1, 1, 2, 2, 2, 2] + [0] * 13  # Kraft sum = 2 * 2^15 + 4 * 2^14 = 0x20000
+    with pytest.raises(FormatError):
+        _lzh_make_decode_table(19, oversub, 8, left, right)
+
+    # 2. v10-v14 truncated songdata raises TruncatedDataError instead of silent zero-padding
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(14, bytes(1_124_517))
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(11, bytes(1_124_538))
+
+    # 3. v1-v4 legacy ADSR operator migration follows pattern_order and ignores F5 after D00
+    sd4 = bytearray(11717)
+    sd4[11586:11586 + 128] = bytes([0x80] * 128)
+    sd4[11586] = 1  # order 0 -> pattern 1
+    sd4[11587] = 0  # order 1 -> pattern 0
+    sd4[11714] = 50
+    sd4[11715] = 6
+    pat4 = bytearray(16 * 64 * 9 * 4)
+    # Pattern 1 row 0 ch 0: F5 (select carrier ADSR); row 1 ch 0: D00; row 2 ch 0: F6 (dead code after break!)
+    p1_off = 1 * 64 * 9 * 4
+    pat4[p1_off : p1_off + 4] = bytes([0, 0, 0x0F, 0xF5])
+    pat4[p1_off + 36 : p1_off + 40] = bytes([0, 0, 0x0B, 0x00])
+    pat4[p1_off + 72 : p1_off + 76] = bytes([0, 0, 0x0F, 0xF6])
+    # Pattern 0 row 0 ch 0: 0x0F/0xA7 (Attack Rate 7 -> must become Z67 Carrier!)
+    pat4[0:4] = bytes([37, 1, 0x0F, 0xA7])
+    lens4 = [len(sd4), len(pat4), 0, 0, 0]
+    crc4 = compute_a2m_crc32([bytes(sd4), bytes(pat4)], lens4)
+    raw_v4 = b"_A2module_" + struct.pack("<IBB5H", crc4, 4, 2, *lens4) + bytes(sd4) + bytes(pat4)
+    loaded_v4 = load_song_from_bytes(raw_v4, filename="adsr_order.a2m")
+    assert isinstance(loaded_v4, A2MSong)
+    assert loaded_v4.get_cell(1, 0, 0).effects == (Effect("Z", 0x67),)
+
+    # 4. Serializer validation parity for corrupted OrderMatrix, Track._sparse, and stale fixed_note_cells
+    def _expect_fe(mutator: Any) -> None:
+        s = A2MSong(n_channels=4, n_rows=8)
+        s.set_note(0, 0, 0, "C-4")
+        mutator(s)
+        with pytest.raises(FormatError):
+            s.to_bytes()
+
+    _expect_fe(lambda s: setattr(s.subsongs[0], "orders", None))
+    _expect_fe(lambda s: setattr(s.subsongs[0].orders, "_rows", None))
+    _expect_fe(lambda s: setattr(s.subsong.tracks[0][0], "_sparse", {True: Cell(note="C-4")}))
+    _expect_fe(lambda s: setattr(s.subsong.tracks[0][0], "_sparse", {999999: Cell(note="C-4")}))
+    _expect_fe(lambda s: setattr(s.subsong.tracks[0][0], "_sparse", {-1: Cell(note="C-4")}))
+    _expect_fe(lambda s: setattr(s.subsong.tracks[0][0], "_sparse", {8: Cell(note="C-4")}))
+    _expect_fe(lambda s: setattr(s.subsong.tracks[0][0], "_sparse", {"bad": Cell(note="C-4")}))
+    _expect_fe(lambda s: (setattr(s.subsong.tracks[0][0], "_sparse", None), setattr(s.subsong.tracks[0][0], "_cells", None)))
+    _expect_fe(lambda s: s.fixed_note_cells.__setitem__(0, {(1, 0)}))  # empty cell
+    _expect_fe(lambda s: (s.set_cell(0, 1, 0, instrument=0), s.fixed_note_cells.__setitem__(0, {(1, 0)})))
+
+    # 5. Timing: col-0-before-col-1 & final speed for &1x, &00/&10 1-tick delay, cross-channel ZCx+Dxx, simultaneous ZD1, 128-order wrap, speed_update
+    s_del = A2MSong(n_channels=2, n_rows=2, tempo=50, speed=6)
+    s_del.set_effect(0, 0, 0, "&12", column=1)
+    s_del.set_effect(0, 0, 1, "F08", column=0)
+    assert next(s_del.iter_playback_rows()).ticks == 24  # 8 + 8*2
+
+    s_d0 = A2MSong(n_channels=1, n_rows=2, tempo=50, speed=6)
+    s_d0.set_effect(0, 0, 0, "&00")
+    s_d0.set_effect(0, 1, 0, "&10")
+    assert [r.ticks for r in s_d0.iter_playback_rows()] == [7, 7]
+
+    # Cross-channel ZC2 on ch 0 + D00 on ch 1 plays all 3 passes (9 rows) before breaking
+    s_lp = A2MSong(n_channels=2, n_rows=4, tempo=50, speed=4)
+    s_lp.set_effect(0, 0, 0, "ZC0")
+    s_lp.set_effect(0, 2, 0, "ZC2")
+    s_lp.set_effect(0, 2, 1, "D00")
+    assert len(list(s_lp.iter_playback_rows())) == 9
+
+    # Simultaneous ZD1 on two channels completes loop and continues to rows 2..3
+    s_zd = A2MSong(n_channels=2, n_rows=4, tempo=50, speed=4)
+    s_zd.set_effect(0, 0, 0, "ZD0")
+    s_zd.set_effect(0, 1, 0, "ZD1")
+    s_zd.set_effect(0, 0, 1, "ZD0")
+    s_zd.set_effect(0, 1, 1, "ZD1")
+    assert [(r.order_idx, r.row) for r in s_zd.iter_playback_rows()] == [
+        (0, 0), (0, 1), (0, 0), (0, 1), (0, 2), (0, 3)
+    ]
+
+    # 128-order song wraparound stops cleanly instead of replaying order 0 at D04
+    s128 = A2MSong(n_channels=1, n_rows=8, tempo=50, speed=4)
+    for o in range(1, 128):
+        s128.append_order_pattern(1 if o < 127 else 2)
+    s128.set_effect(0, 0, 0, "D00")
+    s128.set_effect(1, 0, 0, "D00")
+    s128.set_effect(127, 0, 0, "D04")
+    assert len(list(s128.iter_playback_rows())) == 128
+
+    # speed_update resets tempo/speed when looping back to (first_order, row=0)
+    s_su = A2MSong(n_channels=1, n_rows=4, tempo=50, speed=6, common_flag=0x01)
+    s_su.set_effect(0, 0, 0, "ZC0")
+    s_su.set_effect(0, 1, 0, "F0A")
+    s_su.set_effect(0, 2, 0, "ZC1")
+    assert [r.ticks for r in s_su.iter_playback_rows()] == [6, 10, 10, 6, 10, 10, 10]
+
+
+def test_a2m_v091_4op_instruments_global_effects_and_fmdata_eq() -> None:
+    # 1. 4-op instrument pairs in get_used_instruments() and remove_unused_instruments()
+    s = A2MSong(n_channels=6, n_rows=8)
+    s.instruments = [
+        A2MInstrument(name="Unused"),
+        A2MInstrument(name="4Op-A", fm_data=A2MFMOPLData(ksl_vol_car=10)),
+        A2MInstrument(name="4Op-B", fm_data=A2MFMOPLData(ksl_vol_car=20)),
+        A2MInstrument(name="TrailingUnused"),
+    ]
+    s.ins_4op_flags = bytes([1, 2]) + bytes(127)  # 1-based pair (2, 3) -> 0-based (1, 2)
+    s.set_note(0, 0, 0, "C-4", instrument=1)
+    assert s.get_used_instruments() == [1, 2]
+    assert s.view().n_used_instruments == 2
+    remap = s.remove_unused_instruments()
+    assert remap == {1: 0, 2: 1}
+    assert [ins.name for ins in s.instruments] == ["4Op-A", "4Op-B"]
+    assert s.get_cell(0, 0, 0).instrument == 0
+    assert s.ins_4op_flags[0] == 1 and s.ins_4op_flags[1] == 1  # remapped to 1-based pair (1, 2)
+
+    # 2. _is_global_effect protects ZCx/ZDx and &0x/&1x
+    s_gl = load_song(FIXTURES_DIR / "a2m_v14_opl3_macros.a2m")
+    assert isinstance(s_gl, A2MSong)
+    dur_before = s_gl.get_duration()
+    s_gl.clear_channel_notes(0, preserve_global_effects=True)
+    assert s_gl.get_duration() == pytest.approx(dur_before)
+    with pytest.raises(ValueError, match="global effect"):
+        s_gl.set_effect(0, 0, 0, "A10", column=1, if_occupied="replace")
+
+    # 3. A2MFMOPLData.__eq__ never crashes on mutated out-of-range attributes; to_bytes rejects bool
+    f1 = A2MFMOPLData(ksl_vol_car=10)
+    f2 = A2MFMOPLData(ksl_vol_car=10)
+    f2.ksl_vol_car = 300
+    assert (f1 == f2) is False
+    f2.ksl_vol_car = True
+    with pytest.raises(TypeError):
+        f2.to_bytes()
+
+    # 4. set_cell / clear_cell do not raise post-mutation ValueError when track.n_rows > subsong.n_rows
+    s_sh = A2MSong(n_channels=2, n_rows=16)
+    s_sh.set_note(0, 10, 0, "C-4")
+    s_sh.set_fixed_note(0, 10, 0, True)
+    s_sh.subsong.n_rows = 8  # shrink subsong without resizing track
+    s_sh.clear_cell(0, 10, 0)
+    assert s_sh.fixed_note_cells == {}

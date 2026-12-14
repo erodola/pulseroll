@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-14
+
+Post-release audit hardening release addressing AdLib Tracker II (`.a2m`) LZH Huffman validation, legacy ADSR migration, songdata truncation bounds, serializer validation parity, playback timing, 4-op instrument cleanup, global effects, and `A2MFMOPLData` equality (`#62`, `#63`).
+
+### Fixed
+- **AdLib Tracker II `.a2m` compression, parser, serializer & timing (`#62`)**:
+  - Rejected all-zero and 16-bit-wrapping over-subscribed Huffman code-length distributions in `_lzh_make_decode_table()` by checking exact `start[17] == 0x10000`.
+  - Migrated legacy v1–v4 ADSR operator switches (`F5`/`F6`) in playback order across `pattern_order` with per-pattern `Bxx`/`Dxx` break tracking (matching AT2 `replace_old_adsr`).
+  - Enforced exact per-version minimum decompressed songdata sizes (`v9`–`v14`) in `_parse_a2m_songdata()` so truncated v10–v14 songdata raises `TruncatedDataError`.
+  - Hardened `serialize_a2m()` to validate `OrderMatrix` before reading `n_channels`/`n_orders`, validate every row index from `Track.iter_nonempty()` (catching `AssertionError` and rejecting `bool`/negative/out-of-range row keys), and reject invalid `fixed_note_cells` entries pointing to empty/note-less cells with `FormatError`.
+  - Refined `A2MSong.iter_playback_rows()`: process effect column 0 across all channels before column 1, compute `&1x` row delay against final row `speed`, apply 1 extra delay tick for `&00`/`&10`, fix cross-channel `no_loop` and simultaneous `ZCx`/`ZDx` loop countdowns, set `looped_back=True` on 128-order wraparound, and apply `speed_update` (`common_flag & 0x01`) tempo/speed resets at `(first_order, row=0)`.
+- **`A2MSong` `Song`-contract parity, 4-op pairs, global effects & `A2MFMOPLData` (`#63`)**:
+  - Overrode `A2MSong.get_used_instruments()` and `remove_unused_instruments()` to retain active 4-op partner instruments declared in `ins_4op_flags`, preserve pair adjacency, and remap `ins_4op_flags` to new 1-based indices.
+  - Overrode `A2MSong._is_global_effect()` to protect `ZCx`/`ZDx` (pattern loop) and `&0x`/`&1x` (pattern delay) alongside `B`/`D`/`E`/`F`.
+  - Fixed `A2MFMOPLData.__eq__()` to compare attributes directly without crashing `==` or `Song.diff()` on mutated out-of-range registers, and rejected `bool` in `A2MFMOPLData.to_bytes()`.
+  - Fixed `A2MSong.set_cell()` and `clear_cell()` to discard `fixed_note_cells` directly without raising post-mutation `ValueError` when `track.n_rows > subsong.n_rows`.
+
 ## [0.9.0] - 2026-12-14
 
 Adds full AdLib Tracker II (`.a2m` v1–v14) DOS OPL2/OPL3 format support (`#37`).

@@ -191,8 +191,13 @@ def _parse_a2m_header(data: bytes) -> tuple[int, int, int, list[int], list[bytes
     return ffver, npatt, stored_crc, header_lens, active_blocks, pos
 
 
-def _convert_v1_4_effect(def_b: int, val_b: int, adsr_carrier: list[bool], ch: int) -> tuple[int, int]:
-    """Migrate legacy v1–v4 effect bytes to modern AdLib Tracker II effect numbering."""
+def _convert_v1_4_effect(def_b: int, val_b: int) -> tuple[int, int]:
+    """Migrate legacy v1–v4 effect bytes to modern AdLib Tracker II effect numbering.
+
+    Returns ``(-1, 1)`` for legacy ``F5`` (switch ADSR to carrier) and ``(-1, 0)``
+    for legacy ``F6`` (switch ADSR to modulator); ADSR operator selection is
+    resolved in playback order via :func:`_resolve_v1_4_adsr`.
+    """
     simple = {
         0x00: 0,   # Arpeggio
         0x01: 1,   # FSlideUp
@@ -240,14 +245,14 @@ def _convert_v1_4_effect(def_b: int, val_b: int, adsr_carrier: list[bool], ch: i
             return 20, lo
         if hi == 0x09:  # RetrigNote -> Lxx
             return 21, min(255, lo + 1)
-        if hi == 0x0A:  # Attack rate -> Z2x / Z6x
-            return 35, ((0x60 if adsr_carrier[ch] else 0x20) | lo)
-        if hi == 0x0B:  # Decay rate -> Z3x / Z7x
-            return 35, ((0x70 if adsr_carrier[ch] else 0x30) | lo)
-        if hi == 0x0C:  # Sustain level -> Z4x / Z8x
-            return 35, ((0x80 if adsr_carrier[ch] else 0x40) | lo)
-        if hi == 0x0D:  # Release rate -> Z5x / Z9x
-            return 35, ((0x90 if adsr_carrier[ch] else 0x50) | lo)
+        if hi == 0x0A:  # Attack rate -> initially Z2x (upgraded to Z6x if carrier active)
+            return 35, (0x20 | lo)
+        if hi == 0x0B:  # Decay rate -> initially Z3x
+            return 35, (0x30 | lo)
+        if hi == 0x0C:  # Sustain level -> initially Z4x
+            return 35, (0x40 | lo)
+        if hi == 0x0D:  # Release rate -> initially Z5x
+            return 35, (0x50 | lo)
         if hi == 0x0E:  # Feedback -> ZAx
             return 35, (0xA0 | lo)
         if hi == 0x0F:  # ExtendedCmd2 -> ZFx
@@ -262,11 +267,9 @@ def _convert_v1_4_effect(def_b: int, val_b: int, adsr_carrier: list[bool], ch: i
                 9: 8,  # VSlide_def
             }
             if lo == 5:
-                adsr_carrier[ch] = True
-                return 0, 0
+                return -1, 1  # carrier ADSR toggle sentinel
             if lo == 6:
-                adsr_carrier[ch] = False
-                return 0, 0
+                return -1, 0  # modulator ADSR toggle sentinel
             if lo in sub_map:
                 return 35, (0xF0 | sub_map[lo])
             return 0, 0
@@ -292,6 +295,8 @@ def _encode_a2m_note(note: object, *, fixed: bool = False) -> int:
     if not isinstance(note, str):
         raise FormatError(f"Expected str for A2M note, got {type(note).__name__}.")
     if note == "":
+        if fixed:
+            raise FormatError("A2M fixed-note flag cannot be set on an empty note.")
         return 0
     if note == "off":
         if fixed:
@@ -375,7 +380,15 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
         }
 
     # v9..v14
-    min_expected = _NEW_SONGDATA_V9_SIZE
+    min_sizes = {
+        9: _NEW_SONGDATA_V9_SIZE,
+        10: _NEW_SONGDATA_V10_SIZE,
+        11: _NEW_SONGDATA_V11_SIZE,
+        12: _NEW_SONGDATA_V12_SIZE,
+        13: _NEW_SONGDATA_V12_SIZE,
+        14: _NEW_SONGDATA_V14_SIZE,
+    }
+    min_expected = min_sizes[ffver]
     if len(unpacked) < min_expected:
         raise TruncatedDataError(
             f"Decompressed A2M v{ffver} songdata ({len(unpacked)} bytes) is shorter than minimum {min_expected} bytes."
@@ -538,12 +551,16 @@ def _parse_a2m_patterns(
     n_channels: int,
     patt_len: int,
     pat_blocks: list[bytes],
+    *,
+    raw_orders: list[int] | None = None,
 ) -> tuple[list[dict[int, Track]], dict[int, set[tuple[int, int]]]]:
     tracks: list[dict[int, Track]] = [{} for _ in range(n_channels)]
     fixed_notes: dict[int, set[tuple[int, int]]] = {}
 
     if ffver <= 4:
-        adsr_carrier = [False] * 9
+        # First pass: unpack raw v1-v4 pattern events with ADSR toggle sentinels (-1, 0|1)
+        # raw_pats[pat_idx][(r, ch)] = (note_s, is_fixed, ins_val, m_def, m_val)
+        raw_pats: dict[int, dict[tuple[int, int], tuple[str, bool, int | None, int, int]]] = {}
         for blk_i, comp in enumerate(pat_blocks):
             raw = _depack_block(ffver, comp, _V1_4_PAT_BLOCK_SIZE)
             if len(raw) < _V1_4_PAT_BLOCK_SIZE:
@@ -552,26 +569,61 @@ def _parse_a2m_patterns(
                 pat_idx = blk_i * 16 + p_off
                 if pat_idx >= npatt:
                     break
-                per_ch: list[dict[int, Cell]] = [{} for _ in range(n_channels)]
+                ev_map: dict[tuple[int, int], tuple[str, bool, int | None, int, int]] = {}
                 pat_base = p_off * 64 * 9 * 4
                 for r in range(64):
                     row_base = pat_base + r * 9 * 4
                     for ch in range(9):
                         off = row_base + ch * 4
                         note_b, ins_b, def_b, val_b = raw[off], raw[off + 1], raw[off + 2], raw[off + 3]
+                        if not (note_b or ins_b or def_b or val_b):
+                            continue
                         note_s, is_fixed = _decode_a2m_note(note_b)
                         ins_val = (ins_b - 1) if (1 <= ins_b <= A2M_MAX_INSTRUMENTS) else None
-                        m_def, m_val = _convert_v1_4_effect(def_b, val_b, adsr_carrier, ch)
-                        fx0 = _decode_effect_pair(m_def, m_val)
-                        fxs: tuple[Effect | None, ...] = (fx0,) if fx0 is not None else ()
-                        cell = Cell(note=note_s, instrument=ins_val, effects=fxs)
-                        if not cell.is_empty():
-                            per_ch[ch][r] = cell
-                            if is_fixed and note_s and note_s != "off":
-                                fixed_notes.setdefault(pat_idx, set()).add((r, ch))
-                for ch in range(n_channels):
-                    if per_ch[ch]:
-                        tracks[ch][pat_idx] = Track._from_cells(patt_len, per_ch[ch])
+                        m_def, m_val = _convert_v1_4_effect(def_b, val_b)
+                        ev_map[(r, ch)] = (note_s, is_fixed, ins_val, m_def, m_val)
+                raw_pats[pat_idx] = ev_map
+
+        # Second pass: resolve ADSR carrier/modulator switches in playback order (AT2 replace_old_adsr)
+        adsr_carrier = [False] * 9
+        rewritten_pats: set[int] = set()
+        order_seq = [e for e in (raw_orders or []) if e < 0x80 and e in raw_pats]
+        for pat_idx in order_seq:
+            ev_map = raw_pats[pat_idx]
+            first_visit = pat_idx not in rewritten_pats
+            rewritten_pats.add(pat_idx)
+            patt_break = 64
+            for r in range(64):
+                for ch in range(9):
+                    ev = ev_map.get((r, ch))
+                    if ev is None:
+                        continue
+                    note_s, is_fixed, ins_val, m_def, m_val = ev
+                    if m_def in (11, 13) and patt_break == 64:
+                        patt_break = r
+                    if m_def == -1:
+                        if r <= patt_break:
+                            adsr_carrier[ch] = bool(m_val)
+                        ev_map[(r, ch)] = (note_s, is_fixed, ins_val, 0, 0)
+                    elif first_visit and m_def == 35 and (0x20 <= m_val <= 0x5F) and adsr_carrier[ch]:
+                        ev_map[(r, ch)] = (note_s, is_fixed, ins_val, 35, m_val + 0x40)
+
+        # Build sparse tracks (stripping any remaining sentinels in unvisited patterns)
+        for pat_idx, ev_map in raw_pats.items():
+            per_ch: list[dict[int, Cell]] = [{} for _ in range(n_channels)]
+            for (r, ch), (note_s, is_fixed, ins_val, m_def, m_val) in ev_map.items():
+                if m_def == -1:
+                    m_def, m_val = 0, 0
+                fx0 = _decode_effect_pair(m_def, m_val)
+                fxs: tuple[Effect | None, ...] = (fx0,) if fx0 is not None else ()
+                cell = Cell(note=note_s, instrument=ins_val, effects=fxs)
+                if not cell.is_empty():
+                    per_ch[ch][r] = cell
+                    if is_fixed and note_s and note_s != "off":
+                        fixed_notes.setdefault(pat_idx, set()).add((r, ch))
+            for ch in range(n_channels):
+                if per_ch[ch]:
+                    tracks[ch][pat_idx] = Track._from_cells(patt_len, per_ch[ch])
         return tracks, fixed_notes
 
     if ffver <= 8:
@@ -769,7 +821,9 @@ def load_a2m_into(song: A2MSong, data: bytes) -> None:
     assert isinstance(ins_4op_flags, bytes)
     assert isinstance(reserved_data, bytes)
 
-    tracks, fixed_notes = _parse_a2m_patterns(ffver, npatt, n_channels, patt_len, active_blocks[1:])
+    tracks, fixed_notes = _parse_a2m_patterns(
+        ffver, npatt, n_channels, patt_len, active_blocks[1:], raw_orders=raw_orders
+    )
 
     # Trim trailing 0x80 end-of-song padding while keeping at least 1 order
     n_orders = len(raw_orders)
@@ -844,6 +898,8 @@ def serialize_a2m(song: A2MSong) -> bytes:
     sub = song.subsongs[0]
     if not isinstance(sub, Subsong):
         raise FormatError(f"Expected Subsong at subsongs[0], got {type(sub).__name__}.")
+    if not isinstance(sub.orders, OrderMatrix):
+        raise FormatError(f"A2M requires an OrderMatrix, got {type(sub.orders).__name__}.")
     try:
         n_channels = validate_int(sub.n_channels, min_value=1, max_value=A2M_MAX_CHANNELS, name="n_channels")
         patt_len = validate_int(sub.n_rows, min_value=1, max_value=A2M_MAX_ROWS, name="n_rows")
@@ -854,10 +910,10 @@ def serialize_a2m(song: A2MSong) -> bytes:
         flag_4op = validate_int(song.flag_4op, min_value=0, max_value=255, name="flag_4op")
         bpm_rpb = validate_int(song.bpm_rows_per_beat, min_value=0, max_value=255, name="bpm_rows_per_beat")
         bpm_ft = validate_int(song.bpm_tempo_finetune, min_value=-32768, max_value=32767, name="bpm_tempo_finetune")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, AttributeError) as exc:
         raise FormatError(str(exc)) from exc
 
-    if not isinstance(sub.orders, OrderMatrix) or sub.orders.n_channels != n_channels:
+    if sub.orders.n_channels != n_channels:
         raise FormatError(f"A2M requires a {n_channels}-channel OrderMatrix.")
     if not isinstance(sub.tracks, list) or len(sub.tracks) != n_channels:
         raise FormatError(f"A2M requires {n_channels} channel track banks.")
@@ -1031,9 +1087,10 @@ def serialize_a2m(song: A2MSong) -> bytes:
             struct.pack_into(f"<{len(vdata)}b", sd, voff + 6, *vdata)
 
     # Order list (1..128 entries, padded with 0x80)
-    n_orders = sub.n_orders
-    if not (1 <= n_orders <= A2M_MAX_ORDERS):
-        raise FormatError(f"A2M order list length {n_orders} out of range 1..{A2M_MAX_ORDERS}.")
+    try:
+        n_orders = validate_int(sub.n_orders, min_value=1, max_value=A2M_MAX_ORDERS, name="n_orders")
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise FormatError(f"Invalid A2M order matrix: {exc}") from exc
     validated_jumps: dict[int, int] = {}
     for k, target in song.order_jumps.items():
         try:
@@ -1131,11 +1188,17 @@ def serialize_a2m(song: A2MSong) -> bytes:
             if not isinstance(tr, Track):
                 raise FormatError(f"Expected Track at ch {ch} pattern {p_idx}, got {type(tr).__name__}.")
             try:
-                validate_int(tr.n_rows, min_value=0, max_value=patt_len, name="track.n_rows")
+                tr_rows = validate_int(tr.n_rows, min_value=0, max_value=patt_len, name="track.n_rows")
                 nonempty = list(tr.iter_nonempty())
-            except (TypeError, ValueError, AttributeError) as exc:
+            except (TypeError, ValueError, AttributeError, AssertionError) as exc:
                 raise FormatError(f"Corrupted Track at ch {ch} pattern {p_idx}: {exc}") from exc
-            for r_idx, cell in nonempty:
+            for raw_r_idx, cell in nonempty:
+                if tr_rows == 0:
+                    raise FormatError(f"Track at ch {ch} pattern {p_idx} has 0 rows but contains cells.")
+                try:
+                    r_idx = validate_int(raw_r_idx, min_value=0, max_value=tr_rows - 1, name="row")
+                except (TypeError, ValueError) as exc:
+                    raise FormatError(f"Invalid row index {raw_r_idx!r} at pat {p_idx} ch {ch}: {exc}") from exc
                 if not isinstance(cell, Cell):
                     raise FormatError(f"Expected Cell at pat {p_idx} ch {ch} row {r_idx}.")
                 if cell.volume is not None:
@@ -1145,6 +1208,16 @@ def serialize_a2m(song: A2MSong) -> bytes:
                 pat_cells.setdefault(p_idx, {})[(r_idx, ch)] = cell
                 if p_idx > max_used_pat:
                     max_used_pat = p_idx
+
+    # Validate that every fixed_note_cells coordinate points to a real pitch note
+    for fp, fcoords in validated_fixed.items():
+        cells_in_pat = pat_cells.get(fp)
+        for r_i, c_i in fcoords:
+            target_cell = None if cells_in_pat is None else cells_in_pat.get((r_i, c_i))
+            if target_cell is None or not isinstance(target_cell.note, str) or not target_cell.note or target_cell.note == "off":
+                raise FormatError(
+                    f"A2M fixed_note_cells entry (pat={fp}, row={r_i}, ch={c_i}) does not reference a pitch note."
+                )
 
     npatt = max_used_pat + 1
     n_pat_blocks = (npatt - 1) // 8 + 1

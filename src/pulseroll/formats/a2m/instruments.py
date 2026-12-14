@@ -123,17 +123,17 @@ class A2MFMOPLData:
     def to_bytes(self) -> bytes:
         return bytes(
             (
-                self.am_vib_eg_mod,
-                self.am_vib_eg_car,
-                self.ksl_vol_mod,
-                self.ksl_vol_car,
-                self.attck_dec_mod,
-                self.attck_dec_car,
-                self.sustn_rel_mod,
-                self.sustn_rel_car,
-                self.waveform_mod,
-                self.waveform_car,
-                self.feedback_fm,
+                validate_int(self.am_vib_eg_mod, min_value=0, max_value=255, name="am_vib_eg_mod"),
+                validate_int(self.am_vib_eg_car, min_value=0, max_value=255, name="am_vib_eg_car"),
+                validate_int(self.ksl_vol_mod, min_value=0, max_value=255, name="ksl_vol_mod"),
+                validate_int(self.ksl_vol_car, min_value=0, max_value=255, name="ksl_vol_car"),
+                validate_int(self.attck_dec_mod, min_value=0, max_value=255, name="attck_dec_mod"),
+                validate_int(self.attck_dec_car, min_value=0, max_value=255, name="attck_dec_car"),
+                validate_int(self.sustn_rel_mod, min_value=0, max_value=255, name="sustn_rel_mod"),
+                validate_int(self.sustn_rel_car, min_value=0, max_value=255, name="sustn_rel_car"),
+                validate_int(self.waveform_mod, min_value=0, max_value=255, name="waveform_mod"),
+                validate_int(self.waveform_car, min_value=0, max_value=255, name="waveform_car"),
+                validate_int(self.feedback_fm, min_value=0, max_value=255, name="feedback_fm"),
             )
         )
 
@@ -158,7 +158,19 @@ class A2MFMOPLData:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, A2MFMOPLData):
             return NotImplemented
-        return self.to_bytes() == other.to_bytes()
+        return (
+            self.am_vib_eg_mod == other.am_vib_eg_mod
+            and self.am_vib_eg_car == other.am_vib_eg_car
+            and self.ksl_vol_mod == other.ksl_vol_mod
+            and self.ksl_vol_car == other.ksl_vol_car
+            and self.attck_dec_mod == other.attck_dec_mod
+            and self.attck_dec_car == other.attck_dec_car
+            and self.sustn_rel_mod == other.sustn_rel_mod
+            and self.sustn_rel_car == other.sustn_rel_car
+            and self.waveform_mod == other.waveform_mod
+            and self.waveform_car == other.waveform_car
+            and self.feedback_fm == other.feedback_fm
+        )
 
     def __repr__(self) -> str:
         return (
