@@ -14,6 +14,7 @@ Public symbols exported by :mod:`pulseroll`.
    goattracker
    bambootracker
    rad
+   a2m
 
 Loading & Probing
 -----------------

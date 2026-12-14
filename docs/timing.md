@@ -121,3 +121,17 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - Order entries with bit 7 set (`order_jumps[order_idx] = target`) redirect immediately to `target` without consuming ticks.
   - `Fxx` (`01..99` decimal): Updates row speed immediately on the current row.
   - `Dxx` (`00..63` decimal): Breaks to row `xx` of the next order (resolving any jump marker at the next order position).
+
+### AdLib Tracker II (`.a2m`)
+
+- **Clock & IRQ tempo**:
+  - `tempo` (`1..255`) specifies the playback IRQ tick rate directly in Hz (default `50` Hz; `18` maps to the DOS `18.2` Hz PIT rate).
+  - `speed` (`1..255`) specifies ticks per row (default `6`).
+- **Order-list jump markers & dual-column effects**:
+  - Order entries with bit 7 set (`order_jumps[order_idx] = target`) follow jump chains (`0x80 | target`) with circular-jump protection; trailing `0x80` padding jumps back to order `0`.
+  - `Exx` (`01..FF`): Updates IRQ tempo in Hz (`18 -> 18.2` Hz).
+  - `Fxx` (`01..FF`): Updates row speed in ticks per row.
+  - `Bxx`: Jumps to order `xx` (suppressed while a `ZCx`/`ZDx` pattern loop is pending on the same channel/row).
+  - `Dxx`: Breaks to row `min(xx, n_rows - 1)` of the next order.
+  - `ZCx` / `ZDx`: Per-channel pattern loop (`x = 0` marks loop start; `x = 1..F` repeats `x` times).
+  - `&0x` / `&1x`: Pattern delay adding `x` ticks (`&0x`) or `x * speed` ticks (`&1x`) to the current row.

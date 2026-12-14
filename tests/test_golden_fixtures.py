@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from pulseroll import (
+    A2MSong,
     AHXSong,
     BambooTrackerSong,
     DMFSong,
@@ -581,3 +582,38 @@ def test_golden_rad_v10_and_v21_fixtures() -> None:
     assert isinstance(s_bpm, RADSong)
     assert s_bpm.bpm == 200 and s_bpm.get_duration() == pytest.approx(0.4)
     assert s_bpm.to_bytes() == p_bpm.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# AdLib Tracker II (.a2m) golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_a2m_v3_v7_and_v14_fixtures() -> None:
+    p_v3 = _fixture("a2m_v3_lzss_legacy.a2m")
+    pr_v3 = probe_file(p_v3)
+    assert pr_v3.supported and pr_v3.detected_format == "a2m" and pr_v3.metadata["version"] == 3
+    s_v3 = load_song(p_v3)
+    assert isinstance(s_v3, A2MSong)
+    assert s_v3.source_version == 3 and s_v3.n_channels == 9
+    assert s_v3.get_duration() == pytest.approx(16.0 / 60.0)
+    b_v3 = s_v3.to_bytes()
+    r_v3 = load_song_from_bytes(b_v3, filename=p_v3.name)
+    assert s_v3.diff(r_v3) == []
+    assert b_v3 == r_v3.to_bytes()
+
+    p_v7 = _fixture("a2m_v7_lzss_18ch.a2m")
+    s_v7 = load_song(p_v7)
+    assert isinstance(s_v7, A2MSong)
+    assert s_v7.source_version == 7 and s_v7.n_channels == 18
+    assert s_v7.get_duration() == pytest.approx(40.0 / 60.0)
+    assert s_v7.diff(load_song_from_bytes(s_v7.to_bytes(), filename=p_v7.name)) == []
+
+    p_v14 = _fixture("a2m_v14_opl3_macros.a2m")
+    s_v14 = load_song(p_v14)
+    assert isinstance(s_v14, A2MSong)
+    assert s_v14.source_version == 14 and s_v14.n_channels == 20 and s_v14.flag_4op == 3
+    assert s_v14.get_duration() == pytest.approx(0.42)
+    b_v14 = s_v14.to_bytes()
+    assert b_v14 == p_v14.read_bytes()
+    assert s_v14.diff(load_song_from_bytes(b_v14, filename=p_v14.name)) == []

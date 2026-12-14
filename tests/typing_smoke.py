@@ -10,6 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 import pulseroll
 from pulseroll import (
+    A2MArpeggioTable,
+    A2MFMOPLData,
+    A2MFMRegEntry,
+    A2MFMRegTable,
+    A2MInstrument,
+    A2MSong,
+    A2MVibratoTable,
     AHXInstrument,
     AHXSong,
     BTMADPCMSample,
@@ -198,7 +205,17 @@ def check_core_types() -> None:
     assert_type(rad.to_bytes(), bytes)
     assert_type(rad.copy(), RADSong)
 
+    a2m = assert_type(A2MSong(n_channels=18, n_rows=16, tempo=50, speed=6), A2MSong)
+    a2m.instruments = [assert_type(A2MInstrument(name="Lead", fm_data=A2MFMOPLData()), A2MInstrument)]
+    a2m.arpeggio_tables[1] = assert_type(A2MArpeggioTable(length=2, data=[0, 4]), A2MArpeggioTable)
+    a2m.vibrato_tables[1] = assert_type(A2MVibratoTable(length=2, data=[0, 3]), A2MVibratoTable)
+    a2m.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+    assert_type(a2m.to_bytes(), bytes)
+    assert_type(a2m.copy(), A2MSong)
+
     _ = (
+        A2MFMRegEntry,
+        A2MFMRegTable,
         BTMBookmark,
         BTMDrumkitEntry,
         BTMFMLFO,

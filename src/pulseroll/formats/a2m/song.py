@@ -1,0 +1,718 @@
+"""AdLib Tracker II (``.a2m`` v1–v14) DOS OPL2/OPL3 song model."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator, Sequence
+from typing import Any, BinaryIO
+
+from ..._validation import validate_bool, validate_int
+from ...effects import Effect, EffectInfo
+from ...song import UNSET, Song
+from ...timing import TimingSetup
+from ...types import Cell, OrderMatrix, Subsong, Track
+from ...views import CellView, PlaybackRowView
+from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, load_a2m_into, serialize_a2m
+from .effects import A2M_GLOBAL_EFFECTS, a2m_effect_int_from_code, decode_a2m_effect, validate_a2m_effect
+from .instruments import (
+    A2M_CANONICAL_VERSION,
+    A2M_CHANNEL_NAMES,
+    A2M_DEFAULT_CHANNELS,
+    A2M_DEFAULT_PATT_LEN,
+    A2M_DEFAULT_SPEED,
+    A2M_DEFAULT_TEMPO,
+    A2M_MAX_CHANNELS,
+    A2M_MAX_INSTRUMENTS,
+    A2M_MAX_ORDERS,
+    A2M_MAX_PATTERNS,
+    A2M_MAX_ROWS,
+    A2M_PERCUSSION_CHANNEL_NAMES,
+    A2MArpeggioTable,
+    A2MInstrument,
+    A2MVibratoTable,
+)
+
+__all__ = ["A2MSong"]
+
+_HEX_DIGITS = frozenset("0123456789ABCDEFabcdef")
+
+
+class A2MSong(Song):
+    """DOS OPL2/OPL3 AdLib Tracker II (``.a2m``) module supporting versions 1–14.
+
+    Supports 1–20 OPL2/OPL3 channels (including 4-op paired channels and
+    5-voice percussion mode), 1–256 rows per pattern, up to 128 whole-pattern
+    orders with ``0x80 | target`` jump markers, dual effect columns per cell,
+    up to 255 OPL2/OPL3 instruments with FM register macro tables, shared
+    arpeggio and vibrato macro tables, fixed-note flags, and canonical v14
+    LZH-compressed serialization with verified CRC32 checksums.
+    """
+
+    FORMAT_NAME = "a2m"
+    FILE_EXTENSIONS = (".a2m",)
+    MIN_SEMITONE = 12   # C-1
+    MAX_SEMITONE = 108  # C-9
+    ALLOWED_SPECIAL_NOTES = frozenset({"off"})
+    MAX_INSTRUMENTS = A2M_MAX_INSTRUMENTS
+    MIN_VOLUME = None
+    MAX_VOLUME = None
+    EFFECT_CODE_WIDTH = 1
+    ALLOW_MISSING_EFFECT_PARAM = False
+    GLOBAL_EFFECT_CODES = A2M_GLOBAL_EFFECTS
+    IMMUTABLE_SHARED_TRACK_ZERO = False
+    MAX_EFFECT_COLUMNS = 2
+    _DIFF_PROPERTIES = (
+        "tempo",
+        "speed",
+        "macro_speedup",
+        "common_flag",
+        "flag_4op",
+        "bpm_rows_per_beat",
+        "bpm_tempo_finetune",
+    )
+
+    def __init__(
+        self,
+        *,
+        n_channels: int = A2M_DEFAULT_CHANNELS,
+        n_rows: int = A2M_DEFAULT_PATT_LEN,
+        tempo: int = A2M_DEFAULT_TEMPO,
+        speed: int = A2M_DEFAULT_SPEED,
+        macro_speedup: int = 1,
+        common_flag: int = 0,
+        flag_4op: int = 0,
+        title: str = "",
+        author: str = "",
+    ) -> None:
+        nch = validate_int(n_channels, min_value=1, max_value=A2M_MAX_CHANNELS, name="n_channels")
+        nrows = validate_int(n_rows, min_value=1, max_value=A2M_MAX_ROWS, name="n_rows")
+        tmp = validate_int(tempo, min_value=1, max_value=255, name="tempo")
+        spd = validate_int(speed, min_value=1, max_value=255, name="speed")
+        msp = validate_int(macro_speedup, min_value=1, max_value=65535, name="macro_speedup")
+        cflag = validate_int(common_flag, min_value=0, max_value=255, name="common_flag")
+        f4op = validate_int(flag_4op, min_value=0, max_value=255, name="flag_4op")
+        if not isinstance(title, str):
+            raise TypeError(f"Expected str for title, got {type(title).__name__}.")
+        if not isinstance(author, str):
+            raise TypeError(f"Expected str for author, got {type(author).__name__}.")
+
+        super().__init__()
+        self.title = title
+        self.author = author
+        self.system = "DOS OPL2/OPL3 (YM3812/YMF262)"
+        self.tracker = "AdLib Tracker II"
+
+        self._source_version: int = A2M_CANONICAL_VERSION
+        self._tempo: int = tmp
+        self._speed: int = spd
+        self._common_flag: int = cflag
+        self._macro_speedup: int = msp
+        self._flag_4op: int = f4op
+        self._bpm_rows_per_beat: int = 4
+        self._bpm_tempo_finetune: int = 0
+
+        self.instruments: list[A2MInstrument] = []
+        self.arpeggio_tables: dict[int, A2MArpeggioTable] = {}
+        self.vibrato_tables: dict[int, A2MVibratoTable] = {}
+        self.lock_flags: list[int] = [0] * A2M_MAX_CHANNELS
+        self.pattern_names: dict[int, str] = {}
+        self.ins_4op_flags: bytes = bytes(_INS_4OP_FLAGS_SIZE)
+        self.reserved_data: bytes = bytes(_RESERVED_DATA_SIZE)
+        self.order_jumps: dict[int, int] = {}
+        self.fixed_note_cells: dict[int, set[tuple[int, int]]] = {}
+
+        perc = bool(cflag & 0x40)
+        ch_names = list((A2M_PERCUSSION_CHANNEL_NAMES if perc else A2M_CHANNEL_NAMES)[:nch])
+        orders = OrderMatrix(nch, [[0] * nch], max_track_idx=A2M_MAX_PATTERNS - 1)
+        sub = Subsong(
+            nch,
+            n_rows=nrows,
+            name="",
+            orders=orders,
+            shared_track_pool=False,
+            effect_columns=[2] * nch,
+            tick_hz=18.2 if tmp == 18 else float(tmp),
+            speeds=[spd],
+            highlight_a=4,
+            highlight_b=16,
+            channel_names=ch_names,
+            supports_transposes=False,
+            restart_order=0,
+            max_track_idx=A2M_MAX_PATTERNS - 1,
+        )
+        self.subsongs = [sub]
+        self.current_subsong = 0
+
+    def _sync_subsong_timing(self) -> None:
+        if self.subsongs:
+            self.subsongs[0].tick_hz = 18.2 if self._tempo == 18 else float(self._tempo)
+            self.subsongs[0].speeds = [self._speed]
+
+    def _sync_channel_names(self) -> None:
+        if self.subsongs:
+            sub = self.subsongs[0]
+            names = A2M_PERCUSSION_CHANNEL_NAMES if (self._common_flag & 0x40) else A2M_CHANNEL_NAMES
+            sub.channel_names = list(names[: sub.n_channels])
+
+    @property
+    def source_version(self) -> int:
+        """Original ``.a2m`` file format version loaded from disk (``1..14``)."""
+        return self._source_version
+
+    @property
+    def tempo(self) -> int:
+        """Initial IRQ timer tempo in Hz (``1..255``; ``18`` maps to ``18.2`` Hz)."""
+        return self._tempo
+
+    @tempo.setter
+    def tempo(self, value: int) -> None:
+        self._tempo = validate_int(value, min_value=1, max_value=255, name="tempo")
+        self._sync_subsong_timing()
+
+    @property
+    def speed(self) -> int:
+        """Initial ticks per row (``1..255``, synchronized with ``subsong.speeds``)."""
+        return self._speed
+
+    @speed.setter
+    def speed(self, value: int) -> None:
+        self._speed = validate_int(value, min_value=1, max_value=255, name="speed")
+        self._sync_subsong_timing()
+
+    @property
+    def macro_speedup(self) -> int:
+        """FM/arpeggio/vibrato macro timer multiplier (``1..65535``)."""
+        return self._macro_speedup
+
+    @macro_speedup.setter
+    def macro_speedup(self, value: int) -> None:
+        self._macro_speedup = validate_int(value, min_value=1, max_value=65535, name="macro_speedup")
+
+    @property
+    def common_flag(self) -> int:
+        """AdLib Tracker II ``common_flag`` bitmask (``0..255``)."""
+        return self._common_flag
+
+    @common_flag.setter
+    def common_flag(self, value: int) -> None:
+        self._common_flag = validate_int(value, min_value=0, max_value=255, name="common_flag")
+        self._sync_channel_names()
+
+    @property
+    def flag_4op(self) -> int:
+        """OPL3 4-operator channel-pair connection bitmask (``0..255``, low 6 bits active)."""
+        return self._flag_4op
+
+    @flag_4op.setter
+    def flag_4op(self, value: int) -> None:
+        self._flag_4op = validate_int(value, min_value=0, max_value=255, name="flag_4op")
+
+    @property
+    def percussion_mode(self) -> bool:
+        """True if OPL3 rhythm/percussion mode (bit 6 of :attr:`common_flag`) is enabled."""
+        return bool(self._common_flag & 0x40)
+
+    @percussion_mode.setter
+    def percussion_mode(self, value: bool) -> None:
+        flag = validate_bool(value, name="percussion_mode")
+        if flag:
+            self._common_flag |= 0x40
+        else:
+            self._common_flag &= ~0x40
+        self._sync_channel_names()
+
+    @property
+    def speed_update(self) -> bool:
+        """True if tempo/speed reset on song loop (bit 0 of :attr:`common_flag`)."""
+        return bool(self._common_flag & 0x01)
+
+    @speed_update.setter
+    def speed_update(self, value: bool) -> None:
+        flag = validate_bool(value, name="speed_update")
+        if flag:
+            self._common_flag |= 0x01
+        else:
+            self._common_flag &= ~0x01
+
+    @property
+    def bpm_rows_per_beat(self) -> int:
+        """v14 BPM metadata: rows per beat (``0..255``)."""
+        return self._bpm_rows_per_beat
+
+    @bpm_rows_per_beat.setter
+    def bpm_rows_per_beat(self, value: int) -> None:
+        self._bpm_rows_per_beat = validate_int(value, min_value=0, max_value=255, name="bpm_rows_per_beat")
+
+    @property
+    def bpm_tempo_finetune(self) -> int:
+        """v14 BPM metadata: signed tempo fine-tune offset (``-32768..32767``)."""
+        return self._bpm_tempo_finetune
+
+    @bpm_tempo_finetune.setter
+    def bpm_tempo_finetune(self, value: int) -> None:
+        self._bpm_tempo_finetune = validate_int(value, min_value=-32768, max_value=32767, name="bpm_tempo_finetune")
+
+    def add_subsong(self, name: str = "", *, n_rows: int | None = None) -> int:
+        raise NotImplementedError("AdLib Tracker II (.a2m) modules do not support multiple subsongs.")
+
+    def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
+        if order_idx in self.order_jumps:
+            return None
+        return sub.orders.get(order_idx, channel)
+
+    def set_order_pattern(self, order_idx: int, pattern_idx: int) -> None:
+        """Assign whole-pattern ``pattern_idx`` (``0..127``) across all channels at ``order_idx``."""
+        o = validate_int(order_idx, min_value=0, max_value=self.n_orders - 1, name="order_idx")
+        p = validate_int(pattern_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="pattern_idx")
+        self.order_jumps.pop(o, None)
+        for ch in range(self.n_channels):
+            self.orders.set(o, ch, p)
+
+    def set_order_jump(self, order_idx: int, target_order: int) -> None:
+        """Mark ``order_idx`` as an A2M order-list jump marker (``0x80 | target_order``)."""
+        o = validate_int(order_idx, min_value=0, max_value=self.n_orders - 1, name="order_idx")
+        t = validate_int(target_order, min_value=0, max_value=A2M_MAX_ORDERS - 1, name="target_order")
+        self.order_jumps[o] = t
+        for ch in range(self.n_channels):
+            self.orders.set(o, ch, 0)
+
+    def append_order_pattern(self, pattern_idx: int) -> int:
+        """Append a whole-pattern entry ``pattern_idx`` (``0..127``) to the order list."""
+        if self.n_orders >= A2M_MAX_ORDERS:
+            raise ValueError(f"A2M supports at most {A2M_MAX_ORDERS} order list entries.")
+        p = validate_int(pattern_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="pattern_idx")
+        self.orders.append_order([p] * self.n_channels)
+        return self.n_orders - 1
+
+    def append_order_jump(self, target_order: int) -> int:
+        """Append a jump marker entry (``0x80 | target_order``) to the order list."""
+        if self.n_orders >= A2M_MAX_ORDERS:
+            raise ValueError(f"A2M supports at most {A2M_MAX_ORDERS} order list entries.")
+        t = validate_int(target_order, min_value=0, max_value=A2M_MAX_ORDERS - 1, name="target_order")
+        self.orders.append_order([0] * self.n_channels)
+        idx = self.n_orders - 1
+        self.order_jumps[idx] = t
+        return idx
+
+    def is_fixed_note(self, pattern_idx: int, row: int, channel: int) -> bool:
+        """Return True if ``(row, channel)`` in ``pattern_idx`` carries A2M's fixed-note flag (``0x90``)."""
+        p = validate_int(pattern_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="pattern_idx")
+        r = validate_int(row, min_value=0, max_value=self.subsong.n_rows - 1, name="row")
+        c = validate_int(channel, min_value=0, max_value=self.n_channels - 1, name="channel")
+        return (r, c) in self.fixed_note_cells.get(p, set())
+
+    def set_fixed_note(self, pattern_idx: int, row: int, channel: int, enabled: bool) -> None:
+        """Set or clear A2M's fixed-note flag (``0x90``) at ``(pattern_idx, row, channel)``."""
+        p = validate_int(pattern_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="pattern_idx")
+        r = validate_int(row, min_value=0, max_value=self.subsong.n_rows - 1, name="row")
+        c = validate_int(channel, min_value=0, max_value=self.n_channels - 1, name="channel")
+        flag = validate_bool(enabled, name="enabled")
+        if flag:
+            tr = self.subsong.get_track(c, p)
+            if tr is None or r >= tr.n_rows:
+                raise ValueError(
+                    f"Cannot enable fixed-note flag on empty cell (pattern={p}, row={r}, ch={c}); set a note first."
+                )
+            cell = tr.peek_cell(r)
+            if not cell.note or cell.note == "off":
+                raise ValueError(
+                    f"A2M fixed-note flag requires a pitch note (not empty or 'off') at (pattern={p}, row={r}, ch={c})."
+                )
+            self.fixed_note_cells.setdefault(p, set()).add((r, c))
+        else:
+            s = self.fixed_note_cells.get(p)
+            if s is not None:
+                s.discard((r, c))
+                if not s:
+                    del self.fixed_note_cells[p]
+
+    def set_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        note: str | Any = UNSET,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effects: Sequence[Effect | str | None] | Any = UNSET,
+        subsong: int | None = None,
+    ) -> None:
+        super().set_cell(
+            order_idx,
+            row,
+            channel,
+            note=note,
+            instrument=instrument,
+            volume=volume,
+            effects=effects,
+            subsong=subsong,
+        )
+        _, sub = self._resolve_subsong(subsong)
+        pat_idx = self._channel_order_track(sub, order_idx, channel)
+        if pat_idx is not None:
+            tr = sub.get_track(channel, pat_idx)
+            if tr is not None and row < tr.n_rows:
+                updated = tr.peek_cell(row)
+                if not updated.note or updated.note == "off":
+                    self.set_fixed_note(pat_idx, row, channel, False)
+
+    def clear_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        preserve_global_effects: bool = False,
+        subsong: int | None = None,
+    ) -> None:
+        super().clear_cell(
+            order_idx,
+            row,
+            channel,
+            preserve_global_effects=preserve_global_effects,
+            subsong=subsong,
+        )
+        _, sub = self._resolve_subsong(subsong)
+        pat_idx = self._channel_order_track(sub, order_idx, channel)
+        if pat_idx is not None:
+            self.set_fixed_note(pat_idx, row, channel, False)
+
+    def clear_channel_notes(
+        self,
+        channel: int,
+        *,
+        preserve_global_effects: bool = True,
+        subsong: int | None = None,
+    ) -> None:
+        super().clear_channel_notes(
+            channel,
+            preserve_global_effects=preserve_global_effects,
+            subsong=subsong,
+        )
+        _, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        for o in range(sub.n_orders):
+            pat_idx = self._channel_order_track(sub, o, ch)
+            if pat_idx is None:
+                continue
+            fset = self.fixed_note_cells.get(pat_idx)
+            if fset is not None:
+                for r in [r for r, c in fset if c == ch]:
+                    fset.discard((r, ch))
+                if not fset:
+                    del self.fixed_note_cells[pat_idx]
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        if effect is None:
+            return None
+        if isinstance(effect, str):
+            text = effect.strip()
+            if not text:
+                return None
+            if len(text) != 3:
+                raise ValueError(f"A2M effect string must be 3 characters (e.g. 'F06', 'B02', '&14'), got {effect!r}.")
+            code = text[0].upper() if (text[0].isascii() and text[0].isalpha()) else text[0]
+            cmd_i = a2m_effect_int_from_code(code)
+            if text[1] not in _HEX_DIGITS or text[2] not in _HEX_DIGITS:
+                raise ValueError(f"A2M effect parameter must be 2 ASCII hex digits (00..FF), got {effect!r}.")
+            param = int(text[1:], 16)
+            if cmd_i == 0 and param == 0:
+                raise ValueError("A2M arpeggio '000' denotes an empty effect; pass None to clear.")
+            return Effect(code, param)
+        if isinstance(effect, Effect):
+            cmd_i, param = validate_a2m_effect(effect)
+            code = effect.code.upper() if (effect.code.isascii() and effect.code.isalpha()) else effect.code
+            return Effect(code, param)
+        raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
+
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            raise ValueError("Cannot decode an empty effect.")
+        return decode_a2m_effect(fx)
+
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int | None = None,
+        dst_subsong: int | None = None,
+    ) -> None:
+        super().copy_track_from(
+            other,
+            src_channel,
+            src_track_idx,
+            dst_channel,
+            dst_track_idx,
+            src_subsong=src_subsong,
+            dst_subsong=dst_subsong,
+        )
+        _, dst_sub = self._resolve_subsong(dst_subsong)
+        dst_ch = validate_int(dst_channel, min_value=0, max_value=dst_sub.n_channels - 1, name="dst_channel")
+        dst_pat = validate_int(dst_track_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="dst_track_idx")
+        copied_tr = dst_sub.get_track(dst_ch, dst_pat)
+        if copied_tr is not None and copied_tr.n_rows < dst_sub.n_rows:
+            copied_tr = Track._from_cells(dst_sub.n_rows, dict(copied_tr.iter_nonempty()), name=copied_tr.name)
+            dst_sub.set_track(dst_ch, dst_pat, copied_tr)
+
+        src_fixed_rows: list[int] = []
+        if isinstance(other, A2MSong):
+            src_ch = validate_int(src_channel, min_value=0, max_value=other.n_channels - 1, name="src_channel")
+            src_pat = validate_int(src_track_idx, min_value=0, max_value=A2M_MAX_PATTERNS - 1, name="src_track_idx")
+            sf = other.fixed_note_cells.get(src_pat)
+            if sf:
+                src_fixed_rows = [r for r, c in sf if c == src_ch]
+
+        dst_fset = self.fixed_note_cells.get(dst_pat)
+        if dst_fset is not None:
+            for r in [r for r, c in dst_fset if c == dst_ch]:
+                dst_fset.discard((r, dst_ch))
+            if not dst_fset:
+                del self.fixed_note_cells[dst_pat]
+
+        for r in src_fixed_rows:
+            if copied_tr is not None and r < copied_tr.n_rows:
+                cell = copied_tr.peek_cell(r)
+                if cell.note and cell.note != "off":
+                    self.fixed_note_cells.setdefault(dst_pat, set()).add((r, dst_ch))
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove unreferenced whole-patterns (ignoring order-jump placeholders) and remap metadata."""
+        _, sub = self._resolve_subsong(subsong)
+        used_pats: set[int] = set()
+        for o in range(sub.n_orders):
+            if o in self.order_jumps:
+                continue
+            for ch in range(sub.n_channels):
+                used_pats.add(sub.orders.get(o, ch))
+        ordered = sorted(used_pats)
+        pat_remap = {old: new for new, old in enumerate(ordered)}
+
+        mapping: dict[tuple[int | None, int], int] = {}
+        for ch in range(sub.n_channels):
+            bank = sub.tracks[ch]
+            new_bank: dict[int, Track] = {}
+            for old, new in pat_remap.items():
+                if old in bank:
+                    new_bank[new] = bank[old]
+                mapping[(ch, old)] = new
+            sub.tracks[ch] = new_bank
+
+        for o in range(sub.n_orders):
+            if o in self.order_jumps:
+                for ch in range(sub.n_channels):
+                    sub.orders.set(o, ch, 0)
+            else:
+                for ch in range(sub.n_channels):
+                    sub.orders.set(o, ch, pat_remap[sub.orders.get(o, ch)])
+
+        self.fixed_note_cells = {
+            pat_remap[old_p]: set(coords)
+            for old_p, coords in self.fixed_note_cells.items()
+            if old_p in pat_remap and coords
+        }
+        self.pattern_names = {
+            pat_remap[old_p]: pname
+            for old_p, pname in self.pattern_names.items()
+            if old_p in pat_remap
+        }
+        return mapping
+
+    def _timing_setup(self, subsong_idx: int) -> TimingSetup:
+        raise NotImplementedError("A2MSong overrides iter_playback_rows() directly for AT2 order jumps and loops.")
+
+    def iter_playback_rows(
+        self,
+        *,
+        subsong: int | None = None,
+        include_cells: bool = False,
+        max_steps: int = 250_000,
+    ) -> Iterator[PlaybackRowView]:
+        """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``."""
+        sub_idx, sub = self._resolve_subsong(subsong)
+        want_cells = validate_bool(include_cells, name="include_cells")
+        steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+        n_orders = sub.n_orders
+        if n_orders == 0:
+            return
+        patt_len = sub.n_rows
+        n_ch = sub.n_channels
+
+        def _resolve_order(start_o: int) -> tuple[int | None, bool]:
+            """Resolve 0x80|target jump chains (matching AT2 set_current_order)."""
+            cur = start_o if 0 <= start_o < A2M_MAX_ORDERS else 0
+            looped_back = False
+            for _ in range(A2M_MAX_ORDERS):
+                if cur >= n_orders:
+                    # Implicit trailing 0x80 padding jumps back to order 0
+                    looped_back = True
+                    cur = 0
+                if cur not in self.order_jumps:
+                    return cur, looped_back
+                nxt = self.order_jumps[cur]
+                if nxt <= cur:
+                    looped_back = True
+                cur = nxt
+            return None, True
+
+        order_opt, _ = _resolve_order(0)
+        if order_opt is None:
+            return
+        order = order_opt
+        row = 0
+        tempo = self._tempo
+        speed = self._speed
+        time_sec = 0.0
+        visit_idx = 0
+
+        # Per-channel ZCx / ZDx pattern loop state (reset on order change)
+        loop_start: list[int | None] = [None] * n_ch
+        loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
+        visited: set[tuple[int, int, tuple[tuple[int, int, int], ...]]] = set()
+
+        while True:
+            loop_sig = tuple(
+                (ch_i, r_i, cnt)
+                for ch_i, d in enumerate(loop_rem)
+                for r_i, cnt in sorted(d.items())
+            )
+            state_key = (order, row, loop_sig)
+            if state_key in visited:
+                break
+            if visit_idx >= steps_limit:
+                raise RuntimeError(
+                    f"Playback simulation exceeded maximum step limit ({steps_limit}); module may loop infinitely."
+                )
+            visited.add(state_key)
+
+            # Scan cells on this row
+            row_cells: list[CellView] = []
+            pos_jump: int | None = None
+            pat_break: int | None = None
+            loop_back_ch: int | None = None
+            extra_delay_ticks = 0
+
+            for ch in range(n_ch):
+                pat_idx = sub.orders.get(order, ch)
+                tr = sub.get_track(ch, pat_idx)
+                cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
+                if want_cells:
+                    row_cells.append(
+                        CellView(
+                            order,
+                            row,
+                            ch,
+                            pat_idx,
+                            cell.note,
+                            cell.instrument,
+                            cell.volume,
+                            cell.effects,
+                        )
+                    )
+                for fx in cell.effects:
+                    if fx is None or fx.param is None:
+                        continue
+                    code = fx.code.upper() if (fx.code.isascii() and fx.code.isalpha()) else fx.code
+                    val = fx.param
+                    if code == "F":
+                        if val > 0:
+                            speed = val
+                    elif code == "E":
+                        if val > 0:
+                            tempo = val
+                    elif code == "B":
+                        if loop_rem[ch].get(row, 0) == 0:
+                            pos_jump = val
+                            pat_break = None
+                            loop_back_ch = None
+                    elif code == "D":
+                        if loop_rem[ch].get(row, 0) == 0:
+                            pat_break = min(val, patt_len - 1)
+                            pos_jump = None
+                            loop_back_ch = None
+                    elif code == "Z":
+                        hi = (val >> 4) & 0x0F
+                        lo = val & 0x0F
+                        if hi in (0xC, 0xD):
+                            if lo == 0:
+                                loop_start[ch] = row
+                            elif loop_start[ch] is not None:
+                                if row not in loop_rem[ch]:
+                                    loop_rem[ch][row] = lo
+                                if loop_rem[ch][row] > 0:
+                                    loop_back_ch = ch
+                                    pos_jump = None
+                                    pat_break = None
+                                elif hi == 0xD:
+                                    del loop_rem[ch][row]
+                    elif code == "&":
+                        hi = (val >> 4) & 0x0F
+                        lo = val & 0x0F
+                        if hi == 0x0:
+                            extra_delay_ticks = lo
+                        elif hi == 0x1:
+                            extra_delay_ticks = speed * lo
+
+            hz = 18.2 if tempo == 18 else float(tempo)
+            total_ticks = speed + extra_delay_ticks
+            row_dur = total_ticks / hz
+            end_sec = time_sec + row_dur
+
+            yield PlaybackRowView(
+                visit_idx=visit_idx,
+                subsong_idx=sub_idx,
+                order_idx=order,
+                row=row,
+                start_sec=time_sec,
+                end_sec=end_sec,
+                ticks=total_ticks,
+                tick_hz=hz,
+                cells=tuple(row_cells) if want_cells else (),
+            )
+            time_sec = end_sec
+            visit_idx += 1
+
+            # Advance playback cursor
+            if loop_back_ch is not None:
+                target_row = loop_start[loop_back_ch]
+                assert target_row is not None
+                if loop_rem[loop_back_ch].get(row, 0) > 0:
+                    loop_rem[loop_back_ch][row] -= 1
+                row = target_row
+            elif pos_jump is not None:
+                loop_start = [None] * n_ch
+                loop_rem = [{} for _ in range(n_ch)]
+                nxt_opt, looped = _resolve_order(pos_jump)
+                if nxt_opt is None or looped or nxt_opt <= order:
+                    break
+                order = nxt_opt
+                row = 0
+            elif pat_break is not None or row + 1 >= patt_len:
+                loop_start = [None] * n_ch
+                loop_rem = [{} for _ in range(n_ch)]
+                nxt_row = pat_break if pat_break is not None else 0
+                nxt_opt, looped = _resolve_order(order + 1)
+                if nxt_opt is None or looped:
+                    break
+                order = nxt_opt
+                row = nxt_row
+            else:
+                row += 1
+
+    def load(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> None:
+        del filename
+        data = self._read_source_bytes(source)
+        load_a2m_into(self, data)
+
+    def to_bytes(self) -> bytes:
+        return serialize_a2m(self)
