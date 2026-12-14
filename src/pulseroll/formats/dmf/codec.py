@@ -28,7 +28,7 @@ from .instruments import (
     DMFMacro,
     DMFSample,
     DMFWavetable,
-    _decode_dmf_wave_i32,
+    _dmf_wave_i32_decoder,
     validate_c64_params,
 )
 from .systems import (
@@ -785,12 +785,16 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
         if version >= 27:
             cut_start = r.read_i32le()
             cut_end = r.read_i32le()
-            scaled_len = dmf_scaled_sample_length(declared_len, pitch)
-            if cut_start < 0 or cut_end < cut_start or (declared_len > 0 and cut_end > scaled_len):
-                raise FormatError(
-                    f"Invalid DMF sample cut range ({cut_start}..{cut_end}) for scaled length {scaled_len} "
-                    f"at sample {smp_idx}."
-                )
+            if declared_len == 0:
+                cut_start = 0
+                cut_end = 0
+            else:
+                scaled_len = dmf_scaled_sample_length(declared_len, pitch)
+                if cut_start < 0 or cut_end < cut_start or cut_end > scaled_len:
+                    raise FormatError(
+                        f"Invalid DMF sample cut range ({cut_start}..{cut_end}) for scaled length {scaled_len} "
+                        f"at sample {smp_idx}."
+                    )
 
         if byte_len > 0:
             check_alloc_bound(
@@ -887,8 +891,8 @@ def _select_save_version(song: DMFSong, system_id: int) -> int:
 
 def serialize_dmf(song: DMFSong) -> bytes:
     """Serialize ``song`` into canonical DefleMask ``.dmf`` binary form (v24..v27)."""
-    if len(song.subsongs) != 1:
-        raise FormatError(f"DefleMask (.dmf) supports exactly 1 subsong, got {len(song.subsongs)}.")
+    if not isinstance(song.subsongs, list) or len(song.subsongs) != 1 or not isinstance(song.subsongs[0], Subsong):
+        raise FormatError("DefleMask (.dmf) requires exactly 1 Subsong in song.subsongs.")
 
     system_id = _validate_u8(song.system_id, "system_id")
     sys_info = get_dmf_system(system_id)
@@ -910,8 +914,10 @@ def serialize_dmf(song: DMFSong) -> bytes:
             f"(got sub={sub.n_channels}, tracks={len(sub.tracks)}, "
             f"fx_cols={len(sub.effect_columns)}, orders={sub.orders.n_channels})."
         )
-    if not (1 <= sub.n_rows <= 256):
-        raise FormatError(f"DMF pattern length must be 1..256, got {sub.n_rows}.")
+    try:
+        n_rows = validate_int(sub.n_rows, min_value=1, max_value=256, name="n_rows")
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
     orders_len = len(sub.orders)
     if not (1 <= orders_len <= 127):
         raise FormatError(f"DMF order count must be 1..127, got {orders_len}.")
@@ -986,7 +992,7 @@ def serialize_dmf(song: DMFSong) -> bytes:
     w.write_u8(1 if custom_hz_enabled else 0)
     hz_ascii = f"{custom_hz}".encode("ascii")[:3].ljust(3, b"\x00")
     w.write_bytes(hz_ascii)
-    w.write_u32le(sub.n_rows)
+    w.write_u32le(n_rows)
     w.write_u8(orders_len)
 
     # Order matrix (column-major)
@@ -1105,12 +1111,17 @@ def serialize_dmf(song: DMFSong) -> bytes:
     for w_idx, wave in enumerate(song.wavetables):
         wlen = _validate_u8(wave.width, f"wavetables[{w_idx}].width", max_value=65)
         pending = wave.raw_pending_bytes()
-        if (
+        can_passthrough = (
             pending is not None
             and wave._pending is not None
-            and wave._pending[1] is _decode_dmf_wave_i32
+            and wave._pending[1] is _dmf_wave_i32_decoder(wave.max_val)
             and len(pending) == wlen * 4
-        ):
+        )
+        if can_passthrough and pending is not None and wlen > 0:
+            raw_vals = struct.unpack(f"<{wlen}i", pending)
+            if not all((v & wave.max_val) == v for v in raw_vals):
+                can_passthrough = False
+        if can_passthrough and pending is not None:
             w.write_u32le(wlen)
             w.write_bytes(pending)
         else:
@@ -1136,7 +1147,7 @@ def serialize_dmf(song: DMFSong) -> bytes:
         w.write_u8(fx_cols)
         row_struct = struct.Struct(f"<{4 + 2 * fx_cols}h")
         empty_row = row_struct.pack(0, 0, -1, *([-1] * (2 * fx_cols)), -1)
-        empty_track_bytes = empty_row * sub.n_rows
+        empty_track_bytes = empty_row * n_rows
 
         for ord_idx in range(orders_len):
             pat_idx = sub.orders.get(ord_idx, ch)
@@ -1147,7 +1158,7 @@ def serialize_dmf(song: DMFSong) -> bytes:
             buf = bytearray(empty_track_bytes)
             row_size = row_struct.size
             for row_idx, cell in track.iter_nonempty():
-                if not (0 <= row_idx < sub.n_rows):
+                if not (0 <= row_idx < n_rows):
                     continue
                 try:
                     n_val, oct_val = _encode_dmf_note(cell.note)
@@ -1158,6 +1169,11 @@ def serialize_dmf(song: DMFSong) -> bytes:
                 vol_val = -1 if cell.volume is None else _validate_u8(cell.volume, "volume")
                 ins_val = -1 if cell.instrument is None else _validate_u8(cell.instrument, "instrument")
                 fx_vals: list[int] = [-1] * (2 * fx_cols)
+                if not isinstance(cell.effects, (tuple, list)):
+                    raise FormatError(
+                        f"Expected tuple or list for cell.effects at ({ord_idx}, {row_idx}, {ch}), "
+                        f"got {type(cell.effects).__name__}."
+                    )
                 if len(cell.effects) > fx_cols:
                     for extra in cell.effects[fx_cols:]:
                         if extra is not None:

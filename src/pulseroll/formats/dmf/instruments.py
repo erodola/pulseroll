@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import array
+import functools
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -129,15 +131,28 @@ class DMFInstrument:
             self.fm = DMFFMParams()
 
 
-def _decode_dmf_wave_i32(raw: bytes) -> list[int]:
-    count = len(raw) // 4
-    if count == 0:
-        return []
-    return list(struct.unpack(f"<{count}i", raw[: count * 4]))
+@functools.lru_cache(maxsize=None)
+def _dmf_wave_i32_decoder(max_val: int) -> Callable[[bytes], list[int]]:
+    mask = max_val
+
+    def _decode(raw: bytes) -> list[int]:
+        count = len(raw) // 4
+        if count == 0:
+            return []
+        vals = struct.unpack(f"<{count}i", raw[: count * 4])
+        return [v & mask for v in vals] if mask > 0 else [0] * count
+
+    return _decode
 
 
-def _decode_dmf_wave_u8(raw: bytes) -> list[int]:
-    return list(raw)
+@functools.lru_cache(maxsize=None)
+def _dmf_wave_u8_decoder(max_val: int) -> Callable[[bytes], list[int]]:
+    mask = max_val
+
+    def _decode(raw: bytes) -> list[int]:
+        return [v & mask for v in raw] if mask > 0 else [0] * len(raw)
+
+    return _decode
 
 
 def _decode_dmf_wave_fds4_to_6(raw: bytes) -> list[int]:
@@ -165,11 +180,11 @@ class DMFWavetable(Wavetable):
     ) -> None:
         if pending_raw is not None:
             if legacy_u8:
-                decoder = _decode_dmf_wave_u8
+                decoder = _dmf_wave_u8_decoder(max_val)
             elif fds_4bit:
                 decoder = _decode_dmf_wave_fds4_to_6
             else:
-                decoder = _decode_dmf_wave_i32
+                decoder = _dmf_wave_i32_decoder(max_val)
             super().__init__(width=width, max_val=max_val, pending=(pending_raw, decoder))
         else:
             super().__init__(width=width, max_val=max_val, data=data)
@@ -209,7 +224,7 @@ class DMFSample(SampleBuffer):
         "_raw_payload",
         "_raw_depth",
     )
-    _DIFF_PROPERTIES = ("rate_idx", "depth")
+    _DIFF_PROPERTIES = ("rate_idx", "sample_rate", "depth")
 
     def __init__(
         self,
@@ -315,7 +330,16 @@ class DMFSample(SampleBuffer):
     @rate_idx.setter
     def rate_idx(self, value: int) -> None:
         self._rate_idx = validate_int(value, min_value=0, max_value=5, name="rate_idx")
-        self.sample_rate = dmf_rate_to_hz(self._rate_idx)
+
+    @property
+    def sample_rate(self) -> int:
+        """Playback sample rate in Hz (synchronized with :attr:`rate_idx`)."""
+        return dmf_rate_to_hz(self._rate_idx)
+
+    @sample_rate.setter
+    def sample_rate(self, value: int) -> None:
+        hz = validate_int(value, min_value=0, name="sample_rate")
+        self._rate_idx = hz_to_dmf_rate(hz)
 
     @property
     def declared_length(self) -> int:
@@ -326,6 +350,8 @@ class DMFSample(SampleBuffer):
     @declared_length.setter
     def declared_length(self, value: int) -> None:
         self._declared_length = validate_int(value, min_value=0, name="declared_length")
+        if self._data is not None and self._raw_payload is None:
+            self._decoded_snapshot = self._data.tobytes()
 
     def raw_pending_bytes(self) -> bytes | None:
         if self._raw_depth is not None and self.depth != self._raw_depth:

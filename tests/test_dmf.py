@@ -534,3 +534,125 @@ def test_dmf_audit_regressions() -> None:
     pr_bad = probe_bytes(bad_hdr)
     assert pr_bad.detected_format == "dmf" and not pr_bad.supported
 
+
+def test_dmf_v041_post_release_audit_regressions() -> None:
+    from pathlib import Path
+
+    from pulseroll import (
+        FTMDPCMSample,
+        FurnaceSample,
+        FurnaceWavetable,
+        SampleBuffer,
+        Wavetable,
+        probe_file,
+    )
+
+    # 1. Empty string clears effect slot on DMFSong (Song contract parity)
+    song = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4)
+    song.set_effect(0, 0, 0, "0481")
+    song.set_effect(0, 0, 0, "")
+    assert song.get_cell(0, 0, 0).effects == ()
+    song.set_note(0, 1, 0, "C-4", effect="")
+    assert song.get_cell(0, 1, 0).note == "C-4" and song.get_cell(0, 1, 0).effects == ()
+
+    # 2. v27 0-length sample cut points normalize to (0, 0) on load (sentinel -1/-1 or nonzero)
+    for c_start, c_end in ((-1, -1), (0, 10), (5, 10)):
+        b = bytearray()
+        b += DMF_MAGIC + bytes([27, DMF_SYSTEM_SMS, 0, 0, 4, 16, 0, 6, 6, 1, 0]) + b"60\x00"
+        b += struct.pack("<I", 2) + bytes([1])
+        for _ in range(4):
+            b += bytes([0, 0])
+        b += bytes([0, 0])  # 0 inst, 0 waves
+        for _ in range(4):
+            b += bytes([1]) + struct.pack("<6h", 0, 0, -1, -1, -1, -1) * 2
+        b += bytes([1]) + struct.pack("<I", 0) + _s8("Empty") + bytes([4, 5, 50, 16]) + struct.pack("<2i", c_start, c_end)
+        s0 = load_song_from_bytes(bytes(b))
+        assert isinstance(s0, DMFSong)
+        assert s0.samples[0].cut_start == 0 and s0.samples[0].cut_end == 0
+        assert s0.diff(load_song_from_bytes(s0.to_bytes())) == []
+
+    # 3. DMFWavetable wire decode masks values by max_val (both v12 u8 and v24 i32)
+    bw = bytearray()
+    bw += DMF_MAGIC + bytes([24, DMF_SYSTEM_GB, 0, 0, 4, 16, 0, 6, 6, 1, 0]) + b"60\x00"
+    bw += struct.pack("<I", 2) + bytes([1]) + bytes([0] * 4)
+    bw += bytes([0])  # 0 inst
+    bw += bytes([1]) + struct.pack("<I4i", 4, -1, 0x15, 32, 255)
+    for _ in range(4):
+        bw += bytes([1]) + struct.pack("<6h", 0, 0, -1, -1, -1, -1) * 2
+    bw += bytes([0])
+    sw = load_song_from_bytes(bytes(bw))
+    assert isinstance(sw, DMFSong)
+    assert not sw.wavetables[0].is_decoded
+    saved_w = sw.to_bytes()
+    assert sw.wavetables[0].data == [15, 5, 0, 15]
+    reloaded_w = load_song_from_bytes(saved_w)
+    assert isinstance(reloaded_w, DMFSong)
+    assert reloaded_w.wavetables[0].data == [15, 5, 0, 15]
+    assert sw.diff(reloaded_w) == []
+
+    # 4. Lazy Wavetable.width resize materializes cleanly and persists across .data & diff()
+    sp = DMFSong(system_id=DMF_SYSTEM_PCE, n_rows=4)
+    sp.wavetables = [DMFWavetable(width=4, max_val=31, data=[1, 2, 3, 4])]
+    lw = load_song_from_bytes(sp.to_bytes())
+    assert isinstance(lw, DMFSong)
+    lw.wavetables[0].width = 2
+    rw = load_song_from_bytes(lw.to_bytes())
+    assert lw.diff(rw) == []
+    assert lw.wavetables[0].width == 2 and lw.wavetables[0].data == [1, 2]
+
+    # 5. Corrupted subsongs / sub.n_rows=True / cell.effects=123 raise FormatError
+    bad_sub = DMFSong()
+    bad_sub.subsongs = None  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        bad_sub.to_bytes()
+    bad_rows = DMFSong()
+    bad_rows.subsongs[0].n_rows = True
+    with pytest.raises(FormatError):
+        bad_rows.to_bytes()
+    bad_fx = DMFSong()
+    bad_fx.get_cell_raw(0, 0, 0).effects = 123  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        bad_fx.to_bytes()
+
+    # 6. DMFSample.sample_rate syncs bidirectionally with rate_idx & declared_length honors explicit value
+    s_rate = DMFSong(n_rows=4)
+    smp = DMFSample(name="Kick", rate_idx=4, depth=16, data=array.array("h", [0, 100]), declared_length=10)
+    assert smp.declared_length == 10
+    smp.declared_length = 2
+    assert smp.declared_length == 2
+    smp.sample_rate = 11025
+    assert smp.rate_idx == 2 and smp.sample_rate == 11025
+    s_rate.samples = [smp]
+    r_rate = load_song_from_bytes(s_rate.to_bytes())
+    assert isinstance(r_rate, DMFSong)
+    assert r_rate.samples[0].sample_rate == 11025
+    assert s_rate.diff(r_rate) == []
+
+    # 7. Exact class equality transitivity on SampleBuffer / Wavetable subclasses
+    ds = DMFSample(name="K", pitch=10, amp=99, data=array.array("h", [1, 2]))
+    sb = SampleBuffer(name="K", sample_rate=22050, depth=16, data=array.array("h", [1, 2]))
+    assert ds != sb and sb != ds
+    fw = FurnaceWavetable(name="Saw", reserved=99, width=4, data=[0, 1, 2, 3])
+    wt = Wavetable(width=4, data=[0, 1, 2, 3])
+    assert fw != wt and wt != fw
+
+    # 8. probe_file(path, filename=...) applies filename hint to FTM variant while keeping path
+    ftm_path = Path(__file__).parent / "fixtures" / "ftm_0440_classic.ftm"
+    pr_hint = probe_file(ftm_path, filename="override.0cc")
+    assert pr_hint.metadata["variant"] == "0cc"
+    assert pr_hint.path == str(ftm_path)
+
+    # 9. Optional NumPy from_numpy on FurnaceSample, FTMDPCMSample, and DMFSample
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    arr = np.array([0.0, 0.5, -0.5], dtype=np.float32)
+    fs = FurnaceSample.from_numpy(arr, name="FurSmp", sample_rate=16000)
+    assert isinstance(fs, FurnaceSample) and fs.c4_rate == 16000
+    ds_np = DMFSample.from_numpy(arr, name="DmfSmp", sample_rate=16000)
+    assert isinstance(ds_np, DMFSample) and ds_np.sample_rate == 16000
+    ftm_s = FTMDPCMSample.from_numpy(arr, name="FtmSmp", index=2)
+    assert isinstance(ftm_s, FTMDPCMSample) and ftm_s.index == 2
+
+

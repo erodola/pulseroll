@@ -12,7 +12,7 @@
 | DefleMask | `DMFSong` | `.dmf` | 16 systems (3–17 ch) | 1–4 per channel | No | Supported (`v0.4.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
-- Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v6, `INFO`, `HEADER` v1–v3, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v5, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`) plus raw pass-through of unknown blocks.
+- Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
 - Honest chip-native `FTMInstrument` definitions for 2A03, VRC6, VRC7, FDS, N163, and S5B.
 
 ### AHX / HivelyTracker (`.ahx`, `.hvl`)

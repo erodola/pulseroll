@@ -69,3 +69,14 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `Dxx`: Pattern break to `BCD(xx)` of the next order (clamped to row 0 if `> track_length`), overriding any earlier `Bxx` on the same row.
   - `Fxx`: Sets row speed (`1..255`). `F00` halts playback immediately (`0` row ticks).
 - **Multi-subsong end**: Reaching `order_idx == n_orders` terminates the active subsong cleanly (`stop_at_order_end=True`) without wrapping into subsong 0.
+
+### DefleMask (`.dmf`)
+
+- **Clock & time base**:
+  - Base region clock is `60.0` Hz on NTSC (`frames_mode == 1`), `50.0` Hz on PAL (`frames_mode == 0`), or `float(custom_hz)` (`1..999` Hz) when `custom_hz_enabled=True`.
+  - Effective alternating row speeds are `(tick_time_1 * (time_base + 1), tick_time_2 * (time_base + 1))`. Legacy YMU759 modules map `time_base` (`0..5`) directly to `[248, 200, 100, 50, 25, 20]` Hz without scaling speeds.
+- **Effects**:
+  - `09xx` (`xx >= 1`): Updates speed slot 0 to `xx * (time_base + 1)`.
+  - `0Fxx` (`xx >= 1`): Updates speed slot 1 to `xx * (time_base + 1)`.
+  - `0Bxx`: Jumps to order `xx`.
+  - `0Dxx`: Breaks to row `xx` of the next order.

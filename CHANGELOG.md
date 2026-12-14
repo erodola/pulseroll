@@ -4,6 +4,26 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
+Post-release audit hardening release addressing DefleMask codec edge cases, core PCM/probe parity, and documentation (`#40`, `#41`, `#42`).
+
+### Fixed
+- **DefleMask (`.dmf`) (`#40`)**:
+  - Delegated `DMFSong._coerce_effect()` to `super()._coerce_effect()` so empty strings `""` clear effect slots consistently with `Song` and all other format classes.
+  - Normalized v27 zero-length sample cut points (`raw_len == 0`) to `(0, 0)` on load (matching Furnace and eliminating load-succeeds/save-fails contradictions).
+  - Masked `DMFWavetable` wire values by `max_val` on decode (both legacy `< v14` 8-bit and `>= v14` 32-bit) and verified bit bounds on the raw pass-through save fast path.
+  - Guarded `song.subsongs`, `sub.n_rows` (rejecting `bool`/`str`), and `cell.effects` in `serialize_dmf()` so corrupted fields always raise `FormatError`.
+  - Synchronized `DMFSample.sample_rate` bidirectionally with `rate_idx` so mutating `sample_rate` persists on save and preserves `diff()` invariance.
+- **Core PCM & Probing (`#41`)**:
+  - Materialized lazy `_pending` data inside `Wavetable.width.setter` before resizing so `.width` changes persist across `.data`, `.to_numpy()`, and `.diff()`.
+  - Implemented `FurnaceSample.from_numpy()` and `FTMDPCMSample.from_numpy()` overrides.
+  - Initialized `_decoded_snapshot` in `SampleBuffer.__init__` when constructed with `data=` (and refreshed it in `declared_length.setter`) so explicit `declared_length` is honored on `DMFSample` and `FurnaceSample`.
+  - Enforced exact class equality in `SampleBuffer.__eq__` and `Wavetable.__eq__` to preserve transitivity across subclasses.
+  - Passed `filename` hints through `_probe_data()` while preserving `display_path` on returned `ProbeResult`, fixing FTM `.0cc`/`.dnm` dialect detection via `probe_file(path, filename=...)`.
+- **Documentation (`#42`)**:
+  - Added DefleMask (`.dmf`) timing rules to `docs/timing.md`, updated `docs/usage.md` and `docs/formats.md`, and updated `tests/test_golden_fixtures.py` docstring.
+
 ## [0.4.0] - 2026-12-13
 
 Adds full DefleMask (`.dmf`) format support (`#32`).

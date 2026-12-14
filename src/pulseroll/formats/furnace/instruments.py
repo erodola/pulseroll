@@ -6,11 +6,12 @@ import array
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
 from ..._validation import validate_int
 from ...errors import FormatError
-from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit
+from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit, numpy_to_pcm
 
 __all__ = [
     "C64Feature",
@@ -365,6 +366,33 @@ class FurnaceSample(SampleBuffer):
                 data=data,
             )
 
+    @classmethod
+    def from_numpy(
+        cls,
+        arr: Any,
+        *,
+        name: str = "",
+        sample_rate: int = 8363,
+        sample_width: int | None = None,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+        loop_mode: int = 0,
+    ) -> FurnaceSample:
+        """Construct a :class:`FurnaceSample` from a 1D NumPy array (requires optional NumPy)."""
+        pcm = numpy_to_pcm(arr, sample_width=sample_width)
+        depth = 16 if pcm.typecode == "h" else 8
+        rate = validate_int(sample_rate, min_value=0, name="sample_rate")
+        return cls(
+            name=name,
+            compat_rate=rate,
+            c4_rate=rate,
+            depth=depth,
+            loop_start=loop_start,
+            loop_end=loop_end,
+            loop_mode=loop_mode,
+            data=pcm,
+        )
+
     @property
     def declared_length(self) -> int:
         if self._data is not None and self._data_was_mutated():
@@ -374,6 +402,8 @@ class FurnaceSample(SampleBuffer):
     @declared_length.setter
     def declared_length(self, value: int) -> None:
         self._declared_length = validate_int(value, min_value=0, name="declared_length")
+        if self._data is not None and self._raw_payload is None:
+            self._decoded_snapshot = self._data.tobytes()
 
     @property
     def c4_rate(self) -> int:
