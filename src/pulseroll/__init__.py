@@ -352,4 +352,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.9.6"
+__version__ = "0.9.7"

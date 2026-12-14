@@ -78,7 +78,10 @@ def validate_float(
     """Validate a finite numeric float/int (``bool`` rejected) within optional bounds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"Expected float or int for {name}, got {type(value).__name__}.")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows IEEE-754 float range.") from exc
     if not allow_nan and math.isnan(result):
         raise ValueError(f"{name} must not be NaN.")
     if not allow_inf and math.isinf(result):

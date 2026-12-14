@@ -782,6 +782,13 @@ def probe_a2m(path: str, data: bytes) -> ProbeResult:
         max_sd = _OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE
         sd_raw = _depack_block(ffver, active_blocks[0], max_sd)
         sd = _parse_a2m_songdata(ffver, sd_raw)
+        max_pat = (
+            _V1_4_PAT_BLOCK_SIZE
+            if ffver <= 4
+            else (_V5_8_PAT_BLOCK_SIZE if ffver <= 8 else _V9_14_PAT_BLOCK_SIZE)
+        )
+        for pat_blk in active_blocks[1:]:
+            _depack_block(ffver, pat_blk, max_pat)
     except UnsupportedFormatError as exc:
         meta: dict[str, object] = {}
         if len(data) >= 15:

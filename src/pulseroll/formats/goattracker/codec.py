@@ -778,9 +778,6 @@ class _GoatOrderMatrix(OrderMatrix):
                     elif orig_loop == order_idx:
                         ol.loop_step = min(orig_loop, len(ol.steps))
                         ol.loop_prefix_skip = 0
-                    elif ol.loop_step >= len(ol.steps):
-                        ol.loop_step = len(ol.steps)
-                        ol.loop_prefix_skip = 0
                 self._sync_channel_transposes(ch)
 
 

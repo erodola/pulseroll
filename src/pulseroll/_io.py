@@ -9,6 +9,7 @@ Explicit ``filename`` hints always take precedence over ``stream.name``.
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from typing import BinaryIO, TypeGuard
 
@@ -83,6 +84,36 @@ def read(source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO)
         return handle.read()
 
 
+def _regular_file_size(handle: BinaryIO) -> int:
+    """Return byte size for regular files, or ``-1`` for FIFOs, pipes, sockets, and virtual files."""
+    try:
+        st = os.fstat(handle.fileno())
+    except OSError:
+        return -1
+    return st.st_size if stat.S_ISREG(st.st_mode) else -1
+
+
+def _read_exact(stream: BinaryIO, target: int) -> tuple[bytes, bool]:
+    """Read up to ``target`` bytes from ``stream``, looping over short reads until target or EOF.
+
+    Returns ``(data, reached_eof)``.
+    """
+    if target == 0:
+        return b"", False
+    first = _coerce_stream_bytes(stream.read(target), stream)
+    if len(first) == 0:
+        return b"", True
+    if len(first) >= target:
+        return first, False
+    buf = bytearray(first)
+    while len(buf) < target:
+        chunk = _coerce_stream_bytes(stream.read(target - len(buf)), stream)
+        if not chunk:
+            return bytes(buf), True
+        buf.extend(chunk)
+    return bytes(buf), False
+
+
 def peek(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
@@ -99,18 +130,18 @@ def peek(
             return read(source)
         if not isinstance(source, (str, bytes, os.PathLike)):
             raise TypeError(f"Expected a path or readable binary stream, got {type(source).__name__}.")
-        with open(source, "rb") as handle:
-            try:
-                st_size = os.fstat(handle.fileno()).st_size
-            except OSError:
-                st_size = -1
-            if st_size >= 0:
-                return handle.read(min(st_size, max_bytes))
-            return handle.read(max_bytes)
+        buf_size = max_bytes if max_bytes > 0 else -1
+        with open(source, "rb", buffering=buf_size) as handle:
+            st_size = _regular_file_size(handle)
+            want = min(st_size, max_bytes) if st_size >= 0 else max_bytes
+            data, _ = _read_exact(handle, want)
+            return data
     position: int | None = source.tell() if _is_seekable(source) else None
     try:
-        raw = source.read() if max_bytes is None else source.read(max_bytes)
-        return _coerce_stream_bytes(raw, source)
+        if max_bytes is None:
+            return _coerce_stream_bytes(source.read(), source)
+        data, _ = _read_exact(source, max_bytes)
+        return data
     finally:
         if position is not None:
             source.seek(position)
@@ -132,15 +163,16 @@ def peek_progressive(
     if not is_reader(source):
         if not isinstance(source, (str, bytes, os.PathLike)):
             raise TypeError(f"Expected a path or readable binary stream, got {type(source).__name__}.")
-        with open(source, "rb") as handle:
-            try:
-                st_size = os.fstat(handle.fileno()).st_size
-            except OSError:
-                st_size = -1
+        buf_size = initial_bytes if initial_bytes > 0 else -1
+        with open(source, "rb", buffering=buf_size) as handle:
+            st_size = _regular_file_size(handle)
             if 0 <= st_size <= initial_bytes:
-                return handle.read(st_size), True
-            head = handle.read(initial_bytes)
-            if len(head) < initial_bytes:
+                if st_size == 0:
+                    return b"", True
+                data, _ = _read_exact(handle, st_size)
+                return data, True
+            head, eof = _read_exact(handle, initial_bytes)
+            if eof:
                 return head, True
             if accept_prefix is not None and accept_prefix(head):
                 return head, False
@@ -148,9 +180,9 @@ def peek_progressive(
                 extra_want = extended_bytes - len(head)
                 if st_size >= 0:
                     extra_want = min(extra_want, max(0, st_size - len(head)))
-                extra = handle.read(extra_want) if extra_want > 0 else b""
+                extra, eof2 = _read_exact(handle, extra_want) if extra_want > 0 else (b"", True)
                 head = head + extra
-                if len(head) < extended_bytes or (st_size >= 0 and len(head) >= st_size):
+                if eof2 or (st_size >= 0 and len(head) >= st_size):
                     return head, True
                 if accept_prefix is not None and accept_prefix(head):
                     return head, False
@@ -162,15 +194,15 @@ def peek_progressive(
 
     position = source.tell()
     try:
-        head = _coerce_stream_bytes(source.read(initial_bytes), source)
-        if len(head) < initial_bytes:
+        head, eof = _read_exact(source, initial_bytes)
+        if eof:
             return head, True
         if accept_prefix is not None and accept_prefix(head):
             return head, False
         if should_extend is not None and extended_bytes > initial_bytes and should_extend(head):
-            extra = _coerce_stream_bytes(source.read(extended_bytes - len(head)), source)
+            extra, eof2 = _read_exact(source, extended_bytes - len(head))
             head = head + extra
-            if len(head) < extended_bytes:
+            if eof2:
                 return head, True
             if accept_prefix is not None and accept_prefix(head):
                 return head, False

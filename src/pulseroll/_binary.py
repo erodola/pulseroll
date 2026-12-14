@@ -450,6 +450,17 @@ def peek_zlib_prefix(
     return out if out else None
 
 
+def _byte_memoryview(data: bytes | bytearray | memoryview) -> memoryview:
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}.")
+    view = memoryview(data)
+    if not view.c_contiguous:
+        view = memoryview(view.tobytes())
+    if view.format != "B" or view.ndim != 1:
+        view = view.cast("B")
+    return view
+
+
 def peek_magic_prefix(
     data: bytes | bytearray | memoryview,
     magic: bytes,
@@ -457,10 +468,13 @@ def peek_magic_prefix(
     max_bytes: int = 64,
 ) -> tuple[bytes, bool] | None:
     """Return ``(prefix_bytes, compressed)`` if ``data`` starts with ``magic`` raw or zlib-wrapped, else ``None``."""
-    raw = memoryview(data)
+    limit = validate_int(max_bytes, min_value=1, name="max_bytes")
+    raw = _byte_memoryview(data)
+    if limit < len(magic):
+        return None
     if len(raw) >= len(magic) and bytes(raw[: len(magic)]) == magic:
-        return bytes(raw[:max_bytes]), False
-    prefix = peek_zlib_prefix(raw, max_bytes=max_bytes)
+        return bytes(raw[:limit]), False
+    prefix = peek_zlib_prefix(raw, max_bytes=limit)
     if prefix is not None and prefix.startswith(magic):
         return prefix, True
     return None
@@ -473,6 +487,8 @@ def decompress_if_zlib(
     max_output_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> tuple[bytes, bool]:
     """Return ``(payload_bytes, was_compressed)`` for a format container that may be raw or zlib-wrapped."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}.")
     raw = bytes(data)
     if raw.startswith(magic):
         return raw, False

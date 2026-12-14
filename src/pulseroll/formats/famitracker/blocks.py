@@ -209,19 +209,59 @@ def _has_ftm_magic(data: bytes) -> bool:
     return _match_ftm_magic(data) is not None
 
 
-def is_valid_ftm(data: bytes) -> bool:
-    """Stage-1 header validation for FamiTracker / 0CC / Dn-FamiTracker modules."""
+def _scan_ftm_block_headers(data: bytes) -> tuple[int, bool, set[bytes]] | tuple[int | None, bool, str]:
+    """Validate FamiTracker header and walk the full block chain to ``END``.
+
+    Returns ``(version, is_dn_magic, scanned_tags)`` on success, or
+    ``(version_or_None, is_dn_magic, error_message)`` on failure.
+    """
     matched = _match_ftm_magic(data)
     if matched is None:
-        return False
-    magic_len, _ = matched
-    if len(data) < magic_len + 4 + 24:
-        return False
+        return None, False, "Missing FamiTracker Module header signature."
+    magic_len, is_dn_magic = matched
+    if len(data) < magic_len + 4:
+        return None, is_dn_magic, f"Truncated {magic_len + 4}-byte FamiTracker header."
+
     version = struct.unpack_from("<I", data, magic_len)[0]
     if not (0x0100 <= version <= 0x0600):
-        return False
-    tag = data[magic_len + 4 : magic_len + 20].split(b"\x00", 1)[0]
-    return tag in (b"PARAMS", b"INFO", b"HEADER")
+        return version, is_dn_magic, f"Unsupported FamiTracker file version 0x{version:04X}."
+    if len(data) < magic_len + 4 + 24:
+        return version, is_dn_magic, "Truncated FamiTracker file: missing block header."
+
+    scanned_tags: set[bytes] = set()
+    pos = magic_len + 4
+    n = len(data)
+    found_end = False
+    while pos < n:
+        if pos + 3 <= n and data[pos : pos + 3] == b"END":
+            found_end = True
+            break
+        if pos + 24 > n:
+            return version, is_dn_magic, f"Truncated FamiTracker block header at offset {pos}."
+        btag = data[pos : pos + 16].split(b"\x00", 1)[0]
+        if btag == b"END":
+            found_end = True
+            break
+        if not btag:
+            return version, is_dn_magic, f"Empty FamiTracker block tag at offset {pos}."
+        scanned_tags.add(btag)
+        bsize = struct.unpack_from("<I", data, pos + 20)[0]
+        next_pos = pos + 24 + bsize
+        if next_pos <= pos or next_pos > n:
+            return version, is_dn_magic, f"Truncated FamiTracker block {btag!r} payload ({bsize} bytes) at offset {pos}."
+        pos = next_pos
+
+    if not found_end:
+        return version, is_dn_magic, "Truncated FamiTracker module: missing END terminator."
+    if b"PARAMS" not in scanned_tags:
+        return version, is_dn_magic, "Missing required PARAMS block in FamiTracker module."
+    return version, is_dn_magic, scanned_tags
+
+
+def is_valid_ftm(data: bytes) -> bool:
+    """Stage-1 header validation for FamiTracker / 0CC / Dn-FamiTracker modules."""
+    res = _scan_ftm_block_headers(data)
+    return isinstance(res[2], set)
 
 
 def is_damaged_ftm(data: bytes) -> bool:
@@ -235,50 +275,16 @@ def probe_ftm(path: str, data: bytes) -> ProbeResult:
     errors: list[str] = []
     metadata: dict[str, object] = {}
 
-    matched = _match_ftm_magic(data)
-    if matched is None:
-        errors.append("Missing FamiTracker Module header signature.")
-        return ProbeResult(path, "ftm", False, "FTMSong", tuple(warnings), tuple(errors), metadata)
-    magic_len, is_dn_magic = matched
-    if len(data) < magic_len + 4:
-        errors.append(f"Truncated {magic_len + 4}-byte FamiTracker header.")
-        return ProbeResult(path, "ftm", False, "FTMSong", tuple(warnings), tuple(errors), metadata)
-
-    version = struct.unpack_from("<I", data, magic_len)[0]
-    metadata["file_version"] = version
-    if not (0x0100 <= version <= 0x0600):
-        metadata["variant"] = "dn" if is_dn_magic else "ftm"
-        errors.append(f"Unsupported FamiTracker file version 0x{version:04X}.")
-        return ProbeResult(path, "ftm", False, "FTMSong", tuple(warnings), tuple(errors), metadata)
-    if len(data) < magic_len + 4 + 24:
-        metadata["variant"] = "dn" if is_dn_magic else "ftm"
-        errors.append("Truncated FamiTracker file: missing block header.")
+    version, is_dn_magic, scan_res = _scan_ftm_block_headers(data)
+    if version is not None:
+        metadata["file_version"] = version
+    if isinstance(scan_res, str):
+        if version is not None:
+            metadata["variant"] = "dn" if is_dn_magic else "ftm"
+        errors.append(scan_res)
         return ProbeResult(path, "ftm", False, "FTMSong", tuple(warnings), tuple(errors), metadata)
 
-    tag = data[magic_len + 4 : magic_len + 20].split(b"\x00", 1)[0]
-    if tag not in (b"PARAMS", b"INFO", b"HEADER"):
-        metadata["variant"] = "dn" if is_dn_magic else "ftm"
-        errors.append(f"Unexpected first FamiTracker block {tag!r}.")
-        return ProbeResult(path, "ftm", False, "FTMSong", tuple(warnings), tuple(errors), metadata)
-
-    # Lightweight header-only scan of block tags to identify 0CC / Dn dialects
-    scanned_tags: set[bytes] = set()
-    pos = magic_len + 4
-    for _ in range(64):
-        if pos + 3 <= len(data) and data[pos : pos + 3] == b"END":
-            break
-        if pos + 24 > len(data):
-            break
-        btag = data[pos : pos + 16].split(b"\x00", 1)[0]
-        if btag == b"END":
-            break
-        scanned_tags.add(btag)
-        bsize = struct.unpack_from("<I", data, pos + 20)[0]
-        next_pos = pos + 24 + bsize
-        if next_pos <= pos or next_pos > len(data):
-            break
-        pos = next_pos
-
+    scanned_tags = scan_res
     lower_path = path.lower()
     if is_dn_magic or (scanned_tags & _DN_INDICATOR_BLOCKS) or lower_path.endswith(".dnm"):
         metadata["variant"] = "dn"
@@ -594,7 +600,10 @@ def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
         else:
             song.engine_speed = 0
     else:
-        song.engine_speed = pr.read_u32le()
+        raw_engine_speed = pr.read_u32le()
+        if raw_engine_speed > 800:
+            raise FormatError(f"Invalid FamiTracker engine_speed {raw_engine_speed} (expected 0..800).")
+        song.engine_speed = raw_engine_speed
     song.vibrato_style = pr.read_u32le() if pver >= 3 else 0
     if pver >= 9:
         _sweep_reset = pr.read_u32le()
@@ -1112,7 +1121,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
             ch_ids.append(cand)
             used_ids.add(cand)
     for ch in range(n_channels):
-        hw.write_u8(ch_ids[ch] & 0xFF)
+        hw.write_u8(_check_save_int(ch_ids[ch], 0, 255, f"channel_ids[{ch}]"))
         for sub in subsongs:
             hw.write_u8(sub.effect_columns[ch] - 1)
     _write_block(w, b"HEADER", 3, hw.to_bytes())
@@ -1132,21 +1141,24 @@ def serialize_ftm(song: FTMSong) -> bytes:
             ins_w.write_u32le(len(inst.sequences))
             for en, sidx in inst.sequences:
                 ins_w.write_u8(1 if en else 0)
-                ins_w.write_u8(sidx & 0xFF)
+                ins_w.write_u8(_check_save_int(sidx, 0, 255, "instrument sequence index"))
             if inst.inst_type == INST_2A03:
                 for note_i in range(96):
                     smp, pitch, delta = inst.dpcm_keymap.get(note_i, (0, 0, -1))
-                    ins_w.write_u8(smp & 0xFF)
-                    ins_w.write_u8(pitch & 0xFF)
-                    ins_w.write_i8(max(-128, min(127, delta)))
+                    ins_w.write_u8(_check_save_int(smp, 0, 255, "dpcm sample index"))
+                    ins_w.write_u8(_check_save_int(pitch, 0, 255, "dpcm pitch"))
+                    d_val = _check_save_int(delta, I32_MIN, I32_MAX, "dpcm delta")
+                    ins_w.write_i8(max(-128, min(127, d_val)))
         elif inst.inst_type == INST_VRC7:
             ins_w.write_u32le(_check_save_int(inst.vrc7_patch, 0, 0xFFFFFFFF, "vrc7_patch"))
-            ins_w.write_bytes((inst.vrc7_regs + b"\x00" * 8)[:8])
+            if not isinstance(inst.vrc7_regs, (bytes, bytearray)):
+                raise FormatError(f"Expected bytes for vrc7_regs, got {type(inst.vrc7_regs).__name__}.")
+            ins_w.write_bytes((bytes(inst.vrc7_regs) + b"\x00" * 8)[:8])
         elif inst.inst_type == INST_FDS:
             for b in (inst.fds_wave + [0] * 64)[:64]:
-                ins_w.write_u8(b & 0xFF)
+                ins_w.write_u8(_check_save_int(b, 0, 255, "fds_wave byte"))
             for b in (inst.fds_mod_table + [0] * 32)[:32]:
-                ins_w.write_u8(b & 0xFF)
+                ins_w.write_u8(_check_save_int(b, 0, 255, "fds_mod_table byte"))
             ins_w.write_u32le(_check_save_int(inst.fds_mod_rate, 0, 0xFFFFFFFF, "fds_mod_rate"))
             ins_w.write_u32le(_check_save_int(inst.fds_mod_depth, 0, 0xFFFFFFFF, "fds_mod_depth"))
             ins_w.write_u32le(_check_save_int(inst.fds_mod_delay, 0, 0xFFFFFFFF, "fds_mod_delay"))
@@ -1161,7 +1173,8 @@ def serialize_ftm(song: FTMSong) -> bytes:
                 ins_w.write_i32le(_check_save_int(seq.release, I32_MIN, I32_MAX, "fds sequence release"))
                 ins_w.write_u32le(_check_save_int(seq.setting, 0, 0xFFFFFFFF, "fds sequence setting"))
                 for v in seq.data:
-                    ins_w.write_i8(max(-128, min(127, v)))
+                    v_i = _check_save_int(v, I32_MIN, I32_MAX, "fds sequence step")
+                    ins_w.write_i8(max(-128, min(127, v_i)))
         elif inst.inst_type == INST_N163:
             _check_save_int(inst.n163_wave_size, 0, 256, "n163_wave_size")
             if len(inst.n163_waves) > 64:
@@ -1171,13 +1184,13 @@ def serialize_ftm(song: FTMSong) -> bytes:
             ins_w.write_u32le(len(inst.sequences))
             for en, sidx in inst.sequences:
                 ins_w.write_u8(1 if en else 0)
-                ins_w.write_u8(sidx & 0xFF)
+                ins_w.write_u8(_check_save_int(sidx, 0, 255, "n163 sequence index"))
             ins_w.write_u32le(inst.n163_wave_size)
             ins_w.write_u32le(_check_save_int(inst.n163_wave_pos, 0, 0xFFFFFFFF, "n163_wave_pos"))
             ins_w.write_u32le(len(inst.n163_waves))
             for wave in inst.n163_waves:
                 for b in (wave + [0] * inst.n163_wave_size)[: inst.n163_wave_size]:
-                    ins_w.write_u8(b & 0xFF)
+                    ins_w.write_u8(_check_save_int(b, 0, 255, "n163 wave sample"))
         try:
             name_bytes = encode_text_once(inst.name, encoding="latin-1", what="Instrument name")
         except (TypeError, ValueError) as exc:
@@ -1204,7 +1217,8 @@ def serialize_ftm(song: FTMSong) -> bytes:
             sw.write_u8(len(s.data))
             sw.write_i32le(_check_save_int(s.loop, I32_MIN, I32_MAX, "sequence.loop"))
             for v in s.data:
-                sw.write_i8(max(-128, min(127, v)))
+                v_i = _check_save_int(v, I32_MIN, I32_MAX, "sequence step")
+                sw.write_i8(max(-128, min(127, v_i)))
         for s in seqs:
             sw.write_i32le(_check_save_int(s.release, I32_MIN, I32_MAX, "sequence.release"))
             sw.write_u32le(_check_save_int(s.setting, 0, 0xFFFFFFFF, "sequence.setting"))
@@ -1221,7 +1235,8 @@ def serialize_ftm(song: FTMSong) -> bytes:
             sw.write_i32le(_check_save_int(s.release, I32_MIN, I32_MAX, "sequence.release"))
             sw.write_u32le(_check_save_int(s.setting, 0, 0xFFFFFFFF, "sequence.setting"))
             for v in s.data:
-                sw.write_i8(max(-128, min(127, v)))
+                v_i = _check_save_int(v, I32_MIN, I32_MAX, "sequence step")
+                sw.write_i8(max(-128, min(127, v_i)))
         _write_block(w, tag, 1, sw.to_bytes())
 
     _emit_seq_v6(b"SEQUENCES", by_chip["2a03"])
@@ -1357,9 +1372,9 @@ def serialize_ftm(song: FTMSong) -> bytes:
         bw = BinaryWriter()
         bw.write_u32le(len(song.bookmarks))
         for bm in song.bookmarks:
-            bw.write_u8(bm.track & 0xFF)
-            bw.write_u8(bm.frame & 0xFF)
-            bw.write_u8(bm.row & 0xFF)
+            bw.write_u8(_check_save_int(bm.track, 0, 255, "bookmark.track"))
+            bw.write_u8(_check_save_int(bm.frame, 0, 255, "bookmark.frame"))
+            bw.write_u8(_check_save_int(bm.row, 0, 255, "bookmark.row"))
             bw.write_u32le(_check_save_int(bm.highlight1, 0, 0xFFFFFFFF, "bookmark.highlight1"))
             bw.write_u32le(_check_save_int(bm.highlight2, 0, 0xFFFFFFFF, "bookmark.highlight2"))
             bw.write_u8(1 if bm.persist else 0)

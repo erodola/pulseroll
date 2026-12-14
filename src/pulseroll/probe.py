@@ -189,7 +189,7 @@ def detect_format(
             return True
         return False
 
-    data, is_complete = _io.peek_progressive(
+    data, _ = _io.peek_progressive(
         source,
         initial_bytes=_INITIAL_PEEK_BYTES,
         extended_bytes=_EXTENDED_PEEK_BYTES,
@@ -198,9 +198,7 @@ def detect_format(
     )
     if matched_bounded:
         return matched_bounded[0].name
-    if is_complete:
-        return _detect_format_from_data(name, data)
-    return _detect_format_from_data(name, _io.peek(source))
+    return _detect_format_from_data(name, data)
 
 
 def detect_format_from_bytes(
@@ -234,7 +232,7 @@ def probe_file(
             return True
         return False
 
-    data, is_complete = _io.peek_progressive(
+    data, _ = _io.peek_progressive(
         source,
         initial_bytes=_INITIAL_PEEK_BYTES,
         extended_bytes=_EXTENDED_PEEK_BYTES,
@@ -246,9 +244,7 @@ def probe_file(
         if res.path != display:
             res = replace(res, path=display)
         return res
-    if is_complete:
-        return _probe_data(display, data, name)
-    return _probe_data(display, _io.peek(source), name)
+    return _probe_data(display, data, name)
 
 
 def probe_bytes(
