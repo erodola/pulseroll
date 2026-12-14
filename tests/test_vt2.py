@@ -201,7 +201,7 @@ def test_vt2_validation_parity_and_error_handling() -> None:
         bad_ord.to_bytes()
 
     bad_info = song.copy()
-    bad_info.info = "Sneaky [/Info] injection"
+    bad_info.info = "Line 1\n[/Info]\nLine 2"
     with pytest.raises(FormatError):
         bad_info.to_bytes()
 
@@ -536,18 +536,18 @@ def test_vt2_bulk_editing_and_variable_pattern_lengths() -> None:
     assert tr1 is not None and tr1.n_rows == 12
     assert load_song_from_bytes(s_var.to_bytes()).get_cell(1, 10, 1).note == "G-4"
 
-    # 4. copy_track_from() supports variable length (1..256) and copies/clears cell_env_orn
+    # 4. copy_track_from() supports variable length (1..256) on fresh patterns & enforces equal lengths
     src = VT2Song(n_rows=10)
     src.set_note(0, 8, 0, "F-4", instrument=0)
     src.set_cell_envelope(0, 8, 0, 0xA)
     src.set_cell_ornament(0, 8, 0, 3)
 
     dst = VT2Song(n_rows=4)
-    dst.set_cell_envelope(0, 0, 2, 0xF)
-    dst.copy_track_from(src, 0, 0, 2, 0)
-    assert dst.get_track(2, 0) is not None and dst.get_track(2, 0).n_rows == 10  # type: ignore[union-attr]
-    assert (0, 0, 2) not in dst.cell_env_orn
-    assert dst.cell_env_orn.get((0, 8, 2)) == (0xA, 3)
+    with pytest.raises(ValueError, match="rows"):
+        dst.copy_track_from(src, 0, 0, 2, 0)
+    dst.copy_track_from(src, 0, 0, 2, 1)
+    assert dst.get_track(2, 1) is not None and dst.get_track(2, 1).n_rows == 10  # type: ignore[union-attr]
+    assert dst.cell_env_orn.get((1, 8, 2)) == (0xA, 3)
 
     # 5. clear_cell() and clear_channel_notes() clear cell_env_orn
     s_clr = VT2Song(n_rows=4)
@@ -558,7 +558,7 @@ def test_vt2_bulk_editing_and_variable_pattern_lengths() -> None:
     assert s_clr.get_cell(0, 0, 0).note == ""
     assert s_clr.get_cell(0, 0, 0).get_effect(0) == Effect("B0", 0x04)
     assert s_clr.get_cell_envelope(0, 0, 0) == 0
-    assert s_clr.get_cell_ornament(0, 0, 0) == 0
+    assert s_clr.get_cell_ornament(0, 0, 0) is None
 
     s_clr.set_note(0, 2, 1, "E-4")
     s_clr.set_cell_envelope(0, 2, 1, 0xC)
@@ -592,4 +592,115 @@ def test_vt2_nested_diff_coordinates_and_max_differences() -> None:
     # max_differences must be enforced strictly across nested second_chip diffing
     capped = a.diff(b, max_differences=2)
     assert len(capped) == 2
+
+
+def test_vt2_v092_wave1_audit_regressions() -> None:
+    # 1. Inline [/Info] inside [Info] block round-trips cleanly; standalone [/Info] line rejected
+    raw_inline = (
+        b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n"
+        b"[Pattern0]\n....|..|--- .... ....|--- .... ....|--- .... ....\n"
+        b"[Info]\nSee tag [/Info] in text\n[/Info]\n"
+    )
+    s_inline = load_song_from_bytes(raw_inline)
+    assert isinstance(s_inline, VT2Song)
+    assert s_inline.info == "See tag [/Info] in text"
+    rt_inline = load_song_from_bytes(s_inline.to_bytes())
+    assert s_inline.diff(rt_inline) == []
+
+    # 2. Pattern Ornament=0 ('..0.' / '1F0F') preserved distinctly from unset '.' ('....')
+    raw_orn0 = (
+        b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n"
+        b"[Pattern0]\n"
+        b"....|..|C-4 1F0F ....|--- ..0. ....|--- .... ....\n"
+    )
+    s_orn0 = load_song_from_bytes(raw_orn0)
+    assert isinstance(s_orn0, VT2Song)
+    assert s_orn0.get_cell_ornament(0, 0, 0) == 0
+    assert s_orn0.get_cell_ornament(0, 0, 1) == 0
+    assert s_orn0.get_cell_ornament(0, 0, 2) is None
+    saved_orn0 = s_orn0.to_bytes().decode("utf-8")
+    assert "C-4 1F0F ....|--- ..0. ....|--- .... ...." in saved_orn0
+    assert s_orn0.diff(load_song_from_bytes(saved_orn0.encode("utf-8"))) == []
+
+    # 3. Canonical Tne/tne sample flags emitted on save
+    s_flags = VT2Song(n_rows=2)
+    s_flags.instruments = [
+        VT2Sample(
+            index=1,
+            lines=[
+                VT2SampleLine(tone=True, noise=False, envelope=False, volume=15),
+                VT2SampleLine(tone=False, noise=True, envelope=True, volume=8),
+                VT2SampleLine(tone=False, noise=False, envelope=False, volume=0),
+            ],
+            loop=0,
+        )
+    ]
+    text_flags = s_flags.to_bytes().decode("utf-8")
+    assert "Tne +000_ +00_ F_ L" in text_flags
+    assert "tNE +000_ +00_ 8_" in text_flags
+    assert "tne +000_ +00_ 0_" in text_flags
+
+    # 4. Strict pattern delimiters and strict sample lines reject corruption
+    bad_pat_delim = (
+        b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n"
+        b"[Pattern0]\n....X..XC-4X1..FX....X---X....X....X---X....X....\n"
+    )
+    with pytest.raises(FormatError):
+        load_song_from_bytes(bad_pat_delim)
+
+    bad_pat_space = (
+        b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n"
+        b"[Pattern0]\n....|..|C-4X1..FX....|--- .... ....|--- .... ....\n"
+    )
+    with pytest.raises(FormatError):
+        load_song_from_bytes(bad_pat_space)
+
+    for bad_smp_line in (
+        b"Tne +000_ +00_ -123_\n",
+        b"Tne garbage +000_ +00_ F_\n",
+        b"Tne +000_ +00_ F_ EXTRA\n",
+    ):
+        raw_bad_smp = (
+            b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n[Sample1]\n"
+            + bad_smp_line
+            + b"[Pattern0]\n....|..|--- .... ....|--- .... ....|--- .... ....\n"
+        )
+        with pytest.raises(FormatError):
+            load_song_from_bytes(raw_bad_smp)
+
+    # 5. Leading/trailing whitespace preserved in Title, Author, extra_metadata
+    s_ws = VT2Song(n_rows=2, title="  Spaced Title  ", author="  Spaced Author  ")
+    s_ws.extra_metadata = {"Custom": "  keep spaces  "}
+    rt_ws = load_song_from_bytes(s_ws.to_bytes())
+    assert isinstance(rt_ws, VT2Song)
+    assert rt_ws.title == "  Spaced Title  "
+    assert rt_ws.author == "  Spaced Author  "
+    assert rt_ws.extra_metadata == {"Custom": "  keep spaces  "}
+    assert s_ws.diff(rt_ws) == []
+
+    # 6. probe_vt2 rejects >2 [Module] blocks, corrupt 2nd chip, and missing PlayOrder+patterns
+    pat_blk = b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n[Pattern0]\n....|..|--- .... ....|--- .... ....|--- .... ....\n"
+    three_chips = pat_blk + b"\n" + pat_blk + b"\n" + pat_blk
+    assert not probe_bytes(three_chips).supported
+
+    corrupt_chip2 = pat_blk + b"\n[Module]\nTitle=MissingFlag\nPlayOrder=0\n"
+    assert not probe_bytes(corrupt_chip2).supported
+
+    no_po_no_pat = b"[Module]\nVortexTrackerII=1\n[Sample1]\nTne +000_ +00_ F_ L\n"
+    assert not probe_bytes(no_po_no_pat).supported
+
+    # 7. Direct Cell mutation Effect("00", 0) rejected cleanly on save & E#4/B#4 rejected on load
+    s_fx00 = VT2Song(n_rows=2)
+    s_fx00.get_cell_raw(0, 0, 0).effects = (Effect("00", 0),)
+    with pytest.raises(FormatError, match="Effect"):
+        s_fx00.to_bytes()
+
+    for bad_note in (b"E#4", b"B#4"):
+        raw_bad_note = (
+            b"[Module]\nVortexTrackerII=1\nPlayOrder=0\n"
+            b"[Pattern0]\n....|..|" + bad_note + b" .... ....|--- .... ....|--- .... ....\n"
+        )
+        with pytest.raises(FormatError):
+            load_song_from_bytes(raw_bad_note)
+
 

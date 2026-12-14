@@ -6,7 +6,7 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
-from ..._validation import encode_text_once, parse_note, semitone_to_note, validate_bool, validate_int
+from ..._validation import encode_text_once, parse_note, semitone_to_note, validate_bool, validate_float, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -91,7 +91,7 @@ class FTMSubsong(Subsong):
         tmp = validate_int(tempo, min_value=0, max_value=255, name="tempo")
         rows = validate_int(n_rows, min_value=1, max_value=256, name="n_rows")
         groove_flag = validate_bool(use_groove, name="use_groove")
-        self._engine_hz: float = float(engine_hz)
+        self._engine_hz: float = validate_float(engine_hz, min_value=0.001, name="engine_hz")
         self._speed: int = spd
         self._tempo: int = tmp
         self._use_groove: bool = groove_flag
@@ -160,7 +160,7 @@ class FTMSubsong(Subsong):
 
     @tick_hz.setter
     def tick_hz(self, value: float) -> None:
-        hz = float(value)
+        hz = validate_float(value, min_value=0.001, name="tick_hz")
         self._tick_hz = hz
         if not (self._tempo == 0 and abs(hz - self._engine_hz) < 1e-9):
             self._tempo = max(0, min(255, round(hz / 0.4)))
@@ -1359,7 +1359,20 @@ def serialize_ftm(song: FTMSong) -> bytes:
                 raise FormatError(str(exc)) from exc
         _write_block(w, b"BOOKMARKS", 1, bw.to_bytes())
 
-    if song.linear_pitch or global_semitone or global_cent:
+    has_dn_unknown = any(tag in _DN_INDICATOR_BLOCKS for tag, _, _ in song.unknown_blocks)
+    if song.variant == "dn":
+        if song.linear_pitch:
+            pew = BinaryWriter()
+            pew.write_u32le(1)
+            pew.write_i8(global_semitone)
+            pew.write_i8(global_cent)
+            _write_block(w, b"PARAMS_EXTRA", 2, pew.to_bytes())
+        if global_semitone or global_cent or not has_dn_unknown:
+            tw = BinaryWriter()
+            tw.write_i8(global_semitone)
+            tw.write_i8(global_cent)
+            _write_block(w, b"TUNING", 1, tw.to_bytes())
+    elif song.linear_pitch or global_semitone or global_cent:
         pew = BinaryWriter()
         pew.write_u32le(1 if song.linear_pitch else 0)
         pew.write_i8(global_semitone)

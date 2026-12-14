@@ -322,3 +322,31 @@ def test_audit_regressions_ftm_dpcm_effects_pal_grooves_and_security() -> None:
     bw.write_bytes(b"END")
     with pytest.raises(FormatError):
         FTMSong.from_bytes(bw.to_bytes())
+
+
+def test_ftm_v092_wave1_audit_regressions() -> None:
+    # 1. FTMSubsong.tick_hz.setter rejects bool, <= 0, NaN, Inf without mutating state
+    s = FTMSong(n_rows=4)
+    orig_hz = s.subsong.tick_hz
+    orig_tempo = s.subsong.tempo
+    with pytest.raises(TypeError):
+        s.subsong.tick_hz = True  # type: ignore[assignment]
+    for bad in (0.0, -5.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            s.subsong.tick_hz = bad
+    assert s.subsong.tick_hz == orig_hz
+    assert s.subsong.tempo == orig_tempo
+
+    # 2. variant="dn" preserves Dn-FamiTracker identity on save/reload without filename hint
+    dn = FTMSong(n_rows=4, variant="dn")
+    dn.global_semitone = -2
+    dn.global_cent = 15
+    raw_dn = dn.to_bytes()
+    assert raw_dn.startswith(b"FamiTracker Module")
+    assert probe_bytes(raw_dn).metadata["variant"] == "dn"
+    rt_dn = load_song_from_bytes(raw_dn)
+    assert isinstance(rt_dn, FTMSong)
+    assert rt_dn.variant == "dn" and rt_dn.tracker == "Dn-FamiTracker"
+    assert rt_dn.global_semitone == -2 and rt_dn.global_cent == 15
+    assert dn.diff(rt_dn) == []
+

@@ -674,11 +674,16 @@ class Song(ABC):
             else {validate_int(i, min_value=0, name="instrument") for i in instruments}
         )
         eff_orders = self._effective_n_orders(sub)
-        order_set = (
-            range(eff_orders)
-            if orders is None
-            else [validate_int(o, min_value=0, max_value=max(0, eff_orders - 1), name="order_idx") for o in orders]
-        )
+        if orders is None:
+            order_set: Sequence[int] = range(eff_orders)
+        else:
+            order_list = list(orders)
+            if eff_orders <= 0:
+                if order_list:
+                    raise ValueError("Subsong has no order entries.")
+                order_set = []
+            else:
+                order_set = [validate_int(o, min_value=0, max_value=eff_orders - 1, name="order_idx") for o in order_list]
         if delta == 0:
             return
 

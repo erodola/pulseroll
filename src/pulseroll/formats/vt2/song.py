@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import BinaryIO
 
-from ..._validation import validate_int
+from ..._validation import validate_int, validate_optional_int
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -99,7 +99,7 @@ class VT2Song(Song):
         self.ornaments: list[VT2Ornament] = [VT2Ornament(index=1)]
         self.instruments: list[VT2Sample] = [VT2Sample(index=1)]
         self.pattern_env_noise: dict[int, dict[int, tuple[int, int]]] = {}
-        self.cell_env_orn: dict[tuple[int, int, int], tuple[int, int]] = {}
+        self.cell_env_orn: dict[tuple[int, int, int], tuple[int, int | None]] = {}
         self._second_chip: VT2Song | None = None
 
     @property
@@ -209,7 +209,7 @@ class VT2Song(Song):
         pat = self._pat_for_order(order_idx)
         r = validate_int(row, min_value=0, max_value=self._pattern_len(pat) - 1, name="row")
         ch = validate_int(channel, min_value=0, max_value=2, name="channel")
-        return self.cell_env_orn.get((pat, r, ch), (0, 0))[0]
+        return self.cell_env_orn.get((pat, r, ch), (0, None))[0]
 
     def set_cell_envelope(self, order_idx: int, row: int, channel: int, envelope_type: int) -> None:
         """Set the per-channel AY envelope shape nibble (``0..15``) at ``(order_idx, row, channel)``."""
@@ -217,27 +217,27 @@ class VT2Song(Song):
         r = validate_int(row, min_value=0, max_value=self._pattern_len(pat) - 1, name="row")
         ch = validate_int(channel, min_value=0, max_value=2, name="channel")
         val = validate_int(envelope_type, min_value=0, max_value=15, name="envelope_type")
-        cur_orn = self.cell_env_orn.get((pat, r, ch), (0, 0))[1]
-        if val == 0 and cur_orn == 0:
+        cur_orn = self.cell_env_orn.get((pat, r, ch), (0, None))[1]
+        if val == 0 and cur_orn is None:
             self.cell_env_orn.pop((pat, r, ch), None)
         else:
             self.cell_env_orn[(pat, r, ch)] = (val, cur_orn)
 
-    def get_cell_ornament(self, order_idx: int, row: int, channel: int) -> int:
-        """Return the per-channel ornament number (``0..15``) at ``(order_idx, row, channel)``."""
+    def get_cell_ornament(self, order_idx: int, row: int, channel: int) -> int | None:
+        """Return the per-channel ornament number (``None`` = unset ``.``, ``0`` = disable, ``1..15`` = ornament)."""
         pat = self._pat_for_order(order_idx)
         r = validate_int(row, min_value=0, max_value=self._pattern_len(pat) - 1, name="row")
         ch = validate_int(channel, min_value=0, max_value=2, name="channel")
-        return self.cell_env_orn.get((pat, r, ch), (0, 0))[1]
+        return self.cell_env_orn.get((pat, r, ch), (0, None))[1]
 
-    def set_cell_ornament(self, order_idx: int, row: int, channel: int, ornament: int) -> None:
-        """Set the per-channel ornament number (``0..15``) at ``(order_idx, row, channel)``."""
+    def set_cell_ornament(self, order_idx: int, row: int, channel: int, ornament: int | None) -> None:
+        """Set the per-channel ornament number (``None`` = unset ``.``, ``0`` = disable, ``1..15`` = ornament)."""
         pat = self._pat_for_order(order_idx)
         r = validate_int(row, min_value=0, max_value=self._pattern_len(pat) - 1, name="row")
         ch = validate_int(channel, min_value=0, max_value=2, name="channel")
-        val = validate_int(ornament, min_value=0, max_value=15, name="ornament")
-        cur_env = self.cell_env_orn.get((pat, r, ch), (0, 0))[0]
-        if cur_env == 0 and val == 0:
+        val = validate_optional_int(ornament, min_value=0, max_value=15, name="ornament")
+        cur_env = self.cell_env_orn.get((pat, r, ch), (0, None))[0]
+        if cur_env == 0 and val is None:
             self.cell_env_orn.pop((pat, r, ch), None)
         else:
             self.cell_env_orn[(pat, r, ch)] = (cur_env, val)
@@ -295,6 +295,27 @@ class VT2Song(Song):
         dst_idx = validate_int(dst_track_idx, min_value=0, max_value=255, name="dst_track_idx")
         if src_track.n_rows > 256:
             raise ValueError(f"Source track has {src_track.n_rows} rows, which exceeds VT2 maximum 256.")
+        for other_ch in range(3):
+            if other_ch == dst_ch:
+                continue
+            other_tr = dst_sub.tracks[other_ch].get(dst_idx)
+            if other_tr is not None and other_tr.n_rows != src_track.n_rows:
+                raise ValueError(
+                    f"VT2 pattern {dst_idx} channel {other_ch} has {other_tr.n_rows} rows; "
+                    f"cannot copy {src_track.n_rows}-row track into channel {dst_ch}."
+                )
+        for r_key in self.pattern_env_noise.get(dst_idx, ()):
+            if r_key >= src_track.n_rows:
+                raise ValueError(
+                    f"VT2 pattern {dst_idx} has row envelope/noise at row {r_key}; "
+                    f"cannot resize pattern to {src_track.n_rows} rows."
+                )
+        for p_k, r_k, c_k in self.cell_env_orn:
+            if p_k == dst_idx and c_k != dst_ch and r_k >= src_track.n_rows:
+                raise ValueError(
+                    f"VT2 pattern {dst_idx} channel {c_k} has envelope/ornament at row {r_k}; "
+                    f"cannot resize pattern to {src_track.n_rows} rows."
+                )
 
         copied: dict[int, Cell] = {}
         max_cols = dst_sub.effect_columns[dst_ch]
@@ -325,7 +346,7 @@ class VT2Song(Song):
                 new_env_noise[ch0_remap[old_pat]] = dict(row_map)
         self.pattern_env_noise = new_env_noise
 
-        new_cell_eo: dict[tuple[int, int, int], tuple[int, int]] = {}
+        new_cell_eo: dict[tuple[int, int, int], tuple[int, int | None]] = {}
         for (old_pat, row, ch), val in self.cell_env_orn.items():
             new_pat = mapping.get((ch, old_pat))
             if new_pat is not None:
