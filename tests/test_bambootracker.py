@@ -574,3 +574,103 @@ def test_btm_v071_subsong_highlights_and_adpcm_invariants() -> None:
     s_smp.samples = [smp]
     rt_smp = load_song_from_bytes(s_smp.to_bytes(), filename="smp.btm")
     assert s_smp.diff(rt_smp) == []
+
+
+def test_btm_v093_wave2_audit_regressions() -> None:
+    from pulseroll.formats.bambootracker.instruments import (
+        PROP_ADPCM_PAN,
+        PROP_SSG_ENVELOPE,
+        PROP_SSG_WAVEFORM,
+    )
+
+    # 1. Non-printable / space ASCII effect IDs rejected at edit time and save time
+    s = BambooTrackerSong(n_rows=4)
+    for bad_code in ("\x00\x01", "0 ", " 1", "\x7fA"):
+        with pytest.raises(ValueError):
+            s.set_effect(0, 0, 0, Effect(bad_code, 0x10))
+    s_bad = BambooTrackerSong(n_rows=4)
+    s_bad.get_cell_raw(0, 0, 0).effects = (Effect("\x00\x01", 0x10),)
+    with pytest.raises(FormatError, match="printable"):
+        s_bad.to_bytes()
+
+    # 2. Effect("0C", None) halts timing identically to 0C00
+    s_halt = BambooTrackerSong(n_rows=8, tempo=150, speed=6)
+    s_halt.set_effect(0, 2, 0, Effect("0C", None))
+    s_halt_00 = BambooTrackerSong(n_rows=8, tempo=150, speed=6)
+    s_halt_00.set_effect(0, 2, 0, Effect("0C", 0))
+    rows_halt = list(s_halt.iter_playback_rows())
+    assert len(rows_halt) == 3
+    assert [r.ticks for r in rows_halt] == [6, 6, 6]
+    assert s_halt.get_duration() == pytest.approx(s_halt_00.get_duration())
+
+    # 3. Pre-v1.2.0 PROP_SSG_ENVELOPE reads legacy 16-bit subdata as signed i16le (0xFFFF -> -1)
+    def _sec(tag: bytes, payload: bytes) -> bytes:
+        return tag + struct.pack("<I", len(payload) + 4) + payload
+
+    def _u32s(t: str) -> bytes:
+        b = t.encode("utf-8")
+        return struct.pack("<I", len(b)) + b
+
+    mod_v101 = _u32s("v101") + _u32s("") + _u32s("") + _u32s("") + struct.pack("<II", 60, 4)
+    env_body = struct.pack("<HHhHBB", 1, 15, -1, 0, 0, 0)  # len=1, data=15, subdata=-1 (0xFFFF)
+    prop_env = bytes([PROP_SSG_ENVELOPE, 1, 0]) + struct.pack("<H", len(env_body) + 2) + env_body
+    sw_v101 = _u32s("S0") + struct.pack("<IBIBB", 150, 0x80, 6, 3, 0)
+    for ch in range(15):
+        tw = bytes([0, 0])
+        sw_v101 += struct.pack("<BI", ch, len(tw) + 4) + tw
+    body_v101 = (
+        _sec(b"MODULE  ", mod_v101)
+        + _sec(b"INSTRMNT", bytes([0]))
+        + _sec(b"INSTPROP", prop_env)
+        + _sec(b"GROOVE  ", bytes([0, 0, 2, 6, 6]))
+        + _sec(b"SONG    ", bytes([1, 0]) + struct.pack("<I", len(sw_v101) + 4) + sw_v101)
+    )
+    v101_raw = b"BambooTrackerMod" + struct.pack("<II", 8 + len(body_v101), 0x010001) + body_v101
+    s_v101 = load_song_from_bytes(v101_raw, filename="legacy101.btm")
+    assert isinstance(s_v101, BambooTrackerSong)
+    assert s_v101.properties.sequences[(PROP_SSG_ENVELOPE, 0)].subdata == [-1]
+
+    # 4. BTMSequence validation: release_pos >= len(data), SSG subdata default [-1], dict-key mismatch, ADPCM pan bounds
+    with pytest.raises(ValueError, match="release_pos"):
+        BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[0, 12], release_type=1, release_pos=2)
+
+    ssg_w = BTMSequence(prop_id=PROP_SSG_WAVEFORM, index=0, data=[0, 1])
+    assert ssg_w.subdata == [-1, -1]
+    s_seq = BambooTrackerSong(n_rows=4)
+    s_seq.properties.sequences[(PROP_SSG_WAVEFORM, 0)] = ssg_w
+    assert s_seq.diff(load_song_from_bytes(s_seq.to_bytes())) == []
+
+    # Dict-key mismatch raises FormatError
+    s_mismatch = BambooTrackerSong(n_rows=4)
+    s_mismatch.properties.sequences[(PROP_SSG_WAVEFORM, 0)] = BTMSequence(prop_id=PROP_SSG_ENVELOPE, index=0, data=[15])
+    with pytest.raises(FormatError, match="mismatches"):
+        s_mismatch.to_bytes()
+
+    # PROP_ADPCM_PAN bounds match PROP_FM_PAN (non-empty, 0..3)
+    s_pan_bad = BambooTrackerSong(n_rows=4)
+    s_pan_bad.properties.sequences[(PROP_ADPCM_PAN, 0)] = BTMSequence(prop_id=PROP_ADPCM_PAN, index=0, data=[4])
+    with pytest.raises(FormatError, match="Pan"):
+        s_pan_bad.to_bytes()
+
+    # 5. Non-bytes _raw_adpcm -> FormatError; direct subsong.highlight_a/b edit syncs & saves; extra fx col -> FormatError
+    s_adpcm = BambooTrackerSong(n_rows=4)
+    bad_smp = BTMADPCMSample(index=0, raw_adpcm=b"\x00\x01")
+    bad_smp._raw_adpcm = 12345  # type: ignore[assignment]
+    s_adpcm.samples = [bad_smp]
+    with pytest.raises(FormatError):
+        s_adpcm.to_bytes()
+
+    s_hl = BambooTrackerSong(n_rows=4)
+    s_hl.subsong.highlight_a = 8
+    s_hl.subsong.highlight_b = 24
+    assert s_hl.highlight_a == 8 and s_hl.highlight_b == 24
+    rt_hl = load_song_from_bytes(s_hl.to_bytes())
+    assert isinstance(rt_hl, BambooTrackerSong)
+    assert rt_hl.highlight_a == 8 and rt_hl.highlight_b == 24
+    assert s_hl.diff(rt_hl) == []
+
+    s_col = BambooTrackerSong(n_rows=4)
+    s_col.get_cell_raw(0, 0, 0).effects = (None, Effect("04", 0x42))  # effect_columns[0] == 1!
+    with pytest.raises(FormatError, match="effect_columns"):
+        s_col.to_bytes()
+

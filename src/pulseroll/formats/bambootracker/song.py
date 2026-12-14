@@ -117,7 +117,7 @@ class BambooTrackerSong(Song):
         n_ch = 16 if song_type == BTM_SONG_STANDARD else 19
         ch_names = list(BTM_STANDARD_CHANNEL_NAMES if song_type == BTM_SONG_STANDARD else BTM_FM3_EXPANDED_CHANNEL_NAMES)
         orders = OrderMatrix(n_ch, [[0] * n_ch], max_track_idx=MAX_BTM_PATTERNS - 1)
-        return BTMSubsong(
+        sub = BTMSubsong(
             n_ch,
             song_type=song_type,
             tempo=tempo,
@@ -133,6 +133,8 @@ class BambooTrackerSong(Song):
             channel_names=ch_names,
             restart_order=0,
         )
+        sub._owner = self
+        return sub
 
     @property
     def source_version(self) -> str:
@@ -159,7 +161,10 @@ class BambooTrackerSong(Song):
         self._highlight_a = v
         clamped = min(255, v)
         for sub in self.subsongs:
-            sub.highlight_a = clamped
+            if isinstance(sub, BTMSubsong):
+                sub._sub_highlight_a = clamped
+            else:
+                sub.highlight_a = clamped
 
     @property
     def highlight_b(self) -> int:
@@ -172,7 +177,10 @@ class BambooTrackerSong(Song):
         self._highlight_b = v
         clamped = min(255, v)
         for sub in self.subsongs:
-            sub.highlight_b = clamped
+            if isinstance(sub, BTMSubsong):
+                sub._sub_highlight_b = clamped
+            else:
+                sub.highlight_b = clamped
 
     def add_subsong(
         self,
@@ -233,8 +241,10 @@ class BambooTrackerSong(Song):
         if fx is None:
             return None
         code = fx.code.upper()
-        if len(code) != 2 or not code.isascii():
-            raise ValueError(f"BambooTracker effect code must be 2 ASCII characters, got {fx.code!r}.")
+        if len(code) != 2 or not all(0x21 <= ord(ch) <= 0x7E for ch in code):
+            raise ValueError(
+                f"BambooTracker effect code must be 2 printable non-space ASCII characters (0x21..0x7E), got {fx.code!r}."
+            )
         if code == "--" and fx.param is None:
             return None
         return Effect(code, fx.param)

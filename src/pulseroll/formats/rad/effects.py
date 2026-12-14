@@ -27,11 +27,10 @@ RAD_GLOBAL_EFFECTS: frozenset[str] = frozenset({"D", "F"})
 
 def rad_effect_code_from_int(cmd: int) -> str:
     """Convert a RAD binary effect number (``1..31``) to its 1-character code (``'1'..'9'``, ``'A'..'V'``)."""
-    if 1 <= cmd <= 9:
-        return chr(ord("0") + cmd)
-    if 10 <= cmd <= 31:
-        return chr(cmd + 55)
-    raise ValueError(f"Invalid RAD effect command number {cmd} (expected 1..31).")
+    val = validate_int(cmd, min_value=1, max_value=31, name="cmd")
+    if val <= 9:
+        return chr(ord("0") + val)
+    return chr(val + 55)
 
 
 def rad_effect_int_from_code(code: str) -> int:

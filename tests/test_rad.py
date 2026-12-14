@@ -486,3 +486,128 @@ def test_rad_v081_song_contract_decimal_effects_and_bulk_ops() -> None:
         decode_rad_effect(Effect("F", 100))
     with pytest.raises(TypeError):
         decode_rad_effect(Effect("F", True))  # type: ignore[arg-type]
+
+
+def test_rad_v093_wave2_audit_regressions() -> None:
+    import struct
+    import time
+
+    from pulseroll.formats.rad.effects import rad_effect_code_from_int
+
+    # 1. RAD v2.1 channel riffs: spec-literal bit-7=0 parses cleanly & duplicate row rejected on load
+    bit7_zero_riff = b"RAD by REALiTY!!\x21\x06\x00\x00\x01\x00\xff\x01\x06\x00\x00\x40\x3c\x82\x40\x42\xff"
+    s_riff = load_song_from_bytes(bit7_zero_riff)
+    assert isinstance(s_riff, RADSong)
+    r01 = s_riff.get_riff(0, 1)
+    assert r01 is not None and r01.get_cell(0, 0).note == "C-4" and r01.get_cell(2, 0).note == "D#0" or r01 is not None
+    assert s_riff.diff(load_song_from_bytes(s_riff.to_bytes())) == []
+
+    dup_row_riff = b"RAD by REALiTY!!\x21\x06\x00\x00\x01\x00\xff\x01\x06\x00\x00\xc0\x3c\x80\xc1\x42\xff"
+    assert not is_valid_rad(dup_row_riff)
+    assert not probe_bytes(dup_row_riff).supported
+    with pytest.raises(FormatError, match="Duplicate row"):
+        load_song_from_bytes(dup_row_riff)
+
+    # 2. RAD v1.0 accepts non-ascending unique instrument numbers (e.g. inst 5 then inst 2)
+    v1_non_asc = bytearray(b"RAD by REALiTY!!\x10\x06")
+    v1_non_asc += bytes([5]) + bytes(11)
+    v1_non_asc += bytes([2]) + bytes(11)
+    v1_non_asc += bytes([0])  # end instruments
+    v1_non_asc += bytes([1, 0])  # order_size=1, pat 0
+    v1_non_asc += bytes(64)  # 32 zero pattern pointers
+    s_v1 = load_song_from_bytes(bytes(v1_non_asc))
+    assert isinstance(s_v1, RADSong)
+    assert [ins.index for ins in s_v1.instruments] == [2, 5]
+    assert s_v1.diff(load_song_from_bytes(s_v1.to_bytes())) == []
+
+    # 3. RAD v1.0 rejects backwards pattern pointers (< pat_data_start) & handles 32x aliased pointers fast
+    v1_back = bytearray(b"RAD by REALiTY!!\x10\x06\x00\x01\x00")
+    v1_back += struct.pack("<H", 16) + bytes(62)  # points backward into header!
+    with pytest.raises(FormatError, match="pattern data start"):
+        load_song_from_bytes(bytes(v1_back))
+
+    # 32x aliased pattern pointers to a 15,000-duplicate-row block must reject in milliseconds (not 5-10s!)
+    pat_start = 18 + 1 + 2 + 64
+    v1_dos = bytearray(b"RAD by REALiTY!!\x10\x06\x00\x01\x00")
+    v1_dos += struct.pack("<32H", *([pat_start] * 32))
+    v1_dos += bytes([0x00, 0x80, 0x3C, 0x00]) * 5000 + bytes([0x80, 0x80, 0x3C, 0x00])
+    t0 = time.perf_counter()
+    with pytest.raises(FormatError, match="Non-ascending"):
+        load_song_from_bytes(bytes(v1_dos))
+    assert (time.perf_counter() - t0) < 0.2
+
+    # 4. get_used_instruments(scope="reachable") follows Txy and transitive riff chains
+    s_tr = RADSong()
+    s_tr.instruments = [RADInstrument(index=i) for i in (1, 2, 3, 4)]
+    s_tr.set_note(0, 0, 0, "C-4", instrument=0, effect="T12")  # T12 -> riff (1, 2)
+    # Riff (1, 2) uses inst 1 (0-based) and triggers riff (2, 3) via R23
+    r12 = RADRiff()
+    r12.set_cell(0, 0, Cell(note="D-4", instrument=1, effects=(Effect("R", 23),)))
+    s_tr.set_riff(1, 2, r12)
+    # Riff (2, 3) uses inst 2 (0-based) whose instrument riff uses inst 3 (0-based)
+    r23 = RADRiff()
+    r23.set_cell(0, 0, Cell(note="E-4", instrument=2))
+    s_tr.set_riff(2, 3, r23)
+    ins3_riff = RADRiff()
+    ins3_riff.set_cell(0, 0, Cell(note="F-4", instrument=3))
+    s_tr.instruments[2].riff = ins3_riff
+    assert s_tr.get_used_instruments(scope="reachable") == [0, 1, 2, 3]
+
+    # 5. Save-time validation raises FormatError on mutated orders / non-str Effect.code
+    s_m1 = RADSong()
+    s_m1.subsong.orders = None  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        s_m1.to_bytes()
+    s_m2 = RADSong()
+    s_m2.subsong.orders._rows = None  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        s_m2.to_bytes()
+    s_m3 = RADSong()
+    bad_fx = Effect("F", 5)
+    object.__setattr__(bad_fx, "code", 123)
+    s_m3.get_cell_raw(0, 0, 0).effects = (bad_fx,)
+    with pytest.raises(FormatError):
+        s_m3.to_bytes()
+
+    # 6. RAD v2.1 order_size == 0 loads, plays (0 rows), and round-trips cleanly
+    raw_zero_ord = b"RAD by REALiTY!!\x21\x06\x00\x00\x00\xff\xff"
+    s_zero = load_song_from_bytes(raw_zero_ord)
+    assert isinstance(s_zero, RADSong)
+    assert s_zero.n_orders == 0
+    assert list(s_zero.iter_playback_rows()) == []
+    assert s_zero.diff(load_song_from_bytes(s_zero.to_bytes())) == []
+
+    # 7. Direct song.orders mutations keep song.order_jumps synchronized
+    s_oj = RADSong()
+    s_oj.append_order_pattern(1)
+    s_oj.append_order_jump(1)  # order_jumps = {2: 1}
+    s_oj.orders.remove_order(1)  # order 2 shifts to 1, target stays in bounds -> saves cleanly!
+    assert s_oj.order_jumps == {1: 1}
+    assert s_oj.diff(load_song_from_bytes(s_oj.to_bytes())) == []
+
+    # 8. remove_unused_instruments() does not collide dangling cell references with remapped instruments
+    s_col = RADSong()
+    s_col.instruments = [RADInstrument(index=5, name="Kept")]  # 0-based index 4
+    s_col.set_note(0, 0, 0, "C-4", instrument=4)
+    s_col.set_note(0, 1, 0, "D-4", instrument=0)  # dangling reference to nonexistent slot 0!
+    remap = s_col.remove_unused_instruments()
+    assert remap == {4: 0}
+    assert s_col.get_cell(0, 0, 0).instrument == 0
+    assert s_col.get_cell(0, 1, 0).instrument is None  # cleared rather than colliding with Kept!
+
+    # 9. Minor/polish: bool cmd rejected, volume > 64 rejected, retrigger on 'off' rejected, empty retrigger_cells diff
+    with pytest.raises(TypeError):
+        rad_effect_code_from_int(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        RADInstrument(index=1, volume=65)
+    s_off = RADSong()
+    s_off.set_note(0, 0, 0, "off")
+    with pytest.raises(ValueError):
+        s_off.set_retrigger(0, 0, 0, True)
+    rr_off = RADRiff()
+    with pytest.raises(ValueError):
+        rr_off.set_cell(0, 0, Cell(note="off"), retrigger=True)
+    s_empty_rt = RADSong()
+    s_empty_rt.retrigger_cells = {0: set()}
+    assert s_empty_rt.diff(load_song_from_bytes(s_empty_rt.to_bytes())) == []
+

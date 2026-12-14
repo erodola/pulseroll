@@ -10,9 +10,9 @@ from ..._validation import validate_bool, validate_int, validate_optional_int
 from ...effects import Effect, EffectInfo
 from ...song import UNSET, Song
 from ...timing import TimingSetup
-from ...types import Cell, OrderMatrix, Subsong, Track
+from ...types import Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView
-from .codec import load_rad_into, serialize_rad
+from .codec import _RADOrderMatrix, load_rad_into, serialize_rad
 from .effects import RAD_GLOBAL_EFFECTS, decode_rad_effect, rad_effect_int_from_code
 from .instruments import (
     RAD_CHANNEL_NAMES,
@@ -58,7 +58,8 @@ class RADSong(Song):
     GLOBAL_EFFECT_CODES = RAD_GLOBAL_EFFECTS
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
-    _DIFF_PROPERTIES = ("speed", "slow_timer", "bpm")
+    _DIFF_SKIP = frozenset({"retrigger_cells"})
+    _DIFF_PROPERTIES = ("speed", "slow_timer", "bpm", "effective_retrigger_cells")
 
     def __init__(
         self,
@@ -88,7 +89,12 @@ class RADSong(Song):
         self.retrigger_cells: dict[int, set[tuple[int, int]]] = {}
         self.riffs: dict[tuple[int, int], RADRiff] = {}
 
-        orders = OrderMatrix(RAD_N_CHANNELS, [[0] * RAD_N_CHANNELS], max_track_idx=RAD_MAX_PATTERNS - 1)
+        orders = _RADOrderMatrix(
+            self.order_jumps,
+            RAD_N_CHANNELS,
+            [[0] * RAD_N_CHANNELS],
+            max_track_idx=RAD_MAX_PATTERNS - 1,
+        )
         sub = Subsong(
             RAD_N_CHANNELS,
             n_rows=RAD_PATTERN_ROWS,
@@ -119,6 +125,11 @@ class RADSong(Song):
         if self.subsongs:
             self.subsongs[0].tick_hz = self._compute_tick_hz()
             self.subsongs[0].speeds = [self._speed]
+
+    @property
+    def effective_retrigger_cells(self) -> dict[int, set[tuple[int, int]]]:
+        """Return :attr:`retrigger_cells` pruned of empty per-pattern sets."""
+        return {k: v for k, v in self.retrigger_cells.items() if v}
 
     @property
     def source_version(self) -> str:
@@ -209,9 +220,10 @@ class RADSong(Song):
                     f"Cannot enable retrigger at empty cell (pattern={p}, row={r}, ch={c}); set a note first."
                 )
             cell = tr.peek_cell(r)
-            if not cell.note or cell.instrument is not None:
+            if not cell.note or cell.note == "off" or cell.instrument is not None:
                 raise ValueError(
-                    f"RAD retrigger flag requires a note without an explicit instrument at (pattern={p}, row={r}, ch={c})."
+                    f"RAD retrigger flag requires a pitch note (not 'off') without an explicit instrument "
+                    f"at (pattern={p}, row={r}, ch={c})."
                 )
             self.retrigger_cells.setdefault(p, set()).add((r, c))
         else:
@@ -295,7 +307,7 @@ class RADSong(Song):
             tr = sub.get_track(channel, pat_idx)
             if tr is not None and row < tr.n_rows:
                 updated = tr.peek_cell(row)
-                if not updated.note or updated.instrument is not None:
+                if not updated.note or updated.note == "off" or updated.instrument is not None:
                     self.set_retrigger(pat_idx, row, channel, False)
 
     def clear_cell(
@@ -482,29 +494,46 @@ class RADSong(Song):
                 seen_set.add(inst)
                 seen.append(inst)
 
+        riff_queue: list[tuple[int, int]] = []
+        visited_riffs: set[tuple[int, int]] = set()
+
+        def _enqueue_riff(key: tuple[int, int]) -> None:
+            if key in self.riffs and key not in visited_riffs:
+                visited_riffs.add(key)
+                riff_queue.append(key)
+
+        def _scan_effects(effects: Sequence[Effect | None]) -> None:
+            for fx in effects:
+                if fx is not None and fx.code.upper() in ("R", "T") and fx.param is not None:
+                    _enqueue_riff((fx.param // 10, fx.param % 10))
+
         if scope in ("order", "all"):
             for r_key in sorted(self.riffs):
-                riff = self.riffs[r_key]
-                for pos in sorted(riff.cells):
-                    _record(riff.cells[pos].instrument)
-        else:  # reachable: also inspect any global channel riff triggered by reachable Rxy effects
+                _enqueue_riff(r_key)
+        else:  # reachable: also follow Rxy and Txy global channel riff triggers transitively
             for row_view in self._iter_reachable_rows_for_used(subsong):
                 for cell_view in row_view.cells:
-                    for fx in cell_view.effects:
-                        if fx is not None and fx.code.upper() == "R" and fx.param is not None:
-                            triggered_riff = self.riffs.get((fx.param // 10, fx.param % 10))
-                            if triggered_riff is not None:
-                                for pos in sorted(triggered_riff.cells):
-                                    _record(triggered_riff.cells[pos].instrument)
+                    _scan_effects(cell_view.effects)
 
         inst_by_0based = {ins.index - 1: ins for ins in self.instruments}
-        idx = 0
-        while idx < len(seen):
-            ins = inst_by_0based.get(seen[idx])
-            if ins is not None and ins.riff is not None:
-                for pos in sorted(ins.riff.cells):
-                    _record(ins.riff.cells[pos].instrument)
-            idx += 1
+        inst_idx = 0
+        riff_idx = 0
+        while inst_idx < len(seen) or riff_idx < len(riff_queue):
+            while riff_idx < len(riff_queue):
+                riff = self.riffs[riff_queue[riff_idx]]
+                riff_idx += 1
+                for pos in sorted(riff.cells):
+                    c = riff.cells[pos]
+                    _record(c.instrument)
+                    _scan_effects(c.effects)
+            while inst_idx < len(seen):
+                ins = inst_by_0based.get(seen[inst_idx])
+                inst_idx += 1
+                if ins is not None and ins.riff is not None:
+                    for pos in sorted(ins.riff.cells):
+                        c = ins.riff.cells[pos]
+                        _record(c.instrument)
+                        _scan_effects(c.effects)
 
         return sorted(seen) if order == "sorted" else seen
 
@@ -527,6 +556,14 @@ class RADSong(Song):
             ins.index = new_0 + 1
             new_insts.append(ins)
         self.instruments = new_insts
+        remapped_targets = set(remap.values())
+
+        def _remap_inst(inst_val: int) -> int | None:
+            if inst_val in remap:
+                return remap[inst_val]
+            if inst_val in existing_0based or inst_val in remapped_targets:
+                return None
+            return inst_val
 
         all_tracks_seen: set[int] = set()
         for _, _, tr in sub.iter_unique_tracks():
@@ -534,17 +571,21 @@ class RADSong(Song):
                 continue
             all_tracks_seen.add(id(tr))
             for r, cell in list(tr.iter_nonempty()):
-                if cell.instrument is not None and cell.instrument in existing_0based:
-                    updated = cell.copy()
-                    updated.instrument = remap.get(cell.instrument)
-                    tr.set_cell(r, updated)
+                if cell.instrument is not None:
+                    new_i = _remap_inst(cell.instrument)
+                    if new_i != cell.instrument:
+                        updated = cell.copy()
+                        updated.instrument = new_i
+                        tr.set_cell(r, updated)
 
         def _remap_riff(riff: RADRiff) -> None:
             for pos, cell in list(riff.cells.items()):
-                if cell.instrument is not None and cell.instrument in existing_0based:
-                    updated = cell.copy()
-                    updated.instrument = remap.get(cell.instrument)
-                    riff.cells[pos] = updated
+                if cell.instrument is not None:
+                    new_i = _remap_inst(cell.instrument)
+                    if new_i != cell.instrument:
+                        updated = cell.copy()
+                        updated.instrument = new_i
+                        riff.cells[pos] = updated
 
         for riff in self.riffs.values():
             _remap_riff(riff)

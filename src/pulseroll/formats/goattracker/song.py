@@ -388,12 +388,16 @@ class GoatTrackerSong(Song):
 
     def _initial_tempo_register(self) -> int:
         # GoatTracker 2 convention: instrument 63 (0-based 62) with ad >= 2 and wave_ptr == 0 sets initial tempo.
+        # Matches Fxx / gplay.c initsong(): decrement only when >= 3 so ad == 2 stays 2 (3 ticks) rather than funktempo.
         if (
             len(self.instruments) >= MAX_GT_INSTRUMENTS
             and self.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
             and self.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
         ):
-            return self.instruments[MAX_GT_INSTRUMENTS - 1].ad - 1
+            nt = self.instruments[MAX_GT_INSTRUMENTS - 1].ad
+            if nt >= 3:
+                nt -= 1
+            return nt
         return DEFAULT_GT_TEMPO * self._speed_multiplier - 1
 
     def _timing_setup(self, subsong: int) -> TimingSetup:
@@ -530,7 +534,18 @@ class GoatTrackerSong(Song):
                                 active[ch] = False
                             else:
                                 step_idx[ch] = ol.loop_step
-                                rep_rem[ch] = ol.steps[step_idx[ch]].repeat - 1
+                                target_step = ol.steps[step_idx[ch]]
+                                has_tr = target_step.transpose is not None
+                                has_rep = target_step.repeat > 1
+                                rep_byte_pos = (
+                                    0
+                                    if (target_step.repeat_before_transpose and has_tr and has_rep)
+                                    else (1 if (has_tr and has_rep) else 0)
+                                )
+                                if has_rep and ol.loop_prefix_skip > rep_byte_pos:
+                                    rep_rem[ch] = 0
+                                else:
+                                    rep_rem[ch] = target_step.repeat - 1
                         else:
                             rep_rem[ch] = ol.steps[step_idx[ch]].repeat - 1
 

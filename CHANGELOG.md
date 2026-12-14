@@ -4,6 +4,27 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-14
+
+Wave 2 cross-format audit hardening release for GoatTracker 2 (`.sng`), BambooTracker (`.btm`), and Reality AdLib Tracker (`.rad`) (`#68`, `#69`, `#70`).
+
+### Fixed
+- **GoatTracker 2 `.sng` order lists, `OrderMatrix` sync & timing (`#68`)**:
+  - Fixed order-list `0xD0` (`R0` = 16 extra repeats / 17 plays) decoding, timing, and serialization across `GoatOrderStep.repeat` (`1..17`), `_decode_order_list()`, and `_encode_order_list()`.
+  - Supported general GoatTracker 2 order-list modifier streams: trailing transpose before `0xFF` (`trailing_transpose`), `REPEAT`-before-`TRANSPOSE` (`repeat_before_transpose`), consecutive transposes/repeats, and mid-group `loop_offset` targets (`loop_prefix_skip`).
+  - Synchronized `GoatTrackerSong.orders` (`_GoatOrderMatrix`) bidirectionally with native `order_lists` so `orders[o, ch] = ...`, `set_transpose()`, `append_order()`, `insert_order()`, and `remove_order()` propagate cleanly to reads, playback, and `to_bytes()`.
+  - Fixed instrument 63 initial-tempo override for `ad == 2` to match `Fxx` (`>= 3` decrement guard -> 3 ticks/row) without triggering funktempo, raised `TruncatedDataError` on truncated headers, and surfaced deeper 6-channel stereo errors over early 3-channel errors.
+- **BambooTracker `.btm` effect validation, timing & sequences (`#69`)**:
+  - Enforced printable non-space ASCII (`0x21..0x7E`) for effect IDs in both `BambooTrackerSong._coerce_effect()` and `serialize_btm()`.
+  - Handled `Effect("0C", None)` (`Song End` with missing parameter) as an immediate halt in `extract_btm_timing_events()`.
+  - Decoded pre-v1.2.0 `PROP_SSG_ENVELOPE` legacy 16-bit subdata as signed `i16le` (`0xFFFF -> -1`).
+  - Hardened `BTMSequence` validation (`release_pos < len(data)` when `release_type != 0`, default `[-1]` subdata for SSG waveform/envelope, dict-key `(prop_id, index)` parity, and matching `PROP_ADPCM_PAN` bounds), wrapped `BTMADPCMSample._raw_adpcm` failures as `FormatError`, synchronized direct `BTMSubsong.highlight_a`/`highlight_b` edits back to `BambooTrackerSong`, rejected cell effects beyond `subsong.effect_columns[ch]` on save, and aligned `MAX_BTM_GROOVES = 128` with 7-bit `groove_idx`.
+- **Reality AdLib Tracker `.rad` v2.1 riffs, v1.0 parser & reachability (`#70`)**:
+  - Updated `_parse_v2_pattern(..., single_cell_per_row=True)` for RAD v2.1 channel riffs so spec-literal `bit 7 = 0` cells parse cleanly and duplicate rows on the same row index are rejected symmetrically with `serialize_rad()`.
+  - Accepted non-ascending unique instrument numbers in RAD v1.0 (`0x10`), rejected backwards v1.0 pattern pointers (`< pat_data_start`), enforced strictly ascending unique rows/channels in `_parse_v1_pattern()`, and memoized aliased v1.0 pattern pointers to eliminate CPU DoS.
+  - Followed both `Rxy` and `Txy` and transitive riff/instrument-riff chains in `RADSong.get_used_instruments(scope="reachable")`.
+  - Supported empty 0-order RAD v2.1 modules (`order_size == 0`), synchronized `song.orders` insert/remove mutations with `song.order_jumps`, prevented dangling instrument collisions in `remove_unused_instruments()`, converted mutated container errors to `FormatError`, rejected `bool` in `rad_effect_code_from_int()`, clamped `RADInstrument.volume` to `0..64`, disallowed retrigger on `note="off"`, and normalized empty `retrigger_cells` sets in `diff()`.
+
 ## [0.9.2] - 2026-12-14
 
 Wave 1 cross-format audit hardening release for DefleMask (`.dmf`), Vortex Tracker II (`.vt2`), FamiTracker (`.ftm`/`.0cc`/`.dnm`), and core `Song.transpose()` (`#65`, `#66`, `#67`).
