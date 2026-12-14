@@ -138,11 +138,9 @@ class _DiffCollector:
             self.compare_fields(section, index, fa, fb, prefix=prefix)
             if self.buffers:
                 wa, wb = a._pending, b._pending
-                if wa is not None and wb is not None and wa[1] is wb[1]:
-                    if wa[0] != wb[0]:
-                        self._compare_buffer(section, index, f"{field}.raw", wa[0], wb[0])
-                else:
-                    self._compare_buffer(section, index, f"{field}.data", a._decoded_view(), b._decoded_view())
+                if wa is not None and wb is not None and wa[1] is wb[1] and wa[0] == wb[0]:
+                    return
+                self._compare_buffer(section, index, f"{field}.data", a._decoded_view(), b._decoded_view())
             return
         if isinstance(a, (array.array, bytes, bytearray, memoryview)) and isinstance(b, type(a)):
             if self.buffers or not field.endswith(("data", "waveform", "pcm")):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, BinaryIO
 
 from . import _io
@@ -122,7 +122,10 @@ def _probe_data(display_path: str, data: bytes, name: str) -> ProbeResult:
             metadata={},
         )
     spec = _BY_NAME[detected]
-    return spec.probe(display_path, data)
+    res = spec.probe(name or display_path, data)
+    if res.path != display_path:
+        res = replace(res, path=display_path)
+    return res
 
 
 def detect_format(

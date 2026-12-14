@@ -249,9 +249,10 @@ class SampleBuffer:
         self.loop_mode: int = validate_int(loop_mode, min_value=0, name="loop_mode")
         self._pending: tuple[bytes, Callable[[bytes], array.array[int]]] | None = pending
         self._data: array.array[int] | None = data
-        self._decoded_snapshot: bytes | None = None
+        self._decoded_snapshot: bytes | None = data.tobytes() if data is not None else None
         if data is None and pending is None:
             self._data = array.array("h" if depth == 16 else "b")
+            self._decoded_snapshot = b""
 
     @classmethod
     def from_numpy(
@@ -338,8 +339,9 @@ class SampleBuffer:
         return pcm_to_numpy(self._decoded_view(), normalized=normalized)
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SampleBuffer):
+        if type(other) is not type(self):
             return NotImplemented
+        assert isinstance(other, SampleBuffer)
         if (
             self.name != other.name
             or self.sample_rate != other.sample_rate
@@ -349,8 +351,13 @@ class SampleBuffer:
             or self.loop_mode != other.loop_mode
         ):
             return False
-        if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
-            return self._pending[0] == other._pending[0]
+        if (
+            self._pending is not None
+            and other._pending is not None
+            and self._pending[1] is other._pending[1]
+            and self._pending[0] == other._pending[0]
+        ):
+            return True
         return self._decoded_view() == other._decoded_view()
 
 
@@ -396,12 +403,16 @@ class Wavetable:
     @width.setter
     def width(self, value: int) -> None:
         w = validate_int(value, min_value=0, name="width")
+        if self._data is None:
+            if w == self._width:
+                return
+            _ = self.data
         self._width = w
-        if self._data is not None and len(self._data) != w:
-            if len(self._data) < w:
-                self._data.extend([0] * (w - len(self._data)))
-            else:
-                del self._data[w:]
+        assert self._data is not None
+        if len(self._data) < w:
+            self._data.extend([0] * (w - len(self._data)))
+        elif len(self._data) > w:
+            del self._data[w:]
 
     @classmethod
     def from_numpy(cls, arr: Any, *, max_val: int = 31, normalized: bool = True) -> Wavetable:
@@ -468,10 +479,16 @@ class Wavetable:
         return ((arr.astype(np.float32) / np.float32(self.max_val)) * np.float32(2.0)) - np.float32(1.0)
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Wavetable):
+        if type(other) is not type(self):
             return NotImplemented
+        assert isinstance(other, Wavetable)
         if self.width != other.width or self.max_val != other.max_val:
             return False
-        if self._pending is not None and other._pending is not None and self._pending[1] is other._pending[1]:
-            return self._pending[0] == other._pending[0]
+        if (
+            self._pending is not None
+            and other._pending is not None
+            and self._pending[1] is other._pending[1]
+            and self._pending[0] == other._pending[0]
+        ):
+            return True
         return self._decoded_view() == other._decoded_view()

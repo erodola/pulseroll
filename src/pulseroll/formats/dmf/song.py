@@ -6,7 +6,7 @@ import os
 from typing import BinaryIO
 
 from ..._validation import validate_bool, validate_int
-from ...effects import Effect, EffectInfo, parse_effect_text
+from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Subsong
@@ -195,22 +195,9 @@ class DMFSong(Song):
         raise NotImplementedError("DefleMask (.dmf) supports only one subsong.")
 
     def _coerce_effect(self, effect: object) -> Effect | None:
-        if effect is None:
+        fx = super()._coerce_effect(effect)
+        if fx is None:
             return None
-        if isinstance(effect, Effect):
-            fx = effect
-        elif isinstance(effect, str):
-            parsed = parse_effect_text(
-                effect,
-                code_width=self.EFFECT_CODE_WIDTH,
-                allow_missing_param=self.ALLOW_MISSING_EFFECT_PARAM,
-            )
-            if parsed is None:
-                return None
-            fx = parsed
-        else:
-            raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
-
         if fx.code == "..":
             if fx.param is None:
                 raise ValueError("DefleMask effect cannot have both empty code ('..') and empty parameter.")

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import array
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..._validation import validate_int
-from ...pcm import SampleBuffer, decode_dpcm_1bit, encode_dpcm_1bit
+from ...pcm import SampleBuffer, decode_dpcm_1bit, encode_dpcm_1bit, numpy_to_pcm
 
 __all__ = [
     "FTMBookmark",
@@ -77,6 +78,24 @@ class FTMDPCMSample(SampleBuffer):
                 depth=1,
                 data=data,
             )
+
+    @classmethod
+    def from_numpy(
+        cls,
+        arr: Any,
+        *,
+        name: str = "",
+        sample_rate: int = 33144,
+        sample_width: int | None = None,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+        loop_mode: int = 0,
+        index: int = 0,
+    ) -> FTMDPCMSample:
+        """Construct an :class:`FTMDPCMSample` from a 1D NumPy array (requires optional NumPy)."""
+        del sample_rate, loop_start, loop_end, loop_mode
+        pcm = numpy_to_pcm(arr, sample_width=1 if sample_width is None else sample_width)
+        return cls(index=index, name=name, data=pcm)
 
     def _on_data_mutated(self, value: array.array[int]) -> None:
         self._raw_dpcm = None
