@@ -11,6 +11,7 @@ Public symbols exported by :mod:`pulseroll`.
    ahx
    dmf
    vt2
+   goattracker
 
 Loading & Probing
 -----------------

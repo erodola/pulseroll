@@ -1,0 +1,539 @@
+"""GoatTracker 2 (``.sng``) Commodore 64 SID song model."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from typing import BinaryIO
+
+from ..._validation import validate_bool, validate_int
+from ...effects import Effect, EffectInfo
+from ...song import Song
+from ...timing import TimingSetup
+from ...types import Cell, Subsong, Track
+from ...views import CellView, PlaybackRowView
+from .codec import build_subsong_orders, load_goattracker_into, serialize_goattracker
+from .effects import decode_goattracker_effect
+from .instruments import (
+    DEFAULT_GT_NTSC_HZ,
+    DEFAULT_GT_PAL_HZ,
+    DEFAULT_GT_PATTERN_ROWS,
+    DEFAULT_GT_TEMPO,
+    MAX_GT_INSTRUMENTS,
+    MAX_GT_PATTERN_ROWS,
+    MAX_GT_PATTERNS,
+    MAX_GT_SONGS,
+    GoatInstrument,
+    GoatOrderList,
+    GoatOrderStep,
+    GoatTableEntry,
+)
+
+__all__ = ["GoatTrackerSong"]
+
+_HEX_DIGITS = frozenset("0123456789ABCDEF")
+
+
+class GoatTrackerSong(Song):
+    """Commodore 64 SID GoatTracker 2 (``.sng``) module (``GTS2``–``GTS5``).
+
+    Supports both standard 3-channel mono SID modules and 6-channel stereo
+    dual-SID modules, multi-subsong subtunes (up to 32), native per-channel
+    order lists with pattern repeats and sticky transposes, variable-length
+    shared-pool patterns (1–128 rows, up to 208 patterns), 63 SID instruments,
+    and the four global two-column synthesis tables (wave, pulse, filter, and
+    speed). Modules are always serialized in canonical ``GTS5`` format.
+    """
+
+    FORMAT_NAME = "goattracker"
+    FILE_EXTENSIONS = (".sng",)
+    MIN_SEMITONE = 0   # C-0 (0x60)
+    MAX_SEMITONE = 92  # G#7 (0xBC)
+    ALLOWED_SPECIAL_NOTES = frozenset({"off", "keyon"})
+    MAX_INSTRUMENTS = MAX_GT_INSTRUMENTS
+    MIN_VOLUME = None
+    MAX_VOLUME = None
+    EFFECT_CODE_WIDTH = 1
+    ALLOW_MISSING_EFFECT_PARAM = False
+    GLOBAL_EFFECT_CODES = frozenset({"E", "F"})
+    IMMUTABLE_SHARED_TRACK_ZERO = False
+    MAX_EFFECT_COLUMNS = 1
+    _DIFF_PROPERTIES = ("pal", "speed_multiplier")
+
+    def __init__(
+        self,
+        *,
+        n_channels: int = 3,
+        n_rows: int = DEFAULT_GT_PATTERN_ROWS,
+        pal: bool = True,
+        speed_multiplier: int = 1,
+    ) -> None:
+        ch_count = validate_int(n_channels, name="n_channels")
+        if ch_count not in (3, 6):
+            raise ValueError(f"GoatTracker 2 supports 3 (mono) or 6 (stereo) channels, got {ch_count}.")
+        rows = validate_int(n_rows, min_value=1, max_value=MAX_GT_PATTERN_ROWS, name="n_rows")
+        pal_flag = validate_bool(pal, name="pal")
+        mult = validate_int(speed_multiplier, min_value=1, max_value=16, name="speed_multiplier")
+
+        super().__init__()
+        self.system = "Commodore 64 Dual SID (6581/8580)" if ch_count == 6 else "Commodore 64 SID (6581/8580)"
+        self.tracker = "GoatTracker 2"
+        self.copyright: str = ""
+        self._source_version: str = "GTS5"
+        self._pal: bool = pal_flag
+        self._speed_multiplier: int = mult
+
+        self.instruments: list[GoatInstrument] = []
+        self.wave_table: list[GoatTableEntry] = []
+        self.pulse_table: list[GoatTableEntry] = []
+        self.filter_table: list[GoatTableEntry] = []
+        self.speed_table: list[GoatTableEntry] = []
+
+        shared_pool: dict[int, Track] = {ch: Track(rows) for ch in range(ch_count)}
+        ch_orders = [GoatOrderList(steps=[GoatOrderStep(ch)], loop_step=0) for ch in range(ch_count)]
+        self.order_lists: list[list[GoatOrderList]] = [ch_orders]
+
+        matrix, restart = build_subsong_orders(ch_orders, n_channels=ch_count)
+        ch_names = [f"SID1 Ch{i + 1}" for i in range(3)]
+        if ch_count == 6:
+            ch_names.extend(f"SID2 Ch{i + 1}" for i in range(3))
+
+        tick_hz = (DEFAULT_GT_PAL_HZ if pal_flag else DEFAULT_GT_NTSC_HZ) * mult
+        self.subsongs = [
+            Subsong(
+                ch_count,
+                n_rows=rows,
+                orders=matrix,
+                tracks=[shared_pool] * ch_count,
+                shared_track_pool=True,
+                effect_columns=[1] * ch_count,
+                tick_hz=tick_hz,
+                speeds=[DEFAULT_GT_TEMPO * mult],
+                highlight_a=4,
+                highlight_b=16,
+                channel_names=ch_names,
+                supports_transposes=True,
+                restart_order=restart,
+                max_track_idx=MAX_GT_PATTERNS - 1,
+            )
+        ]
+        self.current_subsong = 0
+
+    @property
+    def source_version(self) -> str:
+        """Original GoatTracker magic tag loaded from disk (``'GTS2'``–``'GTS5'``)."""
+        return self._source_version
+
+    @property
+    def is_stereo(self) -> bool:
+        """Return ``True`` for 6-channel dual-SID stereo modules."""
+        return bool(self.subsongs) and self.subsongs[0].n_channels == 6
+
+    @property
+    def pal(self) -> bool:
+        """PAL (``True``, 50 Hz base) vs NTSC (``False``, 60 Hz base) frame timing."""
+        return self._pal
+
+    @pal.setter
+    def pal(self, value: bool) -> None:
+        self._pal = validate_bool(value, name="pal")
+        self._sync_subsong_timing()
+
+    @property
+    def speed_multiplier(self) -> int:
+        """Multi-speed playback call rate multiplier (``1..16``; ``1`` = 1x, ``2`` = 2x)."""
+        return self._speed_multiplier
+
+    @speed_multiplier.setter
+    def speed_multiplier(self, value: int) -> None:
+        self._speed_multiplier = validate_int(value, min_value=1, max_value=16, name="speed_multiplier")
+        self._sync_subsong_timing()
+
+    def _sync_subsong_timing(self) -> None:
+        base_hz = DEFAULT_GT_PAL_HZ if self._pal else DEFAULT_GT_NTSC_HZ
+        tick_hz = base_hz * self._speed_multiplier
+        default_speed = DEFAULT_GT_TEMPO * self._speed_multiplier
+        for sub in self.subsongs:
+            sub.tick_hz = tick_hz
+            sub.speeds = [default_speed]
+
+    def _shared_pool(self) -> dict[int, Track]:
+        return self.subsongs[0].tracks[0]
+
+    def get_order_list(self, channel: int, *, subsong: int | None = None) -> GoatOrderList:
+        """Return the native :class:`GoatOrderList` for ``channel`` in ``subsong``."""
+        idx, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        return self.order_lists[idx][ch]
+
+    def set_order_list(
+        self,
+        channel: int,
+        order_list: GoatOrderList,
+        *,
+        subsong: int | None = None,
+    ) -> None:
+        """Replace the native :class:`GoatOrderList` for ``channel`` and sync ``subsong.orders``."""
+        idx, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        if not isinstance(order_list, GoatOrderList):
+            raise TypeError(f"Expected GoatOrderList, got {type(order_list).__name__}.")
+        self.order_lists[idx][ch] = order_list
+        self.sync_orders_from_order_lists(subsong=idx)
+
+    def sync_orders_from_order_lists(self, *, subsong: int | None = None) -> None:
+        """Rebuild ``subsong.orders`` and ``subsong.restart_order`` from :attr:`order_lists`."""
+        idx, sub = self._resolve_subsong(subsong)
+        matrix, restart = build_subsong_orders(self.order_lists[idx], n_channels=sub.n_channels)
+        sub.orders = matrix
+        sub.restart_order = restart
+
+    def add_subsong(self, name: str = "") -> int:
+        """Append a new GoatTracker 2 subtune (up to 32) sharing the global pattern pool."""
+        if not isinstance(name, str):
+            raise TypeError(f"Expected str for name, got {type(name).__name__}.")
+        if len(self.subsongs) >= MAX_GT_SONGS:
+            raise ValueError(f"GoatTracker 2 supports at most {MAX_GT_SONGS} subsongs.")
+        base = self.subsongs[0]
+        n_ch = base.n_channels
+        shared_pool = self._shared_pool()
+        ch_orders = [GoatOrderList(steps=[GoatOrderStep(0)], loop_step=0) for _ in range(n_ch)]
+        self.order_lists.append(ch_orders)
+        matrix, restart = build_subsong_orders(ch_orders, n_channels=n_ch)
+        new_sub = Subsong(
+            n_ch,
+            n_rows=base.n_rows,
+            name=name,
+            orders=matrix,
+            tracks=[shared_pool] * n_ch,
+            shared_track_pool=True,
+            effect_columns=[1] * n_ch,
+            tick_hz=base.tick_hz,
+            speeds=list(base.speeds),
+            highlight_a=base.highlight_a,
+            highlight_b=base.highlight_b,
+            channel_names=list(base.channel_names),
+            supports_transposes=True,
+            restart_order=restart,
+            max_track_idx=MAX_GT_PATTERNS - 1,
+        )
+        self.subsongs.append(new_sub)
+        return len(self.subsongs) - 1
+
+    def remove_subsong(self, index: int) -> None:
+        """Remove subsong ``index`` and its corresponding :attr:`order_lists` entry."""
+        if len(self.subsongs) <= 1:
+            raise ValueError("Cannot remove the last remaining subsong.")
+        idx = validate_int(index, min_value=0, max_value=len(self.subsongs) - 1, name="index")
+        self.subsongs.pop(idx)
+        self.order_lists.pop(idx)
+        if self.current_subsong >= len(self.subsongs):
+            self.current_subsong = len(self.subsongs) - 1
+
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int | None = None,
+        dst_subsong: int | None = None,
+    ) -> None:
+        """Copy one track into this :class:`GoatTrackerSong` supporting variable pattern lengths (1..128)."""
+        if not isinstance(other, Song):
+            raise TypeError(f"Expected Song for other, got {type(other).__name__}.")
+        _, src_sub = other._resolve_subsong(src_subsong)
+        _, dst_sub = self._resolve_subsong(dst_subsong)
+        src_ch = validate_int(src_channel, min_value=0, max_value=src_sub.n_channels - 1, name="src_channel")
+        src_idx = validate_int(src_track_idx, min_value=0, name="src_track_idx")
+        src_track = src_sub.get_track(src_ch, src_idx)
+        if src_track is None:
+            raise KeyError(f"Source track (channel={src_channel}, track={src_track_idx}) does not exist.")
+        dst_ch = validate_int(dst_channel, min_value=0, max_value=dst_sub.n_channels - 1, name="dst_channel")
+        dst_idx = validate_int(dst_track_idx, min_value=0, max_value=MAX_GT_PATTERNS - 1, name="dst_track_idx")
+        if src_track.n_rows > MAX_GT_PATTERN_ROWS:
+            raise ValueError(
+                f"Source track has {src_track.n_rows} rows, exceeding GoatTracker 2 maximum {MAX_GT_PATTERN_ROWS}."
+            )
+
+        copied: dict[int, Cell] = {}
+        for r, cell in src_track.iter_nonempty():
+            note = self._validate_note_for_channel(cell.note, dst_sub, dst_ch)
+            inst = self._validate_instrument_value(cell.instrument)
+            fx_list = [self._coerce_effect(fx) for fx in cell.effects[:1]]
+            copied[r] = Cell(note, inst, None, fx_list)
+        dst_sub.set_track(dst_ch, dst_idx, Track._from_cells(src_track.n_rows, copied, name=src_track.name))
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Compact unreferenced shared-pool patterns across all subtunes and remap :attr:`order_lists`."""
+        if subsong is not None:
+            self._resolve_subsong(subsong)
+        used: set[int] = set()
+        for sub_ols in self.order_lists:
+            for ol in sub_ols:
+                for step in ol.steps:
+                    used.add(step.pattern)
+
+        ordered = sorted(used)
+        remap: dict[int, int] = {old: new for new, old in enumerate(ordered)}
+        pool = self._shared_pool()
+        new_pool: dict[int, Track] = {}
+        for old, new in remap.items():
+            if old in pool:
+                new_pool[new] = pool[old]
+        pool.clear()
+        pool.update(new_pool)
+
+        for s_idx, sub_ols in enumerate(self.order_lists):
+            for ol in sub_ols:
+                for step in ol.steps:
+                    step.pattern = remap[step.pattern]
+            self.sync_orders_from_order_lists(subsong=s_idx)
+
+        return {(None, old): new for old, new in remap.items()}
+
+    def _is_global_effect(self, effect: Effect) -> bool:
+        code = effect.code.upper()
+        if code == "E":
+            return True
+        if code == "F":
+            return effect.param is None or effect.param < 0x80
+        return False
+
+    def _coerce_effect(self, effect: object) -> Effect | None:
+        fx = super()._coerce_effect(effect)
+        if fx is None:
+            return None
+        code = fx.code.upper()
+        if len(code) != 1 or code not in _HEX_DIGITS:
+            raise ValueError(f"GoatTracker 2 effect code must be a single hex digit 0..F, got {fx.code!r}.")
+        if code == "0" and (fx.param is None or fx.param == 0):
+            return None
+        return Effect(code, fx.param)
+
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            raise ValueError("Cannot decode an empty effect.")
+        return decode_goattracker_effect(fx)
+
+    def _initial_tempo_register(self) -> int:
+        # GoatTracker 2 convention: instrument 63 (0-based 62) with ad >= 2 and wave_ptr == 0 sets initial tempo.
+        if (
+            len(self.instruments) >= MAX_GT_INSTRUMENTS
+            and self.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
+            and self.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
+        ):
+            return self.instruments[MAX_GT_INSTRUMENTS - 1].ad - 1
+        return DEFAULT_GT_TEMPO * self._speed_multiplier - 1
+
+    def _timing_setup(self, subsong: int) -> TimingSetup:
+        # Provided for base-class completeness; GoatTrackerSong overrides iter_playback_rows()
+        # with the full per-channel GoatTracker 2 frame/tick sequencer.
+        _, sub = self._resolve_subsong(subsong)
+        return TimingSetup(
+            n_orders=sub.n_orders,
+            n_rows_for_order=lambda o: sub.n_rows,
+            row_events=lambda o, r: [],
+            tick_hz=sub.tick_hz,
+            speeds=(self._initial_tempo_register() + 1,),
+            start_order=sub.start_order,
+            restart_order=sub.restart_order,
+        )
+
+    def iter_playback_rows(
+        self,
+        *,
+        subsong: int | None = None,
+        include_cells: bool = False,
+        max_steps: int = 250_000,
+    ) -> Iterator[PlaybackRowView]:
+        """Simulate GoatTracker 2's per-channel frame/tick sequencer for ``subsong``.
+
+        Faithfully models independent per-channel order lists, pattern repeats
+        (``0xD0..0xDF``), variable pattern lengths, global tempo (``F00..F7F``),
+        per-channel tempo (``F80..FFF``), and speed-table funktempo (``Exx``)
+        using GoatTracker 2's two-phase tick-0 command execution and counter
+        reload rules.
+        """
+        idx, sub = self._resolve_subsong(subsong)
+        want_cells = validate_bool(include_cells, name="include_cells")
+        limit = validate_int(max_steps, min_value=1, name="max_steps")
+
+        ch_orders = self.order_lists[idx]
+        n_ch = sub.n_channels
+        pool = self._shared_pool()
+        tick_hz = sub.tick_hz
+        init_tempo = self._initial_tempo_register()
+        funktable = [9 * self._speed_multiplier - 1, 6 * self._speed_multiplier - 1]
+
+        # Per-channel playback state
+        step_idx = [0] * n_ch
+        rep_rem = [ol.steps[0].repeat - 1 if ol.steps else 0 for ol in ch_orders]
+        row_pos = [0] * n_ch
+        tempo = [init_tempo] * n_ch
+        tick_rem = [0] * n_ch
+        active = [bool(ol.steps) for ol in ch_orders]
+        pass1_done_at: list[int | None] = [None if ol.steps else 0 for ol in ch_orders]
+
+        if not any(active):
+            return
+
+        primary_ch = next(ch for ch in range(n_ch) if active[ch])
+        tick = 0
+        visit_idx = 0
+
+        while True:
+            if all(done is not None for done in pass1_done_at):
+                target_end = max(done for done in pass1_done_at if done is not None)
+                if tick >= target_end:
+                    break
+            if visit_idx >= limit:
+                raise RuntimeError(f"Playback exceeded maximum step limit (max_steps={limit}); possible runaway loop.")
+            due = [ch for ch in range(n_ch) if active[ch] and tick_rem[ch] == 0]
+            if not due:
+                break
+
+            # Capture current coordinates & cells for all due channels BEFORE advancing
+            snap_step = [step_idx[ch] for ch in range(n_ch)]
+            snap_row = [row_pos[ch] for ch in range(n_ch)]
+            snap_pat: list[int] = [
+                ch_orders[ch].steps[snap_step[ch]].pattern if (active[ch] and ch_orders[ch].steps) else 0
+                for ch in range(n_ch)
+            ]
+
+            due_cells: dict[int, Cell] = {}
+            for ch in due:
+                tr = pool.get(snap_pat[ch])
+                cell = tr.peek_cell(snap_row[ch]) if (tr is not None and snap_row[ch] < tr.n_rows) else Cell()
+                due_cells[ch] = cell
+
+            # Phase 1: Execute all due channels' Tick-0 timing commands (Exx, Fxx) before any tick reload
+            for ch in due:
+                cell = due_cells[ch]
+                for fx in cell.effects:
+                    if fx is None or fx.param is None:
+                        continue
+                    code = fx.code.upper()
+                    dat = fx.param
+                    if code == "E":
+                        if 1 <= dat <= len(self.speed_table):
+                            entry = self.speed_table[dat - 1]
+                            funktable[0] = max(0, entry.left - 1)
+                            funktable[1] = max(0, entry.right - 1)
+                        for c2 in range(n_ch):
+                            tempo[c2] = 0
+                    elif code == "F":
+                        nt = dat & 0x7F
+                        if nt >= 3:
+                            nt -= 1
+                        if dat >= 0x80:
+                            tempo[ch] = nt
+                        else:
+                            for c2 in range(n_ch):
+                                tempo[c2] = nt
+
+            # Phase 2: Reload tick counters and advance row/order state for all due channels
+            due_row_ticks: dict[int, int] = {}
+            for ch in due:
+                if tempo[ch] >= 2:
+                    r_ticks = tempo[ch] + 1
+                else:
+                    r_ticks = funktable[tempo[ch]] + 1
+                    tempo[ch] ^= 1
+                due_row_ticks[ch] = r_ticks
+                tick_rem[ch] = r_ticks
+
+                tr = pool.get(snap_pat[ch])
+                pat_rows = tr.n_rows if tr is not None else DEFAULT_GT_PATTERN_ROWS
+                row_pos[ch] += 1
+                if row_pos[ch] >= pat_rows:
+                    row_pos[ch] = 0
+                    if rep_rem[ch] > 0:
+                        rep_rem[ch] -= 1
+                    else:
+                        step_idx[ch] += 1
+                        ol = ch_orders[ch]
+                        if step_idx[ch] >= len(ol.steps):
+                            if pass1_done_at[ch] is None:
+                                pass1_done_at[ch] = tick + r_ticks
+                            if ol.loop_step >= len(ol.steps):
+                                active[ch] = False
+                            else:
+                                step_idx[ch] = ol.loop_step
+                                rep_rem[ch] = ol.steps[step_idx[ch]].repeat - 1
+                        else:
+                            rep_rem[ch] = ol.steps[step_idx[ch]].repeat - 1
+
+            # Determine next wake delta: active channels wake at tick_rem; if all halted, span remaining final ticks
+            active_rems = [tick_rem[ch] for ch in range(n_ch) if active[ch]]
+            if active_rems:
+                dt = min(active_rems)
+            else:
+                dt = max(due_row_ticks.values())
+
+            if all(done is not None for done in pass1_done_at):
+                target_end = max(done for done in pass1_done_at if done is not None)
+                if tick + dt > target_end:
+                    dt = target_end - tick
+            if dt <= 0:
+                break
+
+            start_sec = tick / tick_hz
+            end_sec = (tick + dt) / tick_hz
+
+            cells_tuple: tuple[CellView, ...] = ()
+            if want_cells:
+                cv_list: list[CellView] = []
+                for ch in range(n_ch):
+                    if ch in due_cells:
+                        c = due_cells[ch]
+                        cv_list.append(
+                            CellView(
+                                snap_step[ch],
+                                snap_row[ch],
+                                ch,
+                                snap_pat[ch],
+                                c.note,
+                                c.instrument,
+                                c.volume,
+                                c.effects,
+                            )
+                        )
+                    else:
+                        cv_list.append(CellView(snap_step[ch], snap_row[ch], ch, snap_pat[ch], "", None, None, ()))
+                cells_tuple = tuple(cv_list)
+
+            ref_ch = primary_ch if primary_ch in due_cells else due[0]
+            yield PlaybackRowView(
+                visit_idx=visit_idx,
+                subsong_idx=idx,
+                order_idx=snap_step[ref_ch],
+                row=snap_row[ref_ch],
+                start_sec=start_sec,
+                end_sec=end_sec,
+                ticks=dt,
+                tick_hz=tick_hz,
+                cells=cells_tuple,
+            )
+            visit_idx += 1
+
+            tick += dt
+            for ch in range(n_ch):
+                if active[ch]:
+                    tick_rem[ch] -= dt
+
+    def load(
+        self,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+    ) -> None:
+        del filename
+        data = self._read_source_bytes(source)
+        load_goattracker_into(self, data)
+
+    def to_bytes(self) -> bytes:
+        return serialize_goattracker(self)

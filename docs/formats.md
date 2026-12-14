@@ -11,6 +11,7 @@
 | AHX / HivelyTracker | `AHXSong`, `HVLSong` | `.ahx`, `.hvl` | 4 (AHX) / 4–16 (HVL) | 1 (AHX) / 2 (HVL) | Yes | Supported (`v0.3.0`) |
 | DefleMask | `DMFSong` | `.dmf` | 16 systems (3–17 ch) | 1–4 per channel | No | Supported (`v0.4.0`) |
 | Vortex Tracker II | `VT2Song` | `.vt2` | 3 (AY) / 6 (TurboSound) | 1 per channel | No | Supported (`v0.5.0`) |
+| GoatTracker 2 | `GoatTrackerSong` | `.sng` | 3 (SID) / 6 (Dual SID) | 1 per channel | Yes | Supported (`v0.6.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -28,6 +29,10 @@
 ### Vortex Tracker II (`.vt2`)
 - Plain-text INI-style AY-3-8910 / YM2149 tracker format supporting CRLF/LF line endings, UTF-8 and Windows-1251 (`cp1251`) Cyrillic text, `Noise=HEX` and `Noise=DEC`, 48-char envelope-as-note syntax, `[Info]...[/Info]` blocks, `Colors=`, unknown `[Module]` keys, variable per-pattern row lengths (`1..256`), and TurboSound dual-chip (`second_chip`) modules.
 - Format-native `VT2Sample` (`VT2SampleLine` tone/noise/envelope flags, shifts, accumulation, volume slides, loop point) and `VT2Ornament` semitone arpeggio sequences, plus row-level AY hardware envelope/noise and per-channel envelope/ornament helpers.
+
+### GoatTracker 2 (`.sng`)
+- Binary Commodore 64 SID format supporting GoatTracker 2 versions `GTS2`–`GTS5` (both 3-channel mono SID and 6-channel stereo dual-SID modules, canonical `GTS5` serialization), while rejecting GoatTracker 1.x (`GTS!`) and GoatTracker Ultra extended chunks cleanly with `UnsupportedFormatError`.
+- Multi-subsong subtunes (up to 32), native per-channel `GoatOrderList` / `GoatOrderStep` sequences preserving pattern repeats (`1..16`), sticky semitone transposes (`-16..+14`), and loop/halt markers alongside projected `OrderMatrix` access, variable-length shared-pool patterns (`1..128` rows, up to 208 patterns), 63 `GoatInstrument` definitions, and the four global 255-entry two-column synthesis tables (`wave_table`, `pulse_table`, `filter_table`, `speed_table`).
 
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).

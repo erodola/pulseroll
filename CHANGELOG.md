@@ -4,6 +4,17 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+Adds full GoatTracker 2 (`.sng`) Commodore 64 SID format support (`#34`).
+
+### Added
+- **GoatTracker 2 `.sng` (`#34`)**:
+  - Binary parser, two-stage structural probe (distinguishing 3-channel mono and 6-channel stereo modules while rejecting GoatTracker 1.x `GTS!` and GoatTracker Ultra extended chunks cleanly with `UnsupportedFormatError`), and canonical `GTS5` writer via `GoatTrackerSong` supporting `GTS2`–`GTS5` with faithful version upgrades (inline speed-table extraction for `GTS2`, pulse-modulation speed doubling for `<GTS4`, and `first_wave` to `gate_timer` no-HR/legato migration for `<GTS5`).
+  - Format-native SID synthesis structs (`GoatInstrument`, `GoatTableEntry` for `wave_table`, `pulse_table`, `filter_table`, `speed_table`) and native per-channel order lists (`GoatOrderList`, `GoatOrderStep`) preserving pattern repeats (`1..16`), sticky semitone transposes (`-16..+14`), and loop/halt markers alongside projected `OrderMatrix` access and multi-subsong (`1..32`) shared-pool pattern editing.
+  - Frame-accurate two-phase per-channel GoatTracker 2 timing simulator in `iter_playback_rows()` supporting PAL (50 Hz), NTSC (60 Hz), multi-speed multipliers (`1..16`), global tempo (`F00`–`F7F`), per-channel tuplet tempo (`F80`–`FFF`), speed-table funktempo (`Exx`), instrument 63 initial tempo override, pattern repeats, variable pattern lengths (`1..128`), and halting order lists.
+  - Effect decoding (`decode_goattracker_effect`, `GOATTRACKER_EFFECT_NAMES`), Sphinx API reference (`docs/api/goattracker.rst`), non-circular golden `.sng` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and 14-module real-world GoatTracker 2 corpus verification.
+
 ## [0.5.1] - 2026-12-14
 
 Post-release audit hardening release addressing Vortex Tracker II codec/probe/spec parity, `VT2Song` bulk editing, and nested-`Song` diff formatting (`#45`, `#46`, `#47`).

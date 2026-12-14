@@ -23,6 +23,7 @@ from pulseroll import (
     Effect,
     FTMSong,
     FurnaceSong,
+    GoatTrackerSong,
     HVLSong,
     VT2Song,
     load_song,
@@ -431,3 +432,65 @@ def test_golden_vt2_cyrillic_and_turbosound() -> None:
     r_ts = load_song_from_bytes(b_ts)
     assert s_ts.diff(r_ts) == []
     assert b_ts == r_ts.to_bytes()
+
+
+# ---------------------------------------------------------------------------
+# GoatTracker 2 (.sng) golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_goattracker_gts2_and_gts5_mono_stereo() -> None:
+    # 1. GTS2 multi-subsong with order repeat/transpose, pulse doubling, firstwave->gatetimer, STBL conversion
+    p_gts2 = _fixture("gt2_gts2_funktempo.sng")
+    pr2 = probe_file(p_gts2)
+    assert pr2.supported and pr2.detected_format == "goattracker"
+    assert pr2.metadata["magic"] == "GTS2" and pr2.metadata["n_subsongs"] == 2
+    s2 = load_song(p_gts2)
+    assert isinstance(s2, GoatTrackerSong)
+    assert s2.source_version == "GTS2" and s2.title == "GTS2 Funk" and s2.copyright == "2026"
+    assert s2.n_subsongs == 2 and not s2.is_stereo
+    # Instrument upgrades
+    assert s2.instruments[0].no_hardrestart is True and s2.instruments[0].first_wave == 0x09
+    assert s2.instruments[1].legato is True and s2.instruments[1].first_wave == 0x00
+    # Pulse modulation speed doubled (0x04 -> 0x08)
+    assert s2.pulse_table[1].right == 0x08
+    # Speed table populated from ins1 vibparam, E75 funktempo, 104 porta (434 deduplicated with ins1!)
+    assert len(s2.speed_table) == 3
+    assert s2.instruments[0].speed_ptr == 1
+    assert s2.get_cell(0, 0, 0).effects == (Effect("E", 2),)
+    assert s2.get_cell(0, 1, 0).effects == (Effect("1", 3),)
+    assert s2.get_cell(0, 2, 0).note == "off"
+    assert s2.get_cell(0, 3, 0).note == "keyon"
+    assert s2.get_cell(0, 4, 1).effects == (Effect("4", 1),)
+    # Native order list repeats & transposes preserved
+    ol0 = s2.get_order_list(0, subsong=0)
+    assert ol0.steps[0].repeat == 2 and ol0.steps[0].transpose == 2
+    assert s2.get_order_list(0, subsong=1).halts is True
+    # Subsong 1: 8 rows at F04 = 32 ticks @ 50 Hz = 0.64 s
+    assert s2.get_duration(subsong=1) == pytest.approx(32 / 50.0)
+    b2 = s2.to_bytes()
+    assert b2[:4] == b"GTS5"
+    r2 = load_song_from_bytes(b2)
+    assert s2.diff(r2) == []
+    assert b2 == r2.to_bytes()
+
+    # 2. GTS5 mono with per-channel tuplet tempo F84 (12*4 = 48 ticks == 8*6 = 48 ticks)
+    p_mono = _fixture("gt2_gts5_mono.sng")
+    s_mono = load_song(p_mono)
+    assert isinstance(s_mono, GoatTrackerSong)
+    assert s_mono.get_duration() == pytest.approx(48 / 50.0)
+    b_mono = s_mono.to_bytes()
+    assert b_mono == p_mono.read_bytes()  # exact byte-for-byte GTS5 round-trip!
+    assert s_mono.diff(load_song_from_bytes(b_mono)) == []
+
+    # 3. GTS5 6-channel dual-SID stereo
+    p_st = _fixture("gt2_gts5_stereo.sng")
+    pr_st = probe_file(p_st)
+    assert pr_st.supported and pr_st.metadata["is_stereo"] is True and pr_st.metadata["n_channels"] == 6
+    s_st = load_song(p_st)
+    assert isinstance(s_st, GoatTrackerSong)
+    assert s_st.is_stereo and s_st.n_channels == 6
+    assert s_st.get_duration() == pytest.approx(24 / 50.0)
+    b_st = s_st.to_bytes()
+    assert b_st == p_st.read_bytes()
+    assert s_st.diff(load_song_from_bytes(b_st)) == []

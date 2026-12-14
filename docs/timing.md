@@ -88,3 +88,12 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 - **Effects**:
   - `Bxxx` (`param >= 1`): Updates playback speed to `param` ticks per row.
   - TurboSound dual-chip modules expose timing independently on `song` and `song.second_chip`.
+
+### GoatTracker 2 (`.sng`)
+
+- **Per-channel frame sequencer**: `GoatTrackerSong.iter_playback_rows()` runs GoatTracker 2's two-phase per-channel frame/tick sequencer directly, modeling independent per-channel order lists, pattern repeats (`0xD0..0xDF`), variable pattern lengths (`1..128`), and per-channel vs global tempo synchronization.
+- **Clock & multi-speed**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`, e.g. `2` for 2x-speed 100 Hz SID tunes). Default tempo is `6 * speed_multiplier` ticks per row (or `instruments[62].ad` when instrument 63 has `ad >= 2` and `wave_ptr == 0`).
+- **Effects**:
+  - `F00`–`F7F`: Global tempo across all channels (`F03`–`F7F` set `val` ticks/row; `F02` sets 3 ticks/row; `F00`/`F01` enable funktempo).
+  - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
+  - `Exx`: Funktempo selecting alternating `(left, right)` tick counts from `speed_table[xx - 1]` (or default `(9, 6) * speed_multiplier` when `xx == 0`) across all channels.

@@ -23,7 +23,7 @@ from pathlib import Path
 import pulseroll
 from pulseroll import load_song, probe_file
 
-SUPPORTED_EXTS = frozenset({".fur", ".ftm", ".0cc", ".dnm", ".ahx", ".hvl", ".dmf", ".vt2"})
+SUPPORTED_EXTS = frozenset({".fur", ".ftm", ".0cc", ".dnm", ".ahx", ".hvl", ".dmf", ".vt2", ".sng"})
 
 
 def _scan_one(path: Path) -> tuple[str, float, float, float]:

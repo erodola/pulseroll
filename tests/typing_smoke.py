@@ -44,6 +44,11 @@ from pulseroll import (
     FurnaceSong,
     FurnaceSubsong,
     FurnaceWavetable,
+    GoatInstrument,
+    GoatOrderList,
+    GoatOrderStep,
+    GoatTableEntry,
+    GoatTrackerSong,
     HVLSong,
     LoopRules,
     OrderMatrix,
@@ -150,6 +155,14 @@ def check_core_types() -> None:
     vt2.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="B..3")
     assert_type(vt2.to_bytes(), bytes)
     assert_type(vt2.copy(), VT2Song)
+
+    gt = assert_type(GoatTrackerSong(n_rows=16), GoatTrackerSong)
+    gt.instruments = [assert_type(GoatInstrument(name="Lead", ad=0x09, sr=0xA4, wave_ptr=1), GoatInstrument)]
+    gt.wave_table = [assert_type(GoatTableEntry(0x41, 0x00), GoatTableEntry), GoatTableEntry(0xFF, 0x00)]
+    gt.set_order_list(0, assert_type(GoatOrderList([GoatOrderStep(0, repeat=2, transpose=0)], loop_step=0), GoatOrderList))
+    gt.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+    assert_type(gt.to_bytes(), bytes)
+    assert_type(gt.copy(), GoatTrackerSong)
 
     _ = (
         CellView,

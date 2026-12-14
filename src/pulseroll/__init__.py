@@ -82,6 +82,15 @@ from .formats.furnace import (
     SNESFeature,
     WaveSynthFeature,
 )
+from .formats.goattracker import (
+    DEFAULT_GT_NTSC_HZ,
+    DEFAULT_GT_PAL_HZ,
+    GoatInstrument,
+    GoatOrderList,
+    GoatOrderStep,
+    GoatTableEntry,
+    GoatTrackerSong,
+)
 from .formats.vt2 import (
     DEFAULT_VT2_CHIP_FREQ,
     DEFAULT_VT2_INT_FREQ,
@@ -129,6 +138,8 @@ __all__ = [
     "C64Feature",
     "Cell",
     "CellView",
+    "DEFAULT_GT_NTSC_HZ",
+    "DEFAULT_GT_PAL_HZ",
     "DEFAULT_VT2_CHIP_FREQ",
     "DEFAULT_VT2_INT_FREQ",
     "DMFC64Params",
@@ -188,6 +199,11 @@ __all__ = [
     "FurnaceWavetable",
     "GBFeature",
     "GBHwSeqEntry",
+    "GoatInstrument",
+    "GoatOrderList",
+    "GoatOrderStep",
+    "GoatTableEntry",
+    "GoatTrackerSong",
     "HVLSong",
     "INST_2A03",
     "INST_FDS",
@@ -248,4 +264,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
