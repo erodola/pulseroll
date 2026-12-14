@@ -454,8 +454,8 @@ def _lzh_make_decode_table(
 
     start = [0] * 18
     for i in range(1, 17):
-        start[i + 1] = (start[i] + (count[i] << (16 - i))) & 0xFFFF
-    if start[17] != 0:
+        start[i + 1] = start[i] + (count[i] << (16 - i))
+    if start[17] != 0x10000:
         raise FormatError("Malformed LZH Huffman code-length distribution.")
 
     table_size = 1 << tablebits

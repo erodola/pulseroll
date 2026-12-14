@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ..._validation import validate_bool, validate_int
 from ...effects import Effect, EffectInfo
@@ -255,6 +255,82 @@ class A2MSong(Song):
     def add_subsong(self, name: str = "", *, n_rows: int | None = None) -> int:
         raise NotImplementedError("AdLib Tracker II (.a2m) modules do not support multiple subsongs.")
 
+    def _is_global_effect(self, effect: Effect) -> bool:
+        code = effect.code.upper() if (effect.code.isascii() and effect.code.isalpha()) else effect.code
+        if code in self.GLOBAL_EFFECT_CODES:
+            return True
+        if effect.param is None:
+            return False
+        hi = (effect.param >> 4) & 0x0F
+        if code == "Z" and hi in (0xC, 0xD):
+            return True
+        if code == "&" and hi in (0x0, 0x1):
+            return True
+        return False
+
+    def _discard_fixed_note(self, pat_idx: int, row: int, channel: int) -> None:
+        s = self.fixed_note_cells.get(pat_idx)
+        if s is not None:
+            s.discard((row, channel))
+            if not s:
+                del self.fixed_note_cells[pat_idx]
+
+    def _active_4op_pairs(self) -> list[int]:
+        """Return 0-based primary indices ``p0`` of active 4-op pairs ``(p0, p0 + 1)`` from :attr:`ins_4op_flags`."""
+        if not isinstance(self.ins_4op_flags, bytes) or len(self.ins_4op_flags) < 2:
+            return []
+        count = min(self.ins_4op_flags[0], len(self.ins_4op_flags) - 1, 128)
+        pairs: list[int] = []
+        for i in range(count):
+            idx1 = self.ins_4op_flags[1 + i]
+            if 1 <= idx1 <= A2M_MAX_INSTRUMENTS - 1:
+                pairs.append(idx1 - 1)
+        return pairs
+
+    def get_used_instruments(
+        self,
+        *,
+        scope: Literal["order", "reachable", "all"] = "order",
+        order: Literal["sorted", "first_use"] = "sorted",
+        subsong: int | None = None,
+    ) -> list[int]:
+        """Return 0-based instrument indices referenced in ``scope``, including active 4-op partner slots."""
+        base_used = super().get_used_instruments(scope=scope, order=order, subsong=subsong)
+        pairs = set(self._active_4op_pairs())
+        if not pairs:
+            return base_used
+        seen: list[int] = []
+        seen_set: set[int] = set()
+        n_inst = len(self.instruments)
+        for idx0 in base_used:
+            if idx0 not in seen_set:
+                seen_set.add(idx0)
+                seen.append(idx0)
+            if idx0 in pairs and (idx0 + 1) < n_inst and (idx0 + 1) not in seen_set:
+                seen_set.add(idx0 + 1)
+                seen.append(idx0 + 1)
+        return sorted(seen) if order == "sorted" else seen
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Remove unreferenced instruments while keeping 4-op pairs intact and remapping ``ins_4op_flags``."""
+        old_pairs = self._active_4op_pairs()
+        remap = super().remove_unused_instruments()
+        if old_pairs:
+            new_indices: list[int] = []
+            seen_new: set[int] = set()
+            for p0 in old_pairs:
+                if p0 in remap and (p0 + 1) in remap and remap[p0 + 1] == remap[p0] + 1:
+                    new_1 = remap[p0] + 1
+                    if new_1 not in seen_new and len(new_indices) < 128:
+                        seen_new.add(new_1)
+                        new_indices.append(new_1)
+            buf = bytearray(_INS_4OP_FLAGS_SIZE)
+            buf[0] = len(new_indices)
+            for i, idx1 in enumerate(new_indices):
+                buf[1 + i] = idx1
+            self.ins_4op_flags = bytes(buf)
+        return remap
+
     def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
         if order_idx in self.order_jumps:
             return None
@@ -355,7 +431,7 @@ class A2MSong(Song):
             if tr is not None and row < tr.n_rows:
                 updated = tr.peek_cell(row)
                 if not updated.note or updated.note == "off":
-                    self.set_fixed_note(pat_idx, row, channel, False)
+                    self._discard_fixed_note(pat_idx, row, channel)
 
     def clear_cell(
         self,
@@ -376,7 +452,7 @@ class A2MSong(Song):
         _, sub = self._resolve_subsong(subsong)
         pat_idx = self._channel_order_track(sub, order_idx, channel)
         if pat_idx is not None:
-            self.set_fixed_note(pat_idx, row, channel, False)
+            self._discard_fixed_note(pat_idx, row, channel)
 
     def clear_channel_notes(
         self,
@@ -545,8 +621,12 @@ class A2MSong(Song):
 
         def _resolve_order(start_o: int) -> tuple[int | None, bool]:
             """Resolve 0x80|target jump chains (matching AT2 set_current_order)."""
-            cur = start_o if 0 <= start_o < A2M_MAX_ORDERS else 0
             looped_back = False
+            if start_o < 0 or start_o >= A2M_MAX_ORDERS:
+                looped_back = True
+                cur = 0
+            else:
+                cur = start_o
             for _ in range(A2M_MAX_ORDERS):
                 if cur >= n_orders:
                     # Implicit trailing 0x80 padding jumps back to order 0
@@ -560,13 +640,15 @@ class A2MSong(Song):
                 cur = nxt
             return None, True
 
-        order_opt, _ = _resolve_order(0)
-        if order_opt is None:
+        first_order_opt, _ = _resolve_order(0)
+        if first_order_opt is None:
             return
-        order = order_opt
+        first_order = first_order_opt
+        order = first_order
         row = 0
         tempo = self._tempo
         speed = self._speed
+        speed_update = bool(self._common_flag & 0x01)
         time_sec = 0.0
         visit_idx = 0
 
@@ -574,6 +656,13 @@ class A2MSong(Song):
         loop_start: list[int | None] = [None] * n_ch
         loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
         visited: set[tuple[int, int, tuple[tuple[int, int, int], ...]]] = set()
+
+        def _no_loop(ch_idx: int, row_idx: int) -> bool:
+            """Return True if no earlier channel ``c < ch_idx`` has an active loop at ``row_idx``."""
+            for c_prev in range(ch_idx):
+                if loop_rem[c_prev].get(row_idx, 0) > 0:
+                    return False
+            return True
 
         while True:
             loop_sig = tuple(
@@ -590,17 +679,14 @@ class A2MSong(Song):
                 )
             visited.add(state_key)
 
-            # Scan cells on this row
+            # Fetch row cells once across all channels
+            row_raw_cells: list[Cell] = []
             row_cells: list[CellView] = []
-            pos_jump: int | None = None
-            pat_break: int | None = None
-            loop_back_ch: int | None = None
-            extra_delay_ticks = 0
-
             for ch in range(n_ch):
                 pat_idx = sub.orders.get(order, ch)
                 tr = sub.get_track(ch, pat_idx)
                 cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
+                row_raw_cells.append(cell)
                 if want_cells:
                     row_cells.append(
                         CellView(
@@ -614,7 +700,17 @@ class A2MSong(Song):
                             cell.effects,
                         )
                     )
-                for fx in cell.effects:
+
+            # Process effect column 0 across all channels first, then column 1 (matching AT2 play_line)
+            pos_jump: int | None = None
+            pat_break: int | None = None
+            loop_back_channels: list[int] = []
+            delay_kind: str | None = None
+            delay_val = 0
+
+            for col in range(2):
+                for ch in range(n_ch):
+                    fx = row_raw_cells[ch].get_effect(col)
                     if fx is None or fx.param is None:
                         continue
                     code = fx.code.upper() if (fx.code.isascii() and fx.code.isalpha()) else fx.code
@@ -626,15 +722,13 @@ class A2MSong(Song):
                         if val > 0:
                             tempo = val
                     elif code == "B":
-                        if loop_rem[ch].get(row, 0) == 0:
+                        if _no_loop(ch, row) and not loop_back_channels:
                             pos_jump = val
                             pat_break = None
-                            loop_back_ch = None
                     elif code == "D":
-                        if loop_rem[ch].get(row, 0) == 0:
+                        if _no_loop(ch, row) and not loop_back_channels:
                             pat_break = min(val, patt_len - 1)
                             pos_jump = None
-                            loop_back_ch = None
                     elif code == "Z":
                         hi = (val >> 4) & 0x0F
                         lo = val & 0x0F
@@ -645,7 +739,8 @@ class A2MSong(Song):
                                 if row not in loop_rem[ch]:
                                     loop_rem[ch][row] = lo
                                 if loop_rem[ch][row] > 0:
-                                    loop_back_ch = ch
+                                    if ch not in loop_back_channels:
+                                        loop_back_channels.append(ch)
                                     pos_jump = None
                                     pat_break = None
                                 elif hi == 0xD:
@@ -654,9 +749,18 @@ class A2MSong(Song):
                         hi = (val >> 4) & 0x0F
                         lo = val & 0x0F
                         if hi == 0x0:
-                            extra_delay_ticks = lo
+                            delay_kind = "frame"
+                            delay_val = lo
                         elif hi == 0x1:
-                            extra_delay_ticks = speed * lo
+                            delay_kind = "row"
+                            delay_val = lo
+
+            if delay_kind == "frame":
+                extra_delay_ticks = max(1, delay_val)
+            elif delay_kind == "row":
+                extra_delay_ticks = max(1, speed * delay_val)
+            else:
+                extra_delay_ticks = 0
 
             hz = 18.2 if tempo == 18 else float(tempo)
             total_ticks = speed + extra_delay_ticks
@@ -678,11 +782,12 @@ class A2MSong(Song):
             visit_idx += 1
 
             # Advance playback cursor
-            if loop_back_ch is not None:
-                target_row = loop_start[loop_back_ch]
+            if loop_back_channels:
+                target_row = loop_start[loop_back_channels[-1]]
                 assert target_row is not None
-                if loop_rem[loop_back_ch].get(row, 0) > 0:
-                    loop_rem[loop_back_ch][row] -= 1
+                for lch in loop_back_channels:
+                    if loop_rem[lch].get(row, 0) > 0:
+                        loop_rem[lch][row] -= 1
                 row = target_row
             elif pos_jump is not None:
                 loop_start = [None] * n_ch
@@ -703,6 +808,10 @@ class A2MSong(Song):
                 row = nxt_row
             else:
                 row += 1
+
+            if speed_update and order == first_order and row == 0:
+                tempo = self._tempo
+                speed = self._speed
 
     def load(
         self,
