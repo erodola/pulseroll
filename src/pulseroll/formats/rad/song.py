@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ..._validation import validate_bool, validate_int, validate_optional_int
 from ...effects import Effect, EffectInfo
 from ...song import UNSET, Song
 from ...timing import TimingSetup
-from ...types import Cell, OrderMatrix, Subsong
+from ...types import Cell, OrderMatrix, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import load_rad_into, serialize_rad
 from .effects import RAD_GLOBAL_EFFECTS, decode_rad_effect, rad_effect_int_from_code
@@ -203,6 +203,16 @@ class RADSong(Song):
         c = validate_int(channel, min_value=0, max_value=RAD_N_CHANNELS - 1, name="channel")
         flag = validate_bool(enabled, name="enabled")
         if flag:
+            tr = self.subsongs[0].get_track(c, p)
+            if tr is None or r >= tr.n_rows:
+                raise ValueError(
+                    f"Cannot enable retrigger at empty cell (pattern={p}, row={r}, ch={c}); set a note first."
+                )
+            cell = tr.peek_cell(r)
+            if not cell.note or cell.instrument is not None:
+                raise ValueError(
+                    f"RAD retrigger flag requires a note without an explicit instrument at (pattern={p}, row={r}, ch={c})."
+                )
             self.retrigger_cells.setdefault(p, set()).add((r, c))
         else:
             s = self.retrigger_cells.get(p)
@@ -228,10 +238,34 @@ class RADSong(Song):
             raise TypeError(f"Expected RADRiff or None, got {type(riff).__name__}.")
         self.riffs[(rt, rc)] = riff
 
+    def add_subsong(self, name: str = "", *, n_rows: int | None = None) -> int:
+        raise NotImplementedError("Reality AdLib Tracker (.rad) modules do not support multiple subsongs.")
+
     def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
         if order_idx in self.order_jumps:
             return None
         return sub.orders.get(order_idx, channel)
+
+    def _format_effect(self, effect: Effect) -> str:
+        code = effect.code.upper()
+        if effect.param is None:
+            return code
+        return f"{code}{effect.param:02d}"
+
+    def _effect_xy(self, effect: Effect) -> tuple[int | None, int | None]:
+        if effect.param is None:
+            return None, None
+        return effect.param // 10, effect.param % 10
+
+    def _format_cell_ascii(self, cell: Cell) -> str:
+        special = {"": "---", "off": "===", "cut": "^^^", "release": "~~~", "macro_release": "==~"}
+        note_s = special.get(cell.note, cell.note.ljust(3))
+        ins_s = "--" if cell.instrument is None else f"{cell.instrument:02X}"
+        vol_s = "--" if cell.volume is None else f"{cell.volume:02X}"
+        if not cell.effects:
+            return f"{note_s} {ins_s} {vol_s}"
+        fx_s = " ".join("---" if fx is None else self._format_effect(fx) for fx in cell.effects)
+        return f"{note_s} {ins_s} {vol_s} {fx_s}"
 
     def set_cell(
         self,
@@ -321,8 +355,8 @@ class RADSong(Song):
                 raise ValueError(f"RAD effect string must be 3 characters (e.g. 'F06', 'D12', 'R23'), got {effect!r}.")
             code = text[0]
             rad_effect_int_from_code(code)
-            if not text[1:].isdigit():
-                raise ValueError(f"RAD effect parameter must be 2 decimal digits (00..99), got {effect!r}.")
+            if not (text[1].isascii() and text[1].isdigit() and text[2].isascii() and text[2].isdigit()):
+                raise ValueError(f"RAD effect parameter must be 2 ASCII decimal digits (00..99), got {effect!r}.")
             param = int(text[1:], 10)
             return Effect(code, param)
         if isinstance(effect, Effect):
@@ -340,44 +374,149 @@ class RADSong(Song):
             raise ValueError("Cannot decode an empty effect.")
         return decode_rad_effect(fx)
 
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int | None = None,
+        dst_subsong: int | None = None,
+    ) -> None:
+        super().copy_track_from(
+            other,
+            src_channel,
+            src_track_idx,
+            dst_channel,
+            dst_track_idx,
+            src_subsong=src_subsong,
+            dst_subsong=dst_subsong,
+        )
+        _, dst_sub = self._resolve_subsong(dst_subsong)
+        dst_ch = validate_int(dst_channel, min_value=0, max_value=RAD_N_CHANNELS - 1, name="dst_channel")
+        dst_pat = validate_int(dst_track_idx, min_value=0, max_value=RAD_MAX_PATTERNS - 1, name="dst_track_idx")
+        copied_tr = dst_sub.get_track(dst_ch, dst_pat)
+        if copied_tr is not None and copied_tr.n_rows < RAD_PATTERN_ROWS:
+            dst_sub.set_track(
+                dst_ch,
+                dst_pat,
+                Track._from_cells(RAD_PATTERN_ROWS, dict(copied_tr.iter_nonempty()), name=copied_tr.name),
+            )
+        # Capture source retrigger rows BEFORE clearing destination (handles self-copy in place)
+        src_retrig_rows: list[int] = []
+        if isinstance(other, RADSong):
+            src_ch = validate_int(src_channel, min_value=0, max_value=RAD_N_CHANNELS - 1, name="src_channel")
+            src_pat = validate_int(src_track_idx, min_value=0, max_value=RAD_MAX_PATTERNS - 1, name="src_track_idx")
+            src_rt = other.retrigger_cells.get(src_pat)
+            if src_rt:
+                src_retrig_rows = [r for r, c in src_rt if c == src_ch]
+
+        # Clear any stale destination retrigger flags for (dst_pat, dst_ch)
+        dst_rt = self.retrigger_cells.get(dst_pat)
+        if dst_rt is not None:
+            for r in [r for r, c in dst_rt if c == dst_ch]:
+                dst_rt.discard((r, dst_ch))
+            if not dst_rt:
+                del self.retrigger_cells[dst_pat]
+
+        # Propagate valid retrigger flags when copying from another RADSong
+        for r in src_retrig_rows:
+            if copied_tr is not None and r < copied_tr.n_rows:
+                cell = copied_tr.peek_cell(r)
+                if cell.note and cell.instrument is None:
+                    self.retrigger_cells.setdefault(dst_pat, set()).add((r, dst_ch))
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove unreferenced whole-patterns (ignoring order-jump placeholders) and remap ``retrigger_cells``."""
+        _, sub = self._resolve_subsong(subsong)
+        used_pats: set[int] = set()
+        for o in range(sub.n_orders):
+            if o in self.order_jumps:
+                continue
+            for ch in range(RAD_N_CHANNELS):
+                used_pats.add(sub.orders.get(o, ch))
+        ordered = sorted(used_pats)
+        pat_remap = {old: new for new, old in enumerate(ordered)}
+
+        mapping: dict[tuple[int | None, int], int] = {}
+        for ch in range(RAD_N_CHANNELS):
+            bank = sub.tracks[ch]
+            new_bank: dict[int, Track] = {}
+            for old, new in pat_remap.items():
+                if old in bank:
+                    new_bank[new] = bank[old]
+                mapping[(ch, old)] = new
+            sub.tracks[ch] = new_bank
+
+        for o in range(sub.n_orders):
+            if o in self.order_jumps:
+                for ch in range(RAD_N_CHANNELS):
+                    sub.orders.set(o, ch, 0)
+            else:
+                for ch in range(RAD_N_CHANNELS):
+                    sub.orders.set(o, ch, pat_remap[sub.orders.get(o, ch)])
+
+        new_retriggers: dict[int, set[tuple[int, int]]] = {}
+        for old_p, coords in self.retrigger_cells.items():
+            if old_p in pat_remap and coords:
+                new_retriggers[pat_remap[old_p]] = set(coords)
+        self.retrigger_cells = new_retriggers
+        return mapping
+
+    def get_used_instruments(
+        self,
+        *,
+        scope: Literal["order", "reachable", "all"] = "order",
+        order: Literal["sorted", "first_use"] = "sorted",
+        subsong: int | None = None,
+    ) -> list[int]:
+        """Return 0-based instrument indices referenced in patterns, global riffs, and kept instruments' riffs."""
+        base_used = super().get_used_instruments(scope=scope, order=order, subsong=subsong)
+        seen: list[int] = list(base_used)
+        seen_set: set[int] = set(base_used)
+
+        def _record(inst: int | None) -> None:
+            if inst is not None and inst not in seen_set:
+                seen_set.add(inst)
+                seen.append(inst)
+
+        if scope in ("order", "all"):
+            for r_key in sorted(self.riffs):
+                riff = self.riffs[r_key]
+                for pos in sorted(riff.cells):
+                    _record(riff.cells[pos].instrument)
+        else:  # reachable: also inspect any global channel riff triggered by reachable Rxy effects
+            for row_view in self._iter_reachable_rows_for_used(subsong):
+                for cell_view in row_view.cells:
+                    for fx in cell_view.effects:
+                        if fx is not None and fx.code.upper() == "R" and fx.param is not None:
+                            triggered_riff = self.riffs.get((fx.param // 10, fx.param % 10))
+                            if triggered_riff is not None:
+                                for pos in sorted(triggered_riff.cells):
+                                    _record(triggered_riff.cells[pos].instrument)
+
+        inst_by_0based = {ins.index - 1: ins for ins in self.instruments}
+        idx = 0
+        while idx < len(seen):
+            ins = inst_by_0based.get(seen[idx])
+            if ins is not None and ins.riff is not None:
+                for pos in sorted(ins.riff.cells):
+                    _record(ins.riff.cells[pos].instrument)
+            idx += 1
+
+        return sorted(seen) if order == "sorted" else seen
+
     def remove_unused_instruments(self) -> dict[int, int]:
         """Remove unreferenced 1-based :class:`RADInstrument` slots and remap main patterns and riffs.
 
         Returns a ``{old_0based_idx: new_0based_idx}`` remap dictionary matching
         :meth:`Song.remove_unused_instruments`.
         """
-        used: set[int] = set()
+        used = set(self.get_used_instruments(scope="order", order="sorted"))
         sub = self.subsongs[0]
-        seen_tracks: set[int] = set()
-        for o in range(sub.n_orders):
-            if o in self.order_jumps:
-                continue
-            for ch in range(RAD_N_CHANNELS):
-                tr = sub.get_track_at(o, ch)
-                if tr is None or id(tr) in seen_tracks:
-                    continue
-                seen_tracks.add(id(tr))
-                for _, cell in tr.iter_nonempty():
-                    if cell.instrument is not None:
-                        used.add(cell.instrument)
-        for riff in self.riffs.values():
-            for cell in riff.cells.values():
-                if cell.instrument is not None:
-                    used.add(cell.instrument)
-
-        # Iteratively include instruments referenced inside kept instruments' own riffs
         inst_by_0based = {ins.index - 1: ins for ins in self.instruments}
-        changed = True
-        while changed:
-            changed = False
-            for idx0 in list(used):
-                ins = inst_by_0based.get(idx0)
-                if ins is not None and ins.riff is not None:
-                    for cell in ins.riff.cells.values():
-                        if cell.instrument is not None and cell.instrument not in used:
-                            used.add(cell.instrument)
-                            changed = True
-
         existing_0based = set(inst_by_0based)
         kept = sorted((ins for ins in self.instruments if (ins.index - 1) in used), key=lambda x: x.index)
         remap: dict[int, int] = {}
@@ -422,7 +561,7 @@ class RADSong(Song):
         self,
         *,
         subsong: int | None = None,
-        include_cells: bool = True,
+        include_cells: bool = False,
         max_steps: int = 250_000,
     ) -> Iterator[PlaybackRowView]:
         """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``."""

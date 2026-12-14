@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 
 RAD_EFFECT_NAMES: dict[str, str] = {
@@ -55,6 +56,7 @@ def decode_rad_effect(effect: Effect) -> EffectInfo:
         x = None
         y = None
     else:
+        param = validate_int(param, min_value=0, max_value=99, name="param")
         raw = f"{code}{param:02d}"
         x = param // 10
         y = param % 10

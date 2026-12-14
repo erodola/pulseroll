@@ -150,9 +150,13 @@ class RADRiff:
         if not isinstance(cell, Cell):
             raise TypeError(f"Expected Cell, got {type(cell).__name__}.")
         if cell.is_empty():
+            if retrig:
+                raise ValueError("Cannot set retrigger=True on an empty RADRiff cell.")
             self.cells.pop((r, c), None)
             self.retrigger_cells.discard((r, c))
         else:
+            if retrig and (not cell.note or cell.instrument is not None):
+                raise ValueError("RAD retrigger=True requires a non-empty note and instrument=None.")
             self.cells[(r, c)] = cell.copy()
             if retrig:
                 self.retrigger_cells.add((r, c))

@@ -183,16 +183,13 @@ def _parse_v2_pattern(
                 fx_param = r.read_u8()
                 if fx_cmd > 31 or fx_param > 99:
                     raise FormatError(f"Invalid effect ({fx_cmd}, {fx_param}) in RAD {label}.")
-                if fx_cmd == 0:
-                    if fx_param != 0:
-                        raise FormatError(f"Invalid effect command 0 with param {fx_param} in RAD {label}.")
-                else:
+                if fx_cmd != 0:
                     fxs = (Effect(rad_effect_code_from_int(fx_cmd), fx_param),)
 
             cell = Cell(note=note_str, instrument=inst_val, effects=fxs)
             if not cell.is_empty():
                 cells[(row, ch)] = cell
-                if retrig:
+                if retrig and inst_val is None:
                     retriggers.add((row, ch))
                 else:
                     retriggers.discard((row, ch))
@@ -239,9 +236,7 @@ def _parse_v1_pattern(data: bytes, offset: int, *, label: str) -> dict[tuple[int
             if fx_cmd != 0:
                 if r.remaining < 1:
                     raise TruncatedDataError(f"Truncated effect parameter in RAD v1 {label}.")
-                fx_param = r.read_u8()
-                if fx_param > 99:
-                    raise FormatError(f"Invalid RAD v1 effect parameter {fx_param} (expected 0..99).")
+                fx_param = min(99, r.read_u8())
                 fxs = (Effect(rad_effect_code_from_int(fx_cmd), fx_param),)
             cell = Cell(note=note_str, instrument=inst_val, effects=fxs)
             if not cell.is_empty():
@@ -255,16 +250,20 @@ def _parse_v1_pattern(data: bytes, offset: int, *, label: str) -> dict[tuple[int
 
 def _parse_rad_raw(data: bytes) -> dict[str, object]:
     """Parse and strictly validate a RAD v1.0 (``0x10``) or v2.1 (``0x21``) binary module."""
-    if len(data) < 18:
+    if len(data) < 16:
         raise TruncatedDataError(f"Truncated RAD header ({len(data)} bytes; minimum 18).")
     if data[:16] != RAD_MAGIC:
         raise FormatError("Missing 'RAD by REALiTY!!' magic header.")
+    if len(data) < 17:
+        raise TruncatedDataError(f"Truncated RAD header ({len(data)} bytes; minimum 18).")
 
     ver_byte = data[16]
     if ver_byte not in (RAD_VERSION_10, RAD_VERSION_21):
         raise UnsupportedFormatError(
             f"Unsupported RAD format version 0x{ver_byte:02X} (supported: 0x10 v1.0 and 0x21 v2.1)."
         )
+    if len(data) < 18:
+        raise TruncatedDataError(f"Truncated RAD header ({len(data)} bytes; minimum 18).")
     is_v2 = ver_byte == RAD_VERSION_21
 
     r = BinaryReader(data)
@@ -360,7 +359,8 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
                 r_cells, r_retrig = _parse_v2_pattern(
                     r, allow_chan_ge_9=False, label=f"instrument {inst_num} riff"
                 )
-                inst_riff = RADRiff(cells=r_cells, retrigger_cells=r_retrig)
+                if r_cells:
+                    inst_riff = RADRiff(cells=r_cells, retrigger_cells=r_retrig)
 
             instruments.append(
                 RADInstrument(
@@ -474,7 +474,8 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
             if key in riffs:
                 raise FormatError(f"Duplicate RAD v2 riff ID 0x{riff_id:02X}.")
             r_cells, r_retrig = _parse_v2_pattern(r, allow_chan_ge_9=True, label=f"riff 0x{riff_id:02X}")
-            riffs[key] = RADRiff(cells=r_cells, retrigger_cells=r_retrig)
+            if r_cells:
+                riffs[key] = RADRiff(cells=r_cells, retrigger_cells=r_retrig)
 
     return {
         "version_str": "2.1" if is_v2 else "1.0",
@@ -646,30 +647,72 @@ def load_rad_into(song: RADSong, data: bytes) -> None:
     song.load_warnings = []
 
 
+def _validate_retrigger_set(
+    retriggers: object,
+    *,
+    max_ch: int,
+    label: str,
+) -> set[tuple[int, int]]:
+    if not isinstance(retriggers, set):
+        raise FormatError(f"Expected set for retrigger_cells in RAD {label}, got {type(retriggers).__name__}.")
+    validated: set[tuple[int, int]] = set()
+    for coord in retriggers:
+        if not isinstance(coord, tuple) or len(coord) != 2:
+            raise FormatError(f"Invalid retrigger coordinate {coord!r} in RAD {label}.")
+        try:
+            r_i = validate_int(coord[0], min_value=0, max_value=RAD_PATTERN_ROWS - 1, name="retrigger row")
+            c_i = validate_int(coord[1], min_value=0, max_value=max_ch, name="retrigger channel")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
+        validated.add((r_i, c_i))
+    return validated
+
+
 def _serialize_v2_pattern_cells(
     cells: dict[tuple[int, int], Cell],
     retriggers: set[tuple[int, int]],
     *,
     allow_chan_ge_9: bool,
+    single_cell_per_row: bool = False,
     label: str,
 ) -> bytes:
-    by_row: dict[int, list[tuple[int, Cell]]] = {}
+    max_ch = 15 if allow_chan_ge_9 else (RAD_N_CHANNELS - 1)
+    valid_retriggers = _validate_retrigger_set(retriggers, max_ch=max_ch, label=label)
+
+    by_row: dict[int, list[tuple[int, Cell, list[Effect]]]] = {}
     for key, cell in cells.items():
         if not isinstance(key, tuple) or len(key) != 2:
             raise FormatError(f"Invalid cell coordinate {key!r} in RAD {label}.")
         try:
             row = validate_int(key[0], min_value=0, max_value=RAD_PATTERN_ROWS - 1, name="row")
-            max_ch = 15 if allow_chan_ge_9 else (RAD_N_CHANNELS - 1)
             ch = validate_int(key[1], min_value=0, max_value=max_ch, name="channel")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         if not isinstance(cell, Cell):
             raise FormatError(f"Expected Cell at ({row}, {ch}) in RAD {label}, got {type(cell).__name__}.")
+        if not isinstance(cell.note, str):
+            raise FormatError(f"Expected str for cell.note at ({row}, {ch}) in RAD {label}, got {type(cell.note).__name__}.")
         if cell.volume is not None:
             raise FormatError(f"RAD does not have a cell volume column (use Cxx effect) at ({row}, {ch}) in {label}.")
-        if cell.is_empty():
+        if not isinstance(cell.effects, (tuple, list)):
+            raise FormatError(
+                f"Expected tuple/list for cell.effects at ({row}, {ch}) in RAD {label}, got {type(cell.effects).__name__}."
+            )
+        non_empty_fxs: list[Effect] = []
+        for fx in cell.effects:
+            if fx is None:
+                continue
+            if not isinstance(fx, Effect):
+                raise FormatError(f"Expected Effect at ({row}, {ch}) in {label}, got {type(fx).__name__}.")
+            non_empty_fxs.append(fx)
+        if len(non_empty_fxs) > 1:
+            raise FormatError(f"RAD supports at most 1 effect per cell at ({row}, {ch}) in {label}.")
+        has_note = bool(cell.note)
+        has_inst = cell.instrument is not None
+        has_fx = len(non_empty_fxs) == 1
+        if not has_note and not has_inst and not has_fx:
             continue
-        by_row.setdefault(row, []).append((ch, cell))
+        by_row.setdefault(row, []).append((ch, cell, non_empty_fxs))
 
     if not by_row:
         return b""
@@ -678,15 +721,16 @@ def _serialize_v2_pattern_cells(
     sorted_rows = sorted(by_row)
     for r_pos, row in enumerate(sorted_rows):
         is_last_row = r_pos == len(sorted_rows) - 1
-        w.write_u8(row | (0x80 if is_last_row else 0))
         ch_entries = sorted(by_row[row], key=lambda pair: pair[0])
-        for c_pos, (ch, cell) in enumerate(ch_entries):
+        if single_cell_per_row and len(ch_entries) > 1:
+            raise FormatError(
+                f"RAD channel {label} supports at most 1 cell per row, found {len(ch_entries)} on row {row}."
+            )
+        w.write_u8(row | (0x80 if is_last_row else 0))
+        for c_pos, (ch, cell, non_empty_fxs) in enumerate(ch_entries):
             is_last_ch = c_pos == len(ch_entries) - 1
             has_note = bool(cell.note)
             has_inst = cell.instrument is not None
-            non_empty_fxs = [fx for fx in cell.effects if fx is not None]
-            if len(non_empty_fxs) > 1:
-                raise FormatError(f"RAD supports at most 1 effect per cell at ({row}, {ch}) in {label}.")
             has_fx = len(non_empty_fxs) == 1
 
             chandef = ch
@@ -701,7 +745,7 @@ def _serialize_v2_pattern_cells(
             w.write_u8(chandef)
 
             if has_note:
-                retrig = (row, ch) in retriggers and not has_inst
+                retrig = (row, ch) in valid_retriggers and not has_inst
                 w.write_u8(_encode_rad_note(cell.note, retrigger=retrig))
             if has_inst:
                 try:
@@ -713,8 +757,6 @@ def _serialize_v2_pattern_cells(
                 w.write_u8(inst_0 + 1)
             if has_fx:
                 fx = non_empty_fxs[0]
-                if not isinstance(fx, Effect):
-                    raise FormatError(f"Expected Effect at ({row}, {ch}) in {label}, got {type(fx).__name__}.")
                 try:
                     cmd_i, param_i = validate_rad_effect(fx)
                 except (TypeError, ValueError) as exc:
@@ -881,16 +923,33 @@ def serialize_rad(song: RADSong) -> bytes:
         if o in validated_jumps:
             w.write_u8(0x80 | validated_jumps[o])
         else:
-            p0 = sub.orders.get(o, 0)
-            if not (0 <= p0 < RAD_MAX_PATTERNS):
-                raise FormatError(f"RAD order {o} pattern index {p0} out of range 0..99.")
+            try:
+                p0 = validate_int(sub.orders.get(o, 0), min_value=0, max_value=RAD_MAX_PATTERNS - 1, name="order pattern")
+            except (TypeError, ValueError, IndexError) as exc:
+                raise FormatError(f"Invalid RAD order {o} entry: {exc}") from exc
             for ch in range(1, RAD_N_CHANNELS):
-                pc = sub.orders.get(o, ch)
+                try:
+                    pc = validate_int(
+                        sub.orders.get(o, ch), min_value=0, max_value=RAD_MAX_PATTERNS - 1, name="order pattern"
+                    )
+                except (TypeError, ValueError, IndexError) as exc:
+                    raise FormatError(f"Invalid RAD order {o} ch {ch} entry: {exc}") from exc
                 if pc != p0:
                     raise FormatError(
                         f"RAD uses whole-pattern orders, but order {o} has ch 0 -> pattern {p0} and ch {ch} -> pattern {pc}."
                     )
             w.write_u8(p0)
+
+    # Validate all retrigger_cells entries upfront (reject bool keys/coords and out-of-range indices)
+    validated_retriggers: dict[int, set[tuple[int, int]]] = {}
+    for rt_k, rt_val in song.retrigger_cells.items():
+        try:
+            rt_pat = validate_int(rt_k, min_value=0, max_value=RAD_MAX_PATTERNS - 1, name="retrigger pattern_idx")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
+        validated_retriggers[rt_pat] = _validate_retrigger_set(
+            rt_val, max_ch=RAD_N_CHANNELS - 1, label=f"pattern {rt_pat}"
+        )
 
     # Gather non-empty patterns across all 9 channel banks
     pat_cells_map: dict[int, dict[tuple[int, int], Cell]] = {}
@@ -905,18 +964,18 @@ def serialize_rad(song: RADSong) -> bytes:
                 raise FormatError(str(exc)) from exc
             if not isinstance(tr, Track):
                 raise FormatError(f"Expected Track at ch {ch} pattern {p_idx}, got {type(tr).__name__}.")
-            if tr.n_rows > RAD_PATTERN_ROWS:
-                raise FormatError(f"RAD pattern {p_idx} ch {ch} has {tr.n_rows} rows (maximum {RAD_PATTERN_ROWS}).")
-            for row_idx, cell in tr.iter_nonempty():
+            try:
+                validate_int(tr.n_rows, min_value=0, max_value=RAD_PATTERN_ROWS, name="track.n_rows")
+                nonempty = list(tr.iter_nonempty())
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise FormatError(f"Corrupted Track at ch {ch} pattern {p_idx}: {exc}") from exc
+            for row_idx, cell in nonempty:
                 pat_cells_map.setdefault(p_idx, {})[(row_idx, ch)] = cell
 
     for p_idx in sorted(pat_cells_map):
-        raw_rt = song.retrigger_cells.get(p_idx, set())
-        if not isinstance(raw_rt, set):
-            raise FormatError(f"Expected set for retrigger_cells[{p_idx}].")
         p_payload = _serialize_v2_pattern_cells(
             pat_cells_map[p_idx],
-            raw_rt,
+            validated_retriggers.get(p_idx, set()),
             allow_chan_ge_9=False,
             label=f"pattern {p_idx}",
         )
@@ -934,7 +993,7 @@ def serialize_rad(song: RADSong) -> bytes:
             raise FormatError(f"Invalid RAD riff key {r_key!r}; expected (riff_track 0..9, riff_chan 1..9).")
         try:
             rt_i = validate_int(r_key[0], min_value=0, max_value=RAD_MAX_RIFF_TRACKS - 1, name="riff_track")
-            rc_i = validate_int(r_key[1], min_value=1, max_value=RAD_N_CHANNELS, name="riff_chan")
+            rc_i = validate_int(r_key[1], min_value=1, max_value=RAD_N_CHANNELS, name="riff_channel")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         if not isinstance(riff_obj, RADRiff):
@@ -953,6 +1012,7 @@ def serialize_rad(song: RADSong) -> bytes:
             riff_obj.cells,
             riff_obj.retrigger_cells,
             allow_chan_ge_9=True,
+            single_cell_per_row=True,
             label=f"riff 0x{rid:02X}",
         )
         if not r_payload:

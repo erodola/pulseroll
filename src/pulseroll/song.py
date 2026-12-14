@@ -283,6 +283,18 @@ class Song(ABC):
     # Cell & effect reading and editing: uniform (order_idx, row, channel)
     # ------------------------------------------------------------------
 
+    def _format_effect(self, effect: Effect) -> str:
+        """Format an :class:`Effect` in format-native text notation (overridden for decimal formats)."""
+        return effect.raw()
+
+    def _effect_xy(self, effect: Effect) -> tuple[int | None, int | None]:
+        """Split an :class:`Effect` parameter into ``(x, y)`` digits (hex nibbles by default)."""
+        return effect.x, effect.y
+
+    def _format_cell_ascii(self, cell: Cell) -> str:
+        """Render a :class:`Cell` for :meth:`to_ascii` (default ``repr(cell)``)."""
+        return repr(cell)
+
     def get_track(self, channel: int, track_idx: int, *, subsong: int | None = None) -> Track | None:
         """Return the stored :class:`Track` for ``(channel, track_idx)``, or ``None``."""
         _, sub = self._resolve_subsong(subsong)
@@ -291,7 +303,12 @@ class Song(ABC):
     def get_track_at(self, order_idx: int, channel: int, *, subsong: int | None = None) -> Track | None:
         """Return the :class:`Track` referenced by ``orders[order_idx, channel]``."""
         _, sub = self._resolve_subsong(subsong)
-        return sub.get_track_at(order_idx, channel)
+        o = validate_int(order_idx, min_value=0, max_value=sub.n_orders - 1, name="order_idx")
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        track_idx = self._channel_order_track(sub, o, ch)
+        if track_idx is None:
+            return None
+        return sub.get_track(ch, track_idx)
 
     def get_cell(
         self,
@@ -372,7 +389,7 @@ class Song(ABC):
                     old_fx = existing_cell.get_effect(col_idx)
                     if old_fx is not None and self._is_global_effect(old_fx) and old_fx.code != new_fx.code:
                         raise ValueError(
-                            f"Refusing to overwrite global effect {old_fx.raw()!r} with {new_fx.raw()!r}; "
+                            f"Refusing to overwrite global effect {self._format_effect(old_fx)!r} with {self._format_effect(new_fx)!r}; "
                             "clear it explicitly or use set_effect(..., if_occupied='free_column'/'free_channel')."
                         )
             end = len(coerced)
@@ -418,7 +435,7 @@ class Song(ABC):
                 existing = None if (tr is None or r >= tr.n_rows) else tr.peek_cell(r).get_effect(col)
                 if existing is not None and self._is_global_effect(existing) and existing.code != coerced.code:
                     raise ValueError(
-                        f"Refusing to overwrite global effect {existing.raw()!r} with {coerced.raw()!r}; "
+                        f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
                         "clear it explicitly or use if_occupied='free_column'/'free_channel'."
                     )
         self.set_cell(
@@ -492,12 +509,12 @@ class Song(ABC):
         if existing is not None or (if_occupied == "free_channel" and immutable_requested):
             if if_occupied == "raise" and existing is not None:
                 raise ValueError(
-                    f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {existing.raw()!r}."
+                    f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {self._format_effect(existing)!r}."
                 )
             if if_occupied == "replace" and existing is not None:
                 if self._is_global_effect(existing) and existing.code != coerced.code:
                     raise ValueError(
-                        f"Refusing to overwrite global effect {existing.raw()!r} with {coerced.raw()!r}; "
+                        f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
                         "clear it explicitly or use if_occupied='free_column'/'free_channel'."
                     )
             elif if_occupied == "free_column":
@@ -1064,6 +1081,8 @@ class Song(ABC):
         _, sub = self._resolve_subsong(subsong)
         for o in range(self._effective_n_orders(sub)):
             row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+            if all(tid is None for tid in row_tids):
+                continue
             row_tracks = [
                 None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
                 for ch in range(sub.n_channels)
@@ -1128,6 +1147,7 @@ class Song(ABC):
                         value=info.value,
                     )
                 else:
+                    fx_x, fx_y = self._effect_xy(fx)
                     yield EffectView(
                         order_idx=cell_view.order_idx,
                         row=cell_view.row,
@@ -1135,9 +1155,9 @@ class Song(ABC):
                         column=col,
                         code=fx.code,
                         param=fx.param,
-                        raw=fx.raw(),
-                        x=fx.x,
-                        y=fx.y,
+                        raw=self._format_effect(fx),
+                        x=fx_x,
+                        y=fx_y,
                     )
 
     def to_ascii(
@@ -1165,13 +1185,15 @@ class Song(ABC):
                 ch_label = "pool" if ch_u is None else f"ch{ch_u}"
                 lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
                 for r in range(tr_u.n_rows):
-                    lines.append(f"{r:02X} | {tr_u.peek_cell(r)!r}")
+                    lines.append(f"{r:02X} | {self._format_cell_ascii(tr_u.peek_cell(r))}")
             return "\n".join(lines) + "\n"
 
         for o in range(self._effective_n_orders(sub)):
             row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
             tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
+            if all(tid is None for tid in row_tids):
+                continue
             row_tracks = [
                 None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
                 for ch in range(sub.n_channels)
@@ -1184,7 +1206,7 @@ class Song(ABC):
                 for ch in range(sub.n_channels):
                     tr = row_tracks[ch]
                     cell = tr.peek_cell(r) if (tr is not None and r < tr.n_rows) else _EMPTY_CELL
-                    text = repr(cell)
+                    text = self._format_cell_ascii(cell)
                     cols.append(text)
                     if len(text) > col_widths[ch]:
                         col_widths[ch] = len(text)
