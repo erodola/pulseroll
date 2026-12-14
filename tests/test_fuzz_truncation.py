@@ -36,6 +36,9 @@ from pulseroll import (
     FurnaceSample,
     FurnaceSong,
     FurnaceWavetable,
+    GoatInstrument,
+    GoatTableEntry,
+    GoatTrackerSong,
     HVLSong,
     PListEntry,
     PulserollError,
@@ -116,6 +119,12 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     vt2.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="B..4")
     vt2.set_row_envelope(0, 0, 0x0100)
 
+    gt = GoatTrackerSong(n_rows=4)
+    gt.title = "FuzzGT2"
+    gt.instruments = [GoatInstrument(name="Lead", ad=0x09, sr=0xA4, wave_ptr=1)]
+    gt.wave_table = [GoatTableEntry(0x41, 0x00), GoatTableEntry(0xFF, 0x00)]
+    gt.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -125,6 +134,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("dmf_compressed", dmf.to_bytes()),
         ("dmf_uncompressed", dmf_uncomp.to_bytes()),
         ("vt2", vt2.to_bytes()),
+        ("goattracker", gt.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -143,6 +153,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "dmf_v27_genesis_cuts.dmf",
         "vt2_standard_cyrillic.vt2",
         "vt2_turbosound_dual.vt2",
+        "gt2_gts2_funktempo.sng",
+        "gt2_gts5_mono.sng",
+        "gt2_gts5_stereo.sng",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():
