@@ -4,6 +4,26 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-14
+
+Wave 1 cross-format audit hardening release for DefleMask (`.dmf`), Vortex Tracker II (`.vt2`), FamiTracker (`.ftm`/`.0cc`/`.dnm`), and core `Song.transpose()` (`#65`, `#66`, `#67`).
+
+### Fixed
+- **DefleMask `.dmf` codec, instruments & timing (`#65`)**:
+  - Normalized legacy `(0, oct != 0)` C-notes into canonical `(12, oct - 1)` before applying `< v14` SMS/Genesis PSG, `< v18` Game Boy noise, and YMU759 octave shifts so `C-1`/`C-2` notes are never erased or pitch-inverted.
+  - Enforced load/save bounds symmetry in `load_dmf_into()`: instrument count `<= 128`, wavetable count `<= 64`, macro length `<= 127`, system-compatible FM/STD modes, and valid C64 SID parameters.
+  - Hardened `serialize_dmf()` against mutated/corrupt containers (`orders`, `tracks`, `effect_columns`, `bool` order entries, non-`Cell` sparse entries, corrupted wavetable/sample buffers) so save-time failures always raise `FormatError`.
+  - Ignored `Effect("0B", None)` (missing parameter) in `extract_dmf_timing_events()` instead of jumping to Order 0.
+  - Added `DMFSample.effective_cut_start` / `effective_cut_end` for mixed v24/v27 round-trip `diff()` parity, validated `pattern_names` order keys against `orders_len - 1`, and validated `cut_start`/`cut_end <= scaled_len` in `DMFSample.__init__()`.
+- **Vortex Tracker II `.vt2` codec, probe & editing (`#66`)**:
+  - Aligned `serialize_vt2()` `[Info]` validation with loader semantics so inline `[/Info]` text round-trips cleanly while standalone `[/Info]` lines are rejected.
+  - Distinguished explicit pattern ornament `0` (`..0.` / `1F0F`) from unset `.` (`None`) in `VT2Song.cell_env_orn`, `get_cell_ornament()`, `set_cell_ornament()`, and `serialize_vt2()`.
+  - Emitted canonical lowercase-off sample flags (`Tne`/`tne`) in `_fmt_sample_line()`, tightened pattern delimiter/spacing and sample-line parsing, rejected non-canonical `E#`/`B#` notes and direct `Effect("00", 0)` mutations, preserved leading/trailing whitespace in `Title`/`Author`/`extra_metadata`, tightened `probe_vt2()` parity for `> 2` chips, second-chip validation, and missing `PlayOrder`/patterns, and enforced equal channel track lengths within a pattern in `VT2Song.copy_track_from()`.
+- **FamiTracker & Core (`#67`)**:
+  - Validated `FTMSubsong.tick_hz.setter` with `validate_float(value, min_value=0.001)` before mutating `_tick_hz` so `bool`, `<= 0`, `NaN`, and `Inf` raise without corrupting state.
+  - Preserved `variant="dn"` / `tracker="Dn-FamiTracker"` identity on canonical `0x0440` saves via `TUNING` v1 blocks (without requiring a `.dnm` filename hint) and enabled `diff()` checks on FTM 0.5.0b and Dn-FamiTracker golden fixtures.
+  - Fixed `Song.transpose(..., orders=[...])` to raise `ValueError("Subsong has no order entries.")` when explicit order indices are passed on a 0-order subsong.
+
 ## [0.9.1] - 2026-12-14
 
 Post-release audit hardening release addressing AdLib Tracker II (`.a2m`) LZH Huffman validation, legacy ADSR migration, songdata truncation bounds, serializer validation parity, playback timing, 4-op instrument cleanup, global effects, and `A2MFMOPLData` equality (`#62`, `#63`).

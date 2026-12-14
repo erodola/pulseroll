@@ -92,7 +92,8 @@ def extract_dmf_timing_events(
             if val >= 1:
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=min(65535, val * scale), arg2=1))
         elif code == "0B":
-            events.append(TimingEvent(EventKind.JUMP_ORDER, arg=val))
+            if fx.param is not None:
+                events.append(TimingEvent(EventKind.JUMP_ORDER, arg=val))
         elif code == "0D":
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=val))
     return events

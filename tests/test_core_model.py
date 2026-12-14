@@ -319,3 +319,18 @@ def test_audit_regressions_core_model_atomicity_and_invariants() -> None:
     # transpose(0, subsong=999) validates arguments before returning early
     with pytest.raises(ValueError):
         s5.transpose(0, subsong=999)
+
+
+def test_transpose_on_zero_order_subsong_raises_for_explicit_orders() -> None:
+    from pulseroll import GoatTrackerSong
+
+    gt = GoatTrackerSong()
+    for ol in gt.order_lists[0]:
+        ol.steps.clear()
+    # orders=None or orders=[] are harmless no-ops on 0-order subsongs
+    gt.transpose(1)
+    gt.transpose(1, orders=[])
+    # Explicit order index on 0-order subsong must raise ValueError
+    with pytest.raises(ValueError, match="no order entries"):
+        gt.transpose(1, orders=[0])
+

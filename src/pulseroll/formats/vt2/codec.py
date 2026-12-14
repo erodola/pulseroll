@@ -6,7 +6,13 @@ import re
 from typing import TYPE_CHECKING
 
 from ..._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
-from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
+from ..._validation import (
+    note_to_semitone,
+    semitone_to_note,
+    validate_bool,
+    validate_int,
+    validate_optional_int,
+)
 from ...effects import Effect
 from ...errors import FormatError
 from ...probe import ProbeResult
@@ -52,6 +58,16 @@ _I32_MAX = (1 << 31) - 1
 _HEX_DIGITS = frozenset("0123456789ABCDEF")
 _SAMPLE_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
 _SECTION_RE = re.compile(r"^\[(Ornament|Sample|Pattern)([0-9]+)\]$", re.IGNORECASE | re.ASCII)
+_SAMPLE_LINE_HEX_RE = re.compile(
+    r"^([Tt.])([Nn.])([Ee.])\s+([+-]?[0-9A-Fa-f]{1,3})([_^])\s+"
+    r"([+-]?[0-9A-Fa-f]{1,2})([_^])\s+([0-9A-Fa-f])([_+-])(?:\s+([Ll]))?$",
+    re.ASCII,
+)
+_SAMPLE_LINE_DEC_RE = re.compile(
+    r"^([Tt.])([Nn.])([Ee.])\s+([+-]?[0-9A-Fa-f]{1,3})([_^])\s+"
+    r"([+-]?[0-9]{1,2})([_^])\s+([0-9A-Fa-f])([_+-])(?:\s+([Ll]))?$",
+    re.ASCII,
+)
 _NOTE_NAMES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _KNOWN_HEADER_KEYS = frozenset(
     {
@@ -206,22 +222,16 @@ def _parse_play_order(raw: str) -> tuple[list[int], int]:
     return orders, loop_pos
 
 
-def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | None]:
-    """Parse the leading ``[Module]`` section for Stage-1/Stage-2 probing.
+def _parse_module_header_lines(
+    lines: list[str],
+    *,
+    require_pattern_if_no_playorder: bool = False,
+) -> tuple[dict[str, object], bool, str | None]:
+    """Validate one ``[Module]`` section and optional body presence.
 
     Returns ``(metadata, has_vt2_signature, error_or_None)``.
     """
     metadata: dict[str, object] = {}
-    if not data or b"\x00" in data:
-        return metadata, False, "Not a plain-text Vortex Tracker II (.vt2) module."
-    # Scan up to 64 KiB so large [Module] headers with extra metadata still probe cleanly.
-    window = min(len(data), 65536)
-    try:
-        text = _decode_vt2_text(data[:window], is_prefix=(window < len(data)))
-    except FormatError as exc:
-        return metadata, False, str(exc)
-
-    lines = text.splitlines()
     idx = 0
     while idx < len(lines) and not lines[idx].strip():
         idx += 1
@@ -231,25 +241,27 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
 
     has_vt2_key = False
     has_play_order = False
+    has_pattern_section = False
     has_subsequent_section = False
 
     while idx < len(lines):
-        line = lines[idx].strip()
+        raw_line = lines[idx]
+        line = raw_line.strip()
         idx += 1
         if not line:
             continue
         if line.startswith("["):
             upper_sec = line.upper()
-            if (
-                upper_sec.startswith("[ORNAMENT")
-                or upper_sec.startswith("[SAMPLE")
-                or upper_sec.startswith("[PATTERN")
-            ):
+            if _SECTION_RE.match(line):
+                has_subsequent_section = True
+                if upper_sec.startswith("[PATTERN"):
+                    has_pattern_section = True
+            elif upper_sec == "[INFO]":
                 has_subsequent_section = True
             break
-        if "=" not in line:
+        if "=" not in raw_line:
             return metadata, has_vt2_key, f"Malformed [Module] line (missing '='): {line!r}."
-        key_raw, val_raw = line.split("=", 1)
+        key_raw, val_raw = raw_line.split("=", 1)
         key = key_raw.strip().upper()
         if not key:
             return metadata, has_vt2_key, f"Empty key in [Module] line: {line!r}."
@@ -265,9 +277,9 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
                     return metadata, has_vt2_key, "Empty Version field in [Module]."
                 metadata["version"] = val
             elif key == "TITLE":
-                metadata["title"] = val_raw.lstrip()
+                metadata["title"] = val_raw
             elif key == "AUTHOR":
-                metadata["author"] = val_raw.lstrip()
+                metadata["author"] = val_raw
             elif key == "NOTETABLE":
                 metadata["note_table"] = _parse_ascii_int(val, min_value=0, max_value=4, name="NoteTable")
             elif key == "CHIPFREQ":
@@ -281,14 +293,69 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
                 has_play_order = True
                 metadata["n_orders"] = len(orders)
                 metadata["restart_order"] = loop_pos
+            elif key == "COLORS":
+                if val:
+                    n_colors = 0
+                    for tok in val.split(","):
+                        t = tok.strip()
+                        if not t:
+                            continue
+                        _parse_ascii_int(t, min_value=_I32_MIN, max_value=_I32_MAX, name="Colors", allow_sign=True)
+                        n_colors += 1
+                        if n_colors > 256:
+                            return metadata, has_vt2_key, "VT2 Colors exceeds maximum length of 256 entries."
         except FormatError as exc:
             return metadata, has_vt2_key, str(exc)
 
     if not has_vt2_key:
         return metadata, False, "Missing 'VortexTrackerII=' key in [Module] section."
-    if not has_play_order and not has_subsequent_section:
+
+    if require_pattern_if_no_playorder and not has_play_order:
+        in_info = False
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            idx += 1
+            if not stripped:
+                continue
+            upper = stripped.upper()
+            if in_info:
+                if upper == "[/INFO]":
+                    in_info = False
+                continue
+            if upper == "[INFO]":
+                in_info = True
+                continue
+            m = _SECTION_RE.match(stripped)
+            if m is not None and m.group(1).upper() == "PATTERN":
+                has_pattern_section = True
+                break
+        if not has_pattern_section:
+            return metadata, True, "Missing PlayOrder and patterns in Vortex Tracker II module."
+    elif not has_play_order and not has_subsequent_section:
         return metadata, True, "Truncated VT2 header: missing PlayOrder and body sections."
+
     return metadata, True, None
+
+
+def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | None]:
+    """Parse the leading ``[Module]`` section for Stage-1/Stage-2 probing.
+
+    Returns ``(metadata, has_vt2_signature, error_or_None)``.
+    """
+    metadata: dict[str, object] = {}
+    if not data or b"\x00" in data:
+        return metadata, False, "Not a plain-text Vortex Tracker II (.vt2) module."
+    # Scan up to 64 KiB so large [Module] headers with extra metadata still probe cleanly.
+    window = min(len(data), 65536)
+    try:
+        text = _decode_vt2_text(data[:window], is_prefix=(window < len(data)))
+    except FormatError as exc:
+        return metadata, False, str(exc)
+
+    return _parse_module_header_lines(
+        text.splitlines(),
+        require_pattern_if_no_playorder=(window == len(data)),
+    )
 
 
 def is_valid_vt2(data: bytes) -> bool:
@@ -303,23 +370,6 @@ def is_damaged_vt2(data: bytes) -> bool:
     return has_sig
 
 
-def _count_vt2_modules_in_text(text: str) -> int:
-    """Count top-level ``[Module]`` headers while ignoring lines inside ``[Info]...[/Info]``."""
-    count = 0
-    in_info = False
-    for raw_line in text.splitlines():
-        upper = raw_line.strip().upper()
-        if in_info:
-            if upper == "[/INFO]":
-                in_info = False
-            continue
-        if upper == "[INFO]":
-            in_info = True
-        elif upper == "[MODULE]":
-            count += 1
-    return count
-
-
 def probe_vt2(path: str, data: bytes) -> ProbeResult:
     """Lightweight probe for a Vortex Tracker II ``.vt2`` module."""
     warnings: list[str] = []
@@ -329,16 +379,33 @@ def probe_vt2(path: str, data: bytes) -> ProbeResult:
         errors.append(err)
         return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
 
-    # Line-aware TurboSound detection skipping [Info]...[/Info] blocks
-    if len(data) <= DEFAULT_MAX_DECOMPRESSED_BYTES:
-        try:
-            full_text = _decode_vt2_text(data)
-            mod_count = _count_vt2_modules_in_text(full_text)
-        except FormatError:
-            mod_count = 1
-        meta["is_turbosound"] = mod_count >= 2
-        meta["n_channels"] = 6 if mod_count >= 2 else 3
+    if len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        errors.append(
+            f"VT2 payload size {len(data)} exceeds maximum allowed {DEFAULT_MAX_DECOMPRESSED_BYTES} bytes."
+        )
+        return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
 
+    try:
+        full_text = _decode_vt2_text(data)
+        modules = _split_vt2_modules(full_text)
+    except FormatError as exc:
+        errors.append(str(exc))
+        return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
+
+    mod1_meta, _sig1, err1 = _parse_module_header_lines(modules[0], require_pattern_if_no_playorder=True)
+    meta.update(mod1_meta)
+    if err1 is not None:
+        errors.append(err1)
+        return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
+
+    if len(modules) == 2:
+        _mod2_meta, _sig2, err2 = _parse_module_header_lines(modules[1], require_pattern_if_no_playorder=True)
+        if err2 is not None:
+            errors.append(f"Invalid second TurboSound chip header: {err2}")
+            return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
+
+    meta["is_turbosound"] = len(modules) == 2
+    meta["n_channels"] = 6 if len(modules) == 2 else 3
     return ProbeResult(path, "vt2", True, "VT2Song", tuple(warnings), tuple(errors), meta)
 
 
@@ -374,6 +441,19 @@ def _parse_dec_dots(token: str, *, max_val: int) -> int:
     return val
 
 
+def _parse_orn_char(token: str) -> int | None:
+    if len(token) != 1:
+        raise FormatError(f"Invalid VT2 ornament token {token!r}.")
+    ch = token.upper()
+    if ch == ".":
+        return None
+    if "0" <= ch <= "9":
+        return ord(ch) - ord("0")
+    if "A" <= ch <= "F":
+        return ord(ch) - ord("A") + 10
+    raise FormatError(f"Invalid VT2 ornament token {token!r}.")
+
+
 def _parse_vt2_note_index(token: str) -> int:
     """Parse VT2 3-char note into ``-1`` (empty), ``-2`` (rest/off), or ``0..95`` (C-1..B-8)."""
     up = token.upper()
@@ -387,6 +467,8 @@ def _parse_vt2_note_index(token: str) -> int:
     if base is None:
         raise FormatError(f"Invalid VT2 note letter in {token!r}.")
     if up[1] == "#":
+        if up[0] in ("E", "B"):
+            raise FormatError(f"Invalid VT2 sharp note {token!r}.")
         sharp = 1
     elif up[1] == "-":
         sharp = 0
@@ -460,76 +542,31 @@ def _parse_sample_line(raw: str, *, dec_noise: bool) -> tuple[VT2SampleLine, boo
     s = raw.strip()
     if not s:
         raise FormatError("Empty sample line in VT2 sample section.")
-    pos = 0
-    n = len(s)
+    pattern = _SAMPLE_LINE_DEC_RE if dec_noise else _SAMPLE_LINE_HEX_RE
+    m = pattern.match(s)
+    if m is None:
+        raise FormatError(f"Malformed VT2 sample line: {raw!r}.")
 
-    def _read_flag(chars: str, upper_on: str) -> bool:
-        nonlocal pos
-        while pos < n and s[pos] not in chars:
-            pos += 1
-        if pos >= n:
-            raise FormatError(f"Truncated VT2 sample line flags: {raw!r}.")
-        val = s[pos] == upper_on
-        pos += 1
-        return val
-
-    def _read_signed_num(*, decimal: bool = False) -> int:
-        nonlocal pos
-        digit_chars = "0123456789" if decimal else "0123456789ABCDEFabcdef"
-        start_chars = "+-" + digit_chars
-        while pos < n and s[pos] not in start_chars:
-            if decimal and s[pos] in "ABCDEFabcdef":
-                raise FormatError(f"Unexpected hex digit in decimal VT2 sample line: {raw!r}.")
-            pos += 1
-        if pos >= n:
-            raise FormatError(f"Missing numeric field in VT2 sample line: {raw!r}.")
-        sign = 1
-        if s[pos] in "+-":
-            if s[pos] == "-":
-                sign = -1
-            pos += 1
-        start = pos
-        while pos < n and s[pos] in digit_chars:
-            pos += 1
-        if pos == start:
-            raise FormatError(f"Invalid numeric field in VT2 sample line: {raw!r}.")
-        if decimal and pos < n and s[pos] in "ABCDEFabcdef":
-            raise FormatError(f"Unexpected hex digit after decimal value in VT2 sample line: {raw!r}.")
-        if pos - start > 12:
-            raise FormatError(f"Overlong numeric field in VT2 sample line: {raw!r}.")
-        return sign * int(s[start:pos], 10 if decimal else 16)
-
-    def _read_char(allowed: str) -> str:
-        nonlocal pos
-        while pos < n and s[pos] not in allowed:
-            pos += 1
-        if pos >= n:
-            raise FormatError(f"Missing token ({allowed!r}) in VT2 sample line: {raw!r}.")
-        ch = s[pos]
-        pos += 1
-        return ch
-
-    tone = _read_flag("tT.", "T")
-    noise = _read_flag("nN.", "N")
-    envelope = _read_flag("eE.", "E")
-    tone_shift = _read_signed_num(decimal=False)
+    tone = m.group(1) == "T"
+    noise = m.group(2) == "N"
+    envelope = m.group(3) == "E"
+    tone_shift = int(m.group(4), 16)
     if tone_shift < -4095 or tone_shift > 4095:
         raise FormatError(f"VT2 sample tone shift {tone_shift} out of range -4095..4095.")
-    tone_accum = _read_char("_^") == "^"
+    tone_accum = m.group(5) == "^"
 
-    raw_ne = _read_signed_num(decimal=dec_noise)
+    raw_ne = int(m.group(6), 10 if dec_noise else 16)
+    if raw_ne < -31 or raw_ne > 31:
+        raise FormatError(f"VT2 sample noise/envelope shift {raw_ne} out of range -31..31.")
     ne_5bit = raw_ne & 0x1F
     if ne_5bit & 0x10:
         ne_5bit -= 32
-    ne_accum = _read_char("_^") == "^"
+    ne_accum = m.group(7) == "^"
 
-    vol_raw = _read_signed_num(decimal=False)
-    volume = vol_raw & 0x0F
-    slide_ch = _read_char("_+-")
+    volume = int(m.group(8), 16)
+    slide_ch = m.group(9)
     vol_slide = 1 if slide_ch == "+" else (-1 if slide_ch == "-" else 0)
-
-    rest = s[pos:].strip().upper()
-    is_loop = rest.startswith("L")
+    is_loop = m.group(10) is not None
 
     return (
         VT2SampleLine(
@@ -552,7 +589,12 @@ def _parse_pattern_row(
     *,
     dec_noise: bool,
     note_table: int = 1,
-) -> tuple[int, int, tuple[Cell, Cell, Cell], tuple[tuple[int, int], tuple[int, int], tuple[int, int]]]:
+) -> tuple[
+    int,
+    int,
+    tuple[Cell, Cell, Cell],
+    tuple[tuple[int, int | None], tuple[int, int | None], tuple[int, int | None]],
+]:
     s = line.strip()
     if len(s) == 48:
         prefix = s[0:3]
@@ -569,6 +611,9 @@ def _parse_pattern_row(
     else:
         raise FormatError(f"Invalid VT2 pattern row length {len(s)} (expected 48 or 49): {line!r}.")
 
+    if s[4] != "|" or s[7] != "|" or s[21] != "|" or s[35] != "|":
+        raise FormatError(f"Malformed VT2 pattern row delimiters: {line!r}.")
+
     noise_tok = s[5:7]
     noise_period = (
         _parse_dec_dots(noise_tok, max_val=31)
@@ -577,13 +622,15 @@ def _parse_pattern_row(
     )
 
     cells: list[Cell] = []
-    env_orns: list[tuple[int, int]] = []
+    env_orns: list[tuple[int, int | None]] = []
     for ch in range(3):
         base = 8 + ch * 14
+        if s[base + 3] != " " or s[base + 8] != " ":
+            raise FormatError(f"Malformed VT2 pattern channel spacing on channel {ch}: {line!r}.")
         note_str = _parse_vt2_note_str(s[base : base + 3])
         smp_raw = _parse_hex_dots(s[base + 4 : base + 5], max_val=31, is_sample=True)
         env_type = _parse_hex_dots(s[base + 5 : base + 6], max_val=15)
-        orn_val = _parse_hex_dots(s[base + 6 : base + 7], max_val=15)
+        orn_val = _parse_orn_char(s[base + 6 : base + 7])
         vol_raw = _parse_hex_dots(s[base + 7 : base + 8], max_val=15)
 
         cmd_num = _parse_hex_dots(s[base + 9 : base + 10], max_val=15)
@@ -669,7 +716,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     samples_by_idx: dict[int, VT2Sample] = {}
     tracks: list[dict[int, Track]] = [{}, {}, {}]
     pattern_env_noise: dict[int, dict[int, tuple[int, int]]] = {}
-    cell_env_orn: dict[tuple[int, int, int], tuple[int, int]] = {}
+    cell_env_orn: dict[tuple[int, int, int], tuple[int, int | None]] = {}
     pattern_lengths: dict[int, int] = {}
 
     idx = 0
@@ -689,9 +736,9 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
         if stripped.startswith("["):
             break
         idx += 1
-        if "=" not in stripped:
+        if "=" not in raw:
             raise FormatError(f"Malformed [Module] header line: {stripped!r}.")
-        key_raw, val_raw = stripped.split("=", 1)
+        key_raw, val_raw = raw.split("=", 1)
         key = key_raw.strip()
         if not key:
             raise FormatError(f"Empty key in [Module] header line: {stripped!r}.")
@@ -708,9 +755,9 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                 raise FormatError("Empty Version field in [Module].")
             version = val
         elif key_up == "TITLE":
-            title = val_raw.lstrip()
+            title = val_raw
         elif key_up == "AUTHOR":
-            author = val_raw.lstrip()
+            author = val_raw
         elif key_up == "SHOWINFO":
             show_info = val == "1"
         elif key_up == "NOTETABLE":
@@ -836,7 +883,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                 for ch in range(3):
                     if not row_cells[ch].is_empty():
                         ch_cells[ch][row_idx] = row_cells[ch]
-                    if row_env_orns[ch] != (0, 0):
+                    if row_env_orns[ch] != (0, None):
                         cell_env_orn[(sec_num, row_idx, ch)] = row_env_orns[ch]
                 row_idx += 1
                 idx += 1
@@ -951,6 +998,10 @@ def _fmt_hex1(val: int) -> str:
     return "." if val == 0 else f"{val:X}"
 
 
+def _fmt_orn_char(val: int | None) -> str:
+    return "." if val is None else f"{val:X}"
+
+
 def _fmt_sample_char(ins: int | None) -> str:
     if ins is None:
         return "."
@@ -958,7 +1009,7 @@ def _fmt_sample_char(ins: int | None) -> str:
 
 
 def _fmt_sample_line(line: VT2SampleLine, *, is_loop: bool) -> str:
-    flags = ("T" if line.tone else ".") + ("N" if line.noise else ".") + ("E" if line.envelope else ".")
+    flags = ("T" if line.tone else "t") + ("N" if line.noise else "n") + ("E" if line.envelope else "e")
     t_sign = "+" if line.tone_shift >= 0 else "-"
     t_hex = f"{abs(line.tone_shift):03X}"
     t_acc = "^" if line.tone_accum else "_"
@@ -1013,8 +1064,8 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
     author = _validate_single_line_str(song.author, "author")
     if not isinstance(song.info, str) or "\x00" in song.info:
         raise FormatError("VT2 info must be a str without NUL bytes.")
-    if "[/info]" in song.info.lower():
-        raise FormatError("VT2 info must not contain '[/Info]'.")
+    if any(line.strip().upper() == "[/INFO]" for line in song.info.splitlines()):
+        raise FormatError("VT2 info must not contain a standalone '[/Info]' line.")
 
     orders_len = len(sub.orders)
     if not (1 <= orders_len <= 256):
@@ -1149,7 +1200,7 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
             raise FormatError(f"Invalid cell_env_orn entry at {key!r}: {eo_pair!r}.")
         try:
             validate_int(eo_pair[0], min_value=0, max_value=15, name="envelope_type")
-            validate_int(eo_pair[1], min_value=0, max_value=15, name="ornament")
+            validate_optional_int(eo_pair[1], min_value=0, max_value=15, name="ornament")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         pat_indices.add(pi)
@@ -1232,7 +1283,7 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
                 else:
                     vol_val = 0
 
-                env_t, orn_v = song.cell_env_orn.get((pat_idx, row_idx, ch), (0, 0))
+                env_t, orn_v = song.cell_env_orn.get((pat_idx, row_idx, ch), (0, None))
 
                 if not isinstance(cell.effects, (tuple, list)):
                     raise FormatError(f"Expected tuple or list for cell.effects at ({pat_idx}, {row_idx}, {ch}).")
@@ -1247,7 +1298,7 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
                     fx = cell.effects[0]
                     if not isinstance(fx, Effect):
                         raise FormatError(f"Expected Effect at ({pat_idx}, {row_idx}, {ch}), got {type(fx).__name__}.")
-                    if len(fx.code) != 2 or not all(c in _HEX_DIGITS for c in fx.code):
+                    if not isinstance(fx.code, str) or len(fx.code) != 2 or not all(c in _HEX_DIGITS for c in fx.code):
                         raise FormatError(f"Invalid VT2 effect code {fx.code!r} at ({pat_idx}, {row_idx}, {ch}).")
                     if fx.param is None:
                         raise FormatError(f"VT2 effect {fx!r} requires a parameter byte.")
@@ -1257,9 +1308,14 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
                         c_par = validate_int(fx.param, min_value=0, max_value=255, name="effect.param")
                     except (TypeError, ValueError) as exc:
                         raise FormatError(str(exc)) from exc
+                    if c_num == 0 and c_del == 0 and c_par == 0:
+                        raise FormatError(
+                            f"Empty VT2 effect Effect('00', 0) at ({pat_idx}, {row_idx}, {ch}); "
+                            "use None or empty effects tuple."
+                        )
                     fx_s = _fmt_hex1(c_num) + _fmt_hex1(c_del) + _fmt_hex2(c_par)
 
-                seov = _fmt_sample_char(ins_idx) + _fmt_hex1(env_t) + _fmt_hex1(orn_v) + _fmt_hex1(vol_val)
+                seov = _fmt_sample_char(ins_idx) + _fmt_hex1(env_t) + _fmt_orn_char(orn_v) + _fmt_hex1(vol_val)
                 parts.append(f"{note_s} {seov} {fx_s}")
             out.append("|".join(parts))
         out.append("")

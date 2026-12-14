@@ -218,13 +218,13 @@ class DMFSample(SampleBuffer):
         "_dmf_depth",
         "pitch",
         "amp",
-        "cut_start",
-        "cut_end",
+        "_cut_start",
+        "_cut_end",
         "_declared_length",
         "_raw_payload",
         "_raw_depth",
     )
-    _DIFF_PROPERTIES = ("rate_idx", "sample_rate", "depth")
+    _DIFF_PROPERTIES = ("rate_idx", "sample_rate", "depth", "effective_cut_start", "effective_cut_end")
 
     def __init__(
         self,
@@ -252,19 +252,25 @@ class DMFSample(SampleBuffer):
             raise ValueError(f"DMFSample cut_end ({c_end}) must be >= cut_start ({c_start}).")
         if raw_payload is not None and data is not None:
             raise ValueError("Cannot pass both raw_payload and data to DMFSample.")
+        if declared_length is not None:
+            decl_len: int = validate_int(declared_length, min_value=0, name="declared_length")
+        elif data is not None:
+            decl_len = len(data)
+        elif raw_payload is not None:
+            decl_len = len(raw_payload) // 2
+        else:
+            decl_len = 0
+        scaled_len = dmf_scaled_sample_length(decl_len, p_val)
+        if c_start is not None and c_start > scaled_len:
+            raise ValueError(f"DMFSample cut_start ({c_start}) exceeds pitch-scaled length ({scaled_len}).")
+        if c_end is not None and c_end > scaled_len:
+            raise ValueError(f"DMFSample cut_end ({c_end}) exceeds pitch-scaled length ({scaled_len}).")
         self._rate_idx: int = r_idx
         self.pitch: int = p_val
         self.amp: int = a_val
-        self.cut_start: int | None = c_start
-        self.cut_end: int | None = c_end
-        if declared_length is not None:
-            self._declared_length: int = validate_int(declared_length, min_value=0, name="declared_length")
-        elif data is not None:
-            self._declared_length = len(data)
-        elif raw_payload is not None:
-            self._declared_length = len(raw_payload) // 2
-        else:
-            self._declared_length = 0
+        self._cut_start: int | None = c_start
+        self._cut_end: int | None = c_end
+        self._declared_length: int = decl_len
         self._raw_payload: bytes | None = bytes(raw_payload) if raw_payload is not None else None
         self._raw_depth: int | None = d_val if raw_payload is not None else None
         hz = dmf_rate_to_hz(r_idx)
@@ -342,6 +348,36 @@ class DMFSample(SampleBuffer):
         self._rate_idx = hz_to_dmf_rate(hz)
 
     @property
+    def cut_start(self) -> int | None:
+        """Optional v27 sample start cut point (or ``None`` when unset)."""
+        return self._cut_start
+
+    @cut_start.setter
+    def cut_start(self, value: int | None) -> None:
+        self._cut_start = validate_optional_int(value, min_value=0, name="cut_start")
+
+    @property
+    def cut_end(self) -> int | None:
+        """Optional v27 sample end cut point (or ``None`` when unset)."""
+        return self._cut_end
+
+    @cut_end.setter
+    def cut_end(self, value: int | None) -> None:
+        self._cut_end = validate_optional_int(value, min_value=0, name="cut_end")
+
+    @property
+    def effective_cut_start(self) -> int:
+        """Effective start cut point (``0`` when :attr:`cut_start` is ``None``)."""
+        return 0 if self._cut_start is None else self._cut_start
+
+    @property
+    def effective_cut_end(self) -> int:
+        """Effective end cut point (pitch-scaled length when :attr:`cut_end` is ``None``)."""
+        if self._cut_end is not None:
+            return self._cut_end
+        return dmf_scaled_sample_length(self.declared_length, self.pitch)
+
+    @property
     def declared_length(self) -> int:
         if self._data is not None and self._data_was_mutated():
             return len(self._data)
@@ -377,8 +413,8 @@ class DMFSample(SampleBuffer):
             self.rate_idx != other.rate_idx
             or self.pitch != other.pitch
             or self.amp != other.amp
-            or self.cut_start != other.cut_start
-            or self.cut_end != other.cut_end
+            or self.effective_cut_start != other.effective_cut_start
+            or self.effective_cut_end != other.effective_cut_end
             or self.declared_length != other.declared_length
         ):
             return False

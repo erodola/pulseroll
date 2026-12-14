@@ -31,6 +31,7 @@ from pulseroll import (
     VT2Song,
     load_song,
     load_song_from_bytes,
+    probe_bytes,
     probe_file,
 )
 
@@ -189,6 +190,7 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     # 3. 0.5.0 beta (0x0450, PARAMS v8, HEADER v4 highlights, PATTERNS v6 1-byte row & compact FX)
     s_beta = load_song(_fixture("ftm_050b_pat6.ftm"))
     assert isinstance(s_beta, FTMSong)
+    assert s_beta.variant == "ftm" and s_beta.tracker == "FamiTracker"
     assert s_beta.global_semitone == 2 and s_beta.global_cent == -10
     assert s_beta.subsong.highlight_a == 3 and s_beta.subsong.highlight_b == 12
     c_beta = s_beta.get_cell(0, 3, 0)
@@ -197,8 +199,12 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     b_beta = s_beta.to_bytes()
     r_beta = load_song_from_bytes(b_beta)
     assert isinstance(r_beta, FTMSong)
+    # Canonical 0x0440 preserves 0.5.0b global tuning via 0CC PARAMS_EXTRA; only variant/tracker upgrade
+    assert r_beta.variant == "0cc" and r_beta.tracker == "0CC-FamiTracker"
+    assert [d.field for d in s_beta.diff(r_beta)] == ["tracker", "variant"]
     assert r_beta.global_semitone == 2 and r_beta.global_cent == -10
     assert r_beta.get_cell(0, 3, 0) == c_beta
+    assert r_beta.diff(load_song_from_bytes(r_beta.to_bytes())) == []
     assert b_beta == r_beta.to_bytes()
 
     # 4. 0CC with echo notes ^0..^3 + grooves + S5B
@@ -224,6 +230,12 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     assert s_dn21.global_semitone == -1 and s_dn21.global_cent == 25
     b_dn21 = s_dn21.to_bytes()
     assert b_dn21.startswith(b"FamiTracker Module")
+    assert probe_bytes(b_dn21).metadata["variant"] == "dn"
+    r_dn21 = load_song_from_bytes(b_dn21)
+    assert isinstance(r_dn21, FTMSong)
+    assert r_dn21.variant == "dn" and r_dn21.tracker == "Dn-FamiTracker"
+    assert s_dn21.diff(r_dn21) == []
+    assert b_dn21 == r_dn21.to_bytes()
 
     # 6. Real Dn-FamiTracker 0.4.x 18-byte magic ("FamiTracker Module") + PARAMS_EMU
     p_dn18 = _fixture("dn_0440_standard_magic.dnm")

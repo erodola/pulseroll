@@ -656,3 +656,123 @@ def test_dmf_v041_post_release_audit_regressions() -> None:
     assert isinstance(ftm_s, FTMDPCMSample) and ftm_s.index == 2
 
 
+def test_dmf_v092_wave1_audit_regressions() -> None:
+    # 1. Legacy <v14 SMS/Genesis PSG & <v18 GB noise octave shift normalizes (0, oct) first
+    #    without erasing C-1 (0, 1) / C-2 (0, 2) or inverting C-1 (12, 0) vs C#1 (1, 1).
+    sms_v13 = bytearray()
+    sms_v13 += DMF_MAGIC + bytes([13, DMF_SYSTEM_SMS, 0, 0, 4, 16, 0, 6, 6, 1, 0]) + b"60\x00"
+    sms_v13 += bytes([4, 1, 1])  # pat_len=4, orders_len=1, arp_len=1
+    sms_v13 += bytes([0, 0, 0, 0])
+    sms_v13 += bytes([0, 0])  # 0 inst, 0 waves
+    # Channel 0: row 0 = (0, 1) [C-1 -> C-0], row 1 = (12, 0) [C-1 -> C-0], row 2 = (1, 1) [C#1 -> C#0], row 3 = empty
+    sms_v13 += bytes([1]) + struct.pack("<6h", 0, 1, -1, -1, -1, -1)
+    sms_v13 += struct.pack("<6h", 12, 0, -1, -1, -1, -1)
+    sms_v13 += struct.pack("<6h", 1, 1, -1, -1, -1, -1)
+    sms_v13 += struct.pack("<6h", 0, 0, -1, -1, -1, -1)
+    for _ in range(3):
+        sms_v13 += bytes([1]) + struct.pack("<6h", 0, 0, -1, -1, -1, -1) * 4
+    sms_v13 += bytes([0])
+    s_v13 = load_song_from_bytes(bytes(sms_v13))
+    assert isinstance(s_v13, DMFSong)
+    assert [s_v13.get_cell(0, r, 0).note for r in range(4)] == ["C-0", "C-0", "C#0", ""]
+
+    gb_v17 = bytearray()
+    gb_v17 += DMF_MAGIC + bytes([17, DMF_SYSTEM_GB, 0, 0, 4, 16, 0, 6, 6, 1, 0]) + b"60\x00"
+    gb_v17 += bytes([4, 1, 1])
+    gb_v17 += bytes([0, 0, 0, 0])
+    gb_v17 += bytes([0, 0])
+    for _ in range(3):
+        gb_v17 += bytes([1]) + struct.pack("<6h", 0, 0, -1, -1, -1, -1) * 4
+    # Channel 3 (GB noise): (0, 2) -> C-0, (12, 1) -> C-0, (1, 2) -> C#0, (100, 0) -> off
+    gb_v17 += bytes([1]) + struct.pack("<6h", 0, 2, -1, -1, -1, -1)
+    gb_v17 += struct.pack("<6h", 12, 1, -1, -1, -1, -1)
+    gb_v17 += struct.pack("<6h", 1, 2, -1, -1, -1, -1)
+    gb_v17 += struct.pack("<6h", 100, 0, -1, -1, -1, -1)
+    gb_v17 += bytes([0])
+    s_v17 = load_song_from_bytes(bytes(gb_v17))
+    assert isinstance(s_v17, DMFSong)
+    assert [s_v17.get_cell(0, r, 3).note for r in range(4)] == ["C-0", "C-0", "C#0", "off"]
+
+    # 2. Load/save bounds symmetry: n_inst > 128, n_waves > 64, mlen > 127, bad mode, bad C64 params
+    def _v24_prefix(sys_id: int, n_ch: int) -> bytearray:
+        buf = bytearray()
+        buf += DMF_MAGIC + bytes([24, sys_id, 0, 0, 4, 16, 0, 6, 6, 1, 0]) + b"60\x00"
+        buf += struct.pack("<I", 2) + bytes([1]) + bytes([0] * n_ch)
+        return buf
+
+    bad_ninst = _v24_prefix(DMF_SYSTEM_SMS, 4) + bytes([129])
+    with pytest.raises(FormatError, match="128"):
+        load_song_from_bytes(bytes(bad_ninst))
+
+    bad_nwaves = _v24_prefix(DMF_SYSTEM_SMS, 4) + bytes([0, 65])
+    with pytest.raises(FormatError, match="64"):
+        load_song_from_bytes(bytes(bad_nwaves))
+
+    bad_mlen = _v24_prefix(DMF_SYSTEM_SMS, 4) + bytes([1, 0, 0, 128])
+    with pytest.raises(FormatError, match="127"):
+        load_song_from_bytes(bytes(bad_mlen))
+
+    bad_fm_on_sms = _v24_prefix(DMF_SYSTEM_SMS, 4) + bytes([1, 0, 1])
+    with pytest.raises(FormatError, match="mode=1"):
+        load_song_from_bytes(bytes(bad_fm_on_sms))
+
+    bad_std_on_arcade = _v24_prefix(DMF_SYSTEM_ARCADE, 13) + bytes([1, 0, 0])
+    with pytest.raises(FormatError, match="mode=0"):
+        load_song_from_bytes(bytes(bad_std_on_arcade))
+
+    bad_c64_load = _v24_prefix(DMF_SYSTEM_C64_8580, 3) + bytes([1, 0, 0])
+    bad_c64_load += bytes([0, 0, 0, 0, 0])  # vol, arp(+mode), duty, wave macros empty
+    bad_c64_load += bytes([1, 0, 0, 0, 16, 0, 0, 0, 50, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0])  # attack=16 (>15)
+    with pytest.raises(FormatError, match="C64"):
+        load_song_from_bytes(bytes(bad_c64_load))
+
+    # 3. Mutated containers in serialize_dmf() raise FormatError (never AttributeError/TypeError/AssertionError)
+    mutators = [
+        lambda s: setattr(s.subsongs[0], "orders", None),
+        lambda s: setattr(s.subsongs[0], "tracks", None),
+        lambda s: s.subsongs[0].tracks.__setitem__(0, None),
+        lambda s: s.subsongs[0].tracks[0].__setitem__(0, 123),
+        lambda s: setattr(s.subsongs[0], "effect_columns", None),
+        lambda s: s.subsongs[0].orders._rows[0].__setitem__(0, True),
+        lambda s: s.subsongs[0].tracks[0][0]._sparse.__setitem__(0, 123),
+        lambda s: setattr(s.wavetables[0], "_data", 123),
+        lambda s: (setattr(s.samples[0], "_data", None), setattr(s.samples[0], "_pending", None)),
+    ]
+    for mutate in mutators:
+        sm = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4)
+        sm.wavetables = [DMFWavetable(width=4, max_val=31, data=[0, 1, 2, 3])]
+        sm.samples = [DMFSample(name="S", depth=16, data=as_pcm([1, 2], 2))]
+        mutate(sm)
+        with pytest.raises(FormatError):
+            sm.to_bytes()
+
+    # 4. 0B.. (missing param) must NOT jump to order 0 during timing simulation
+    s_0b = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4, tick_time_1=6, tick_time_2=6)
+    s_0b.set_effect(0, 0, 0, Effect("0B", None))
+    assert len(list(s_0b.iter_playback_rows())) == 4
+
+    # 5. Mixed v24/v27 sample cut-point round-trip passes song.diff(reloaded) == []
+    s_mix = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4)
+    s_mix.samples = [
+        DMFSample(name="Uncut", depth=16, pitch=5, data=as_pcm([1, 2, 3, 4], 2)),
+        DMFSample(name="Cut", depth=16, pitch=5, cut_start=1, cut_end=3, data=as_pcm([1, 2, 3, 4], 2)),
+    ]
+    r_mix = load_song_from_bytes(s_mix.to_bytes())
+    assert isinstance(r_mix, DMFSong)
+    assert r_mix.format_version == 27
+    assert s_mix.diff(r_mix) == []
+
+    # 6. Out-of-range pattern_names order key rejected against orders_len - 1
+    s_pn = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4)
+    s_pn.pattern_names = {(1, 0): "OutOfRange"}  # only 1 order (index 0)
+    with pytest.raises(FormatError, match="pattern_names"):
+        s_pn.to_bytes()
+
+    # 7. DMFSample.__init__ rejects cut_start / cut_end > pitch-scaled length at edit time
+    with pytest.raises(ValueError, match="cut_end"):
+        DMFSample(name="TooFar", depth=16, pitch=5, cut_start=0, cut_end=5, data=as_pcm([1, 2, 3, 4], 2))
+    with pytest.raises(ValueError, match="cut_start"):
+        DMFSample(name="StartTooFar", depth=16, pitch=6, cut_start=3, data=as_pcm([1, 2, 3, 4], 2))
+
+
+
