@@ -1,4 +1,4 @@
-"""Execute all Python code blocks in README.md and docs/usage.md so doc snippets never rot."""
+"""Execute all Python code blocks in README.md, docs/usage.md, and docs/timing.md so doc snippets never rot."""
 
 from __future__ import annotations
 
@@ -48,5 +48,23 @@ def test_docs_usage_python_snippets_execute(tmp_path: Path) -> None:
         ns: dict[str, object] = {}
         for block in blocks:
             exec(compile(block, "docs/usage.md", "exec"), ns)
+    finally:
+        os.chdir(prev)
+
+
+def test_docs_timing_python_snippets_execute(tmp_path: Path) -> None:
+    blocks = _extract_python_blocks(ROOT / "docs" / "timing.md")
+    assert blocks, "Expected Python blocks in docs/timing.md"
+
+    seed = FurnaceSong(n_rows=8, title="TimingDemo")
+    seed.set_note(0, 0, 0, "C-4")
+    (tmp_path / "module.fur").write_bytes(seed.to_bytes())
+
+    prev = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        ns: dict[str, object] = {}
+        for block in blocks:
+            exec(compile(block, "docs/timing.md", "exec"), ns)
     finally:
         os.chdir(prev)

@@ -16,7 +16,9 @@ MAX_GT_HEADER_STR_LEN = 32
 MAX_GT_INSTR_NAME_LEN = 16
 DEFAULT_GT_PATTERN_ROWS = 64
 DEFAULT_GT_TEMPO = 6
+#: Default PAL C64 vertical refresh rate in Hz (``50.0``).
 DEFAULT_GT_PAL_HZ = 50.0
+#: Default NTSC C64 vertical refresh rate in Hz (``60.0``).
 DEFAULT_GT_NTSC_HZ = 60.0
 
 GT_TABLE_WAVE = 0

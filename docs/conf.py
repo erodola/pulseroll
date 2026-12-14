@@ -43,6 +43,9 @@ autodoc_default_options = {
     "show-inheritance": True,
 }
 autodoc_typehints = "signature"
+autodoc_type_aliases = {
+    "TSong": "Song",
+}
 autodoc_preserve_defaults = True
 add_module_names = False
 python_display_short_literal_types = True
@@ -56,3 +59,37 @@ html_theme_options = {
     "source_branch": "main",
     "source_directory": "docs/",
 }
+
+
+def _autodoc_process_bases(app: object, name: str, obj: object, options: object, bases: list[type]) -> None:
+    """Display public ``Song`` instead of private ``_AHXBaseSong`` in generated API bases."""
+    del app, name, obj, options
+    from pulseroll.formats.ahx.song import _AHXBaseSong
+    from pulseroll.song import Song
+
+    for i, base in enumerate(bases):
+        if base is _AHXBaseSong:
+            bases[i] = Song
+
+
+def _autodoc_process_signature(
+    app: object,
+    what: str,
+    name: str,
+    obj: object,
+    options: object,
+    signature: str | None,
+    return_annotation: str | None,
+) -> tuple[str | None, str | None]:
+    """Replace internal ``TSong`` TypeVar with public ``Song`` in rendered signatures."""
+    del app, what, name, obj, options
+    if signature is not None and "TSong" in signature:
+        signature = signature.replace("TSong", "Song")
+    if return_annotation is not None and "TSong" in return_annotation:
+        return_annotation = return_annotation.replace("TSong", "Song")
+    return signature, return_annotation
+
+
+def setup(app: object) -> None:
+    app.connect("autodoc-process-bases", _autodoc_process_bases)  # type: ignore[attr-defined]
+    app.connect("autodoc-process-signature", _autodoc_process_signature)  # type: ignore[attr-defined]

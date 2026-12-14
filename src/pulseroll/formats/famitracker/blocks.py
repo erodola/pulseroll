@@ -50,15 +50,21 @@ FTM_MAGIC = b"FamiTracker Module"
 DN_FTM_MAGIC = b"Dn-FamiTracker Module"
 CANONICAL_FTM_VERSION = 0x0440
 
+#: Expansion chip bitmask flag for Konami VRC6.
 EXP_VRC6 = 0x01
+#: Expansion chip bitmask flag for Konami VRC7.
 EXP_VRC7 = 0x02
+#: Expansion chip bitmask flag for Nintendo FDS.
 EXP_FDS = 0x04
+#: Expansion chip bitmask flag for Nintendo MMC5.
 EXP_MMC5 = 0x08
+#: Expansion chip bitmask flag for Namco 163 (N163).
 EXP_N163 = 0x10
+#: Expansion chip bitmask flag for Sunsoft 5B (S5B).
 EXP_S5B = 0x20
 
-# Instrument hold pseudo-index used by 0CC/Dn-FamiTracker (0x41 = &&)
 FTM_INST_NONE = 0x40
+#: Instrument hold pseudo-index (``0x41``, displayed as ``&&``) used by 0CC-FamiTracker and Dn-FamiTracker.
 FTM_INST_HOLD = 0x41
 FTM_VOL_NONE = 0x10
 

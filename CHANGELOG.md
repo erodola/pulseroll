@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-14
+
+Wave 3 audit hardening release for AdLib Tracker II (`.a2m`) and Sphinx API documentation, timing docs, and golden fixtures (`#71`, `#72`).
+
+### Fixed
+- **AdLib Tracker II `.a2m` codec, compression & timing (`#71`)**:
+  - Enforced minimum unpacked songdata length (`11,716` bytes for v1–v4, `11,717` bytes for v5–v8) instead of zero-padding truncated buffers, and tightened `decompress_sixpack()` to raise `TruncatedDataError` on odd-byte blocks, EOF before terminate (`256`), and EOF mid-distance-code.
+  - Hardened `decompress_lzw()` to require an initial `0x100` CLEAR code and raise `TruncatedDataError` when `bitpos + bitshift > len(data) * 8` instead of zero-padding trailing bit reads.
+  - Fixed four `A2MSong.iter_playback_rows()` timing bugs: combined `Bxx` + `Dyy` on the same row to jump to `(order=xx, row=yy)`, allowed backward `Bxx` and `order_jumps` to unvisited orders (relying on state cycle detection), defaulted `ZCx`/`ZDx` loop start to row `0` per pattern with `_no_loop()` priority across simultaneous cross-channel loops, and wrapped `Dxx` with `val >= n_rows` to row `0`.
+  - Fixed legacy v1–v4 ADSR operator toggle (`F5`/`F6`) migration to follow `0x80 | target` order jumps and preserve toggle sentinels across revisited patterns.
+  - Protected global `ZCx`/`ZDx` and `&0x`/`&1x` effects from being overwritten by non-global `Z0x..ZBx` or `&2x..&Fx` subcommands under `if_occupied="replace"`.
+  - Preserved trailing empty 4-op partner instruments referenced by `ins_4op_flags` during load trimming and `remove_unused_instruments()`, fixed `_decode_a2m_note()` for `0x80` (`"off"`) and `0x90` (empty), added `validate_int` parity to `A2MFMRegEntry.to_bytes()`, mapped v5–v8 legacy `M00` to no-op, and documented A2M's trailing `0x80` order-table padding behavior.
+- **Docs, Sphinx API Reference & Fixtures (`#72`)**:
+  - Eliminated private `TSong` TypeVar and `_AHXBaseSong` leaks in built Sphinx API HTML (`api/index.html` and `api/ahx.html`) and exposed `AHXSong`/`HVLSong` inherited public methods (`add_subsong`, `remove_subsong`, `decode_effect`, `speed_multiplier`) cleanly.
+  - Added `#:` doc-comments for all 52 exported constants in `pulseroll.__all__` (100% API HTML coverage) and added `.codec` automodules to `docs/api/ahx.rst` and `docs/api/dmf.rst`.
+  - Updated `docs/timing.md` for FamiTracker custom `engine_speed` and AdLib Tracker II timing semantics, added `docs/timing.md` snippet execution to `tests/test_doc_snippets.py`, and updated `tests/test_golden_fixtures.py` fixture provenance documentation across all 10 formats.
+
 ## [0.9.3] - 2026-12-14
 
 Wave 2 cross-format audit hardening release for GoatTracker 2 (`.sng`), BambooTracker (`.btm`), and Reality AdLib Tracker (`.rad`) (`#68`, `#69`, `#70`).

@@ -41,10 +41,13 @@ __all__ = [
     "serialize_vt2",
 ]
 
+#: Default AY-3-8910 / YM2149 chip clock frequency in Hz (``1_750_000``, ZX Spectrum 128K).
 DEFAULT_VT2_CHIP_FREQ = 1_750_000
-DEFAULT_VT2_INT_FREQ = 50_000  # 50.000 Hz in millihertz
+#: Default Vortex Tracker II interrupt frequency in millihertz (``50_000`` = 50.000 Hz).
+DEFAULT_VT2_INT_FREQ = 50_000
 DEFAULT_VT2_PAT_LEN = 64
 
+#: Mapping from Vortex Tracker II ``NoteTable`` indices (``0..4``) to their display names.
 VT2_NOTE_TABLE_NAMES: dict[int, str] = {
     0: "ProTracker 3.3 / 3.4",
     1: "Sound Tracker",

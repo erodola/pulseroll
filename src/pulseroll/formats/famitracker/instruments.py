@@ -22,11 +22,17 @@ __all__ = [
     "INST_VRC7",
 ]
 
+#: FamiTracker instrument type code for NES 2A03 / MMC5.
 INST_2A03 = 1
+#: FamiTracker instrument type code for Konami VRC6.
 INST_VRC6 = 2
+#: FamiTracker instrument type code for Konami VRC7.
 INST_VRC7 = 3
+#: FamiTracker instrument type code for Nintendo FDS.
 INST_FDS = 4
+#: FamiTracker instrument type code for Namco 163 (N163).
 INST_N163 = 5
+#: FamiTracker instrument type code for Sunsoft 5B (S5B).
 INST_S5B = 6
 
 
