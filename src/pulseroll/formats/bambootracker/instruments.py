@@ -514,7 +514,7 @@ class BTMADPCMSample(SampleBuffer):
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     setattr(dup, slot, getattr(self, slot))
         if hasattr(self, "__dict__"):
             dup.__dict__.update(self.__dict__)
@@ -532,7 +532,7 @@ class BTMADPCMSample(SampleBuffer):
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     val = getattr(self, slot)
                     if isinstance(val, (int, float, str, bytes, bool, type(None))):
                         setattr(dup, slot, val)

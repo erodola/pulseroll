@@ -93,21 +93,30 @@ def _regular_file_size(handle: BinaryIO) -> int:
     return st.st_size if stat.S_ISREG(st.st_mode) else -1
 
 
-def _read_exact(stream: BinaryIO, target: int) -> tuple[bytes, bool]:
-    """Read up to ``target`` bytes from ``stream``, looping over short reads until target or EOF.
+_READ_EXACT_CHUNK = 262_144
 
-    Returns ``(data, reached_eof)``.
+
+def _read_exact(stream: BinaryIO, target: int, *, chunk_hint: int | None = None) -> tuple[bytes, bool]:
+    """Read up to ``target`` bytes from ``stream``, looping over bounded chunks until target or EOF.
+
+    Bounding each individual ``read()`` call avoids CPython's ``BufferedReader``
+    pre-allocating a multi-megabyte buffer for small files when ``target`` is a
+    large safety cap. Returns ``(data, reached_eof)``.
     """
     if target == 0:
         return b"", False
-    first = _coerce_stream_bytes(stream.read(target), stream)
+    step = _READ_EXACT_CHUNK if chunk_hint is None else max(4096, min(chunk_hint, _READ_EXACT_CHUNK))
+    first_want = target if target <= step else step
+    first = _coerce_stream_bytes(stream.read(first_want), stream)
     if len(first) == 0:
         return b"", True
     if len(first) >= target:
         return first, False
     buf = bytearray(first)
     while len(buf) < target:
-        chunk = _coerce_stream_bytes(stream.read(target - len(buf)), stream)
+        rem = target - len(buf)
+        want = rem if rem <= _READ_EXACT_CHUNK else _READ_EXACT_CHUNK
+        chunk = _coerce_stream_bytes(stream.read(want), stream)
         if not chunk:
             return bytes(buf), True
         buf.extend(chunk)
@@ -130,7 +139,7 @@ def peek(
             return read(source)
         if not isinstance(source, (str, bytes, os.PathLike)):
             raise TypeError(f"Expected a path or readable binary stream, got {type(source).__name__}.")
-        buf_size = max_bytes if max_bytes > 0 else -1
+        buf_size = max(2, max_bytes) if max_bytes > 0 else -1
         with open(source, "rb", buffering=buf_size) as handle:
             st_size = _regular_file_size(handle)
             want = min(st_size, max_bytes) if st_size >= 0 else max_bytes
@@ -154,28 +163,31 @@ def peek_progressive(
     extended_bytes: int = 65536,
     should_extend: Callable[[bytes], bool] | None = None,
     accept_prefix: Callable[[bytes], bool] | None = None,
-) -> tuple[bytes, bool]:
+    should_read_full: Callable[[bytes], bool] | None = None,
+    max_total_bytes: int | None = None,
+) -> tuple[bytes, bool, bool]:
     """Read ``source`` progressively in one open/seek, stopping early if ``accept_prefix`` matches.
 
-    Returns ``(data, is_complete)`` where ``is_complete`` is True if ``data`` contains the
-    entire source payload (EOF reached), or False if reading stopped early at a prefix.
+    Returns ``(data, is_complete, exceeded_max)`` where:
+    - ``is_complete`` is True if ``data`` contains the entire source payload (EOF reached).
+    - ``exceeded_max`` is True if the source exceeds ``max_total_bytes`` (reading stopped early).
     """
     if not is_reader(source):
         if not isinstance(source, (str, bytes, os.PathLike)):
             raise TypeError(f"Expected a path or readable binary stream, got {type(source).__name__}.")
-        buf_size = initial_bytes if initial_bytes > 0 else -1
+        buf_size = max(2, initial_bytes) if initial_bytes > 0 else -1
         with open(source, "rb", buffering=buf_size) as handle:
             st_size = _regular_file_size(handle)
             if 0 <= st_size <= initial_bytes:
                 if st_size == 0:
-                    return b"", True
+                    return b"", True, False
                 data, _ = _read_exact(handle, st_size)
-                return data, True
+                return data, True, False
             head, eof = _read_exact(handle, initial_bytes)
             if eof:
-                return head, True
+                return head, True, False
             if accept_prefix is not None and accept_prefix(head):
-                return head, False
+                return head, False, False
             if should_extend is not None and extended_bytes > initial_bytes and should_extend(head):
                 extra_want = extended_bytes - len(head)
                 if st_size >= 0:
@@ -183,31 +195,70 @@ def peek_progressive(
                 extra, eof2 = _read_exact(handle, extra_want) if extra_want > 0 else (b"", True)
                 head = head + extra
                 if eof2 or (st_size >= 0 and len(head) >= st_size):
-                    return head, True
+                    return head, True, False
                 if accept_prefix is not None and accept_prefix(head):
-                    return head, False
+                    return head, False, False
+            if should_read_full is not None and not should_read_full(head):
+                return head, False, False
+            if max_total_bytes is not None:
+                if st_size > max_total_bytes:
+                    return head, False, True
+                rem_limit = max_total_bytes - len(head) + 1
+                if rem_limit <= 0:
+                    return head, False, True
+                hint = (st_size - len(head) + 1) if st_size >= len(head) else None
+                tail, eof3 = _read_exact(handle, rem_limit, chunk_hint=hint)
+                if not eof3 and len(head) + len(tail) > max_total_bytes:
+                    return head, False, True
+                return (head + tail) if tail else head, True, False
             tail = handle.read()
-            return (head + tail) if tail else head, True
+            return (head + tail) if tail else head, True, False
 
     if not _is_seekable(source):
-        return _coerce_stream_bytes(source.read(), source), True
+        head, eof = _read_exact(source, initial_bytes)
+        if eof:
+            return head, True, False
+        if accept_prefix is not None and accept_prefix(head):
+            return head, False, False
+        if should_read_full is not None and not should_read_full(head):
+            return head, False, False
+        if max_total_bytes is not None:
+            rem_limit = max_total_bytes - len(head) + 1
+            if rem_limit <= 0:
+                return head, False, True
+            tail, eof2 = _read_exact(source, rem_limit)
+            if not eof2 and len(head) + len(tail) > max_total_bytes:
+                return head, False, True
+            return (head + tail) if tail else head, True, False
+        tail = _coerce_stream_bytes(source.read(), source)
+        return (head + tail) if tail else head, True, False
 
     position = source.tell()
     try:
         head, eof = _read_exact(source, initial_bytes)
         if eof:
-            return head, True
+            return head, True, False
         if accept_prefix is not None and accept_prefix(head):
-            return head, False
+            return head, False, False
         if should_extend is not None and extended_bytes > initial_bytes and should_extend(head):
             extra, eof2 = _read_exact(source, extended_bytes - len(head))
             head = head + extra
             if eof2:
-                return head, True
+                return head, True, False
             if accept_prefix is not None and accept_prefix(head):
-                return head, False
+                return head, False, False
+        if should_read_full is not None and not should_read_full(head):
+            return head, False, False
+        if max_total_bytes is not None:
+            rem_limit = max_total_bytes - len(head) + 1
+            if rem_limit <= 0:
+                return head, False, True
+            tail, eof3 = _read_exact(source, rem_limit)
+            if not eof3 and len(head) + len(tail) > max_total_bytes:
+                return head, False, True
+            return (head + tail) if tail else head, True, False
         tail = _coerce_stream_bytes(source.read(), source)
-        return (head + tail) if tail else head, True
+        return (head + tail) if tail else head, True, False
     finally:
         source.seek(position)
 

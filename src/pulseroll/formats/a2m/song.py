@@ -10,9 +10,9 @@ from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import UNSET, Song
 from ...timing import TimingSetup, _check_step_limit, _validate_playback_options
-from ...types import Cell, OrderMatrix, Subsong, Track
+from ...types import Cell, Subsong, Track
 from ...views import PlaybackRowView
-from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, load_a2m_into, serialize_a2m
+from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, _A2MOrderMatrix, load_a2m_into, serialize_a2m
 from .effects import A2M_GLOBAL_EFFECTS, a2m_effect_int_from_code, decode_a2m_effect, validate_a2m_effect
 from .instruments import (
     A2M_CANONICAL_VERSION,
@@ -122,7 +122,7 @@ class A2MSong(Song):
 
         perc = bool(cflag & 0x40)
         ch_names = list((A2M_PERCUSSION_CHANNEL_NAMES if perc else A2M_CHANNEL_NAMES)[:nch])
-        orders = OrderMatrix(nch, [[0] * nch], max_track_idx=A2M_MAX_PATTERNS - 1)
+        orders = _A2MOrderMatrix(self.order_jumps, nch, [[0] * nch], max_track_idx=A2M_MAX_PATTERNS - 1)
         sub = Subsong(
             nch,
             n_rows=nrows,

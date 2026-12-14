@@ -4,6 +4,36 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-14
+
+Red-team resource-amplification hardening, `v0.9.7` probe/load parity polish, 785-module real-world corpus & external oracle verification, and 6-persona adversarial QA release across all 10 supported formats (`#80`, `#81`, `#106`, `#107`).
+
+### Security & Hardening
+- **Six red-team resource-amplification bypasses closed (`#106`)**:
+  - Rejected duplicate non-zero block pointers across Furnace `SNG2`/`SONG`, `ADI2`/`ADIR`, `INS2`/`INST`, `WAVE`, `SMP2`/`SMPL`, `PATN`/`PATR`, and `GROV` pointer tables; capped `INS2` feature blocks at 256 per instrument; and charged decoded-object budgets for `SNG2`/`SONG` orders, `INS2` features, `SMP2`/`SMPL` samples, and `PATN`/`PATR` sparse cells.
+  - Bounded `probe_file()` and `detect_format()` against arbitrary multi-GB files via `_might_be_known_format()` 4 KiB early exit and a 64 MiB read cap in `_io.peek_progressive()`.
+  - Replaced Furnace and DefleMask compressed probe decompression with 64 KiB streaming zlib verification (`_stream_zlib_fur_info_tag()`, `_stream_verify_dmf_zlib_bound()`), capping peak probe RAM at ~64 KiB and rejecting >64 MiB zlib bombs in both `probe_bytes()` and `probe_file()`.
+  - Added fast slice-replication and non-overlapping ring copy paths in `a2m.compression.decompress_lzh()` (eliminating the `dist=1` CPU bomb) and enforced cumulative non-empty cell caps (`262,144`) on A2M and DMF loads.
+  - Added per-block sequence count (`1,024`) and total step (`131,072`) caps in FamiTracker `_parse_sequences_block()` (including v1/v2 RLE blocks).
+  - Bounded VT2 comma splitting in `PlayOrder=`, `Colors=`, and ornaments; enforced a 1 MiB decoded output cap in RAD `decode_rad_description()`; and rejected duplicate `SONG    ` sections and `n_songs > 128` in BambooTracker `probe_btm()` and `load_btm_into()`.
+
+### Fixed
+- **`v0.9.7` probe/load parity & edge-case polish (`#107`)**:
+  - Rejected empty 16-zero FamiTracker block tags in `_read_blocks()` (matching `_scan_ftm_block_headers()`) and validated mutated save-time fields in FamiTracker (`n_rows`, `n_orders`, `effect_columns`, `dpcm_keymap`) and Furnace (`inst.format_version`, `inst.type`, `sub.n_rows`, `sub.n_orders`).
+  - Aligned BambooTracker `probe_btm()` with `load_btm_into()` by defaulting `grooves_count = 1` when `GROOVE  ` is omitted and validating `fx_w <= 3` on tracks (`version >= 0x010201`).
+  - Prevented VT2 `is_valid_vt2()` from short-circuiting on the 64 KiB preview for >64 KiB files (rejecting a 3rd `[Module]` past 64 KiB).
+  - Clamped binary open buffering to `max(2, ...)` in `_io.peek()` and `_io.peek_progressive()` to avoid Python's `RuntimeWarning` for `buffering=1`, and skipped `__dict__`/`__weakref__` slots in subclass copy loops across `BTMADPCMSample`, `SampleBuffer`, `Wavetable`, and `OrderMatrix` (plus subclass-preserving `OrderMatrix.__copy__()`).
+- **Multi-persona QA & corpus profiling fixes (`#80`, `#81`)**:
+  - Converted `Song.current_subsong` into a bounds- and type-validated property (raising `ValueError`/`TypeError` on invalid assignment instead of deferring to `IndexError`).
+  - Added `_A2MOrderMatrix` (mirroring `_RADOrderMatrix`) so `A2MSong.order_jumps` stays synchronized across `insert_order()`, `remove_order()`, `duplicate_order()`, and `copy()`.
+  - Enforced save-time `FormatError` validation in `serialize_ahx_or_hvl()` so excess effect columns on AHX (`>1`) or HVL (`>2`) are never silently dropped.
+  - Chunked `_io._read_exact()` (`<= 256 KiB` with `st_size` hint) to eliminate CPython `BufferedReader`'s 64 MiB buffer pre-allocation on >4 KiB files during `probe_file()`.
+  - Clarified `parse_effect_text()` error messages to state the expected effect code width and 2 hex parameter digits.
+
+### Verification
+- **Real-world corpus & external oracle sweep (`#81`)**: Verified **785 / 785** wild modules across all 10 formats (865 subsongs timed) with 100% probe/load parity, 0 crashes, 100% untouched & edited round-trip `diff() == []`, 100% byte-for-byte save stability, and 100% external oracle agreement (`hvl2wav` on 51 AHX + 55 HVL, AdPlug RAD on 13 RAD, AdPlug A2M on 30 A2M — original, re-saved, and edited re-saved).
+- **Multi-persona adversarial QA (`#80`)**: Exercised all 170 `__all__` exports, 33 golden fixtures, and 860 truncation/bit-flip mutations across all 6 personas, with regression tests committed in `tests/test_v098_hardening.py` and API/docs follow-ups queued to `v0.9.9` (`#82`) and `v1.0.0` (`#83`).
+
 ## [0.9.7] - 2026-12-14
 
 Cross-format security, decompression-bomb, pointer-amplification, exception-contract, and `probe_file()`/`load_song()` parity hardening release across all 10 supported formats (`#79`, `#100`, `#104`).

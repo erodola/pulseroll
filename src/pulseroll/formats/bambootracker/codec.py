@@ -244,7 +244,8 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
         )
 
     meta: dict[str, object] = {"version": format_bcd_version(version), "version_bcd": version}
-    grooves_count = 0
+    grooves_count = 1
+    seen_song_section = False
     subsong_groove_refs: list[tuple[bool, int]] = []
     try:
         for tag, start, end in sections:
@@ -417,11 +418,16 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                 if max_g >= 0:
                     grooves_count = max_g + 1
             elif tag == b"SONG    ":
+                if seen_song_section:
+                    raise FormatError("Duplicate SONG section in BambooTracker module.")
+                seen_song_section = True
                 if r.tell() + 1 > end:
                     raise TruncatedDataError("Truncated SONG section count.")
                 n_songs = r.read_u8()
                 if n_songs < 1:
                     raise FormatError("BambooTracker SONG section must contain at least 1 subsong.")
+                if n_songs > MAX_BTM_SONGS:
+                    raise FormatError(f"BambooTracker subsong count {n_songs} exceeds maximum ({MAX_BTM_SONGS}).")
                 meta["n_subsongs"] = n_songs
                 for s_i in range(n_songs):
                     if r.tell() + 5 > end:
@@ -501,7 +507,11 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                         if version >= 0x010201:
                             if r.tell() + 1 > t_end:
                                 raise TruncatedDataError(f"Truncated effect display width in track {trk_idx}.")
-                            r.skip(1)
+                            fx_w = r.read_u8()
+                            if fx_w > 3:
+                                raise FormatError(
+                                    f"Invalid BambooTracker effect column width {fx_w} in track {trk_idx}."
+                                )
                         while r.tell() < t_end:
                             if r.tell() + 5 > t_end:
                                 raise TruncatedDataError(f"Truncated pattern header in track {trk_idx}.")
@@ -1071,11 +1081,15 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                 grooves = [grooves_map.get(i, [6, 6]) for i in range(max_g + 1)]
 
         elif tag == b"SONG    ":
+            if subsongs:
+                raise FormatError("Duplicate SONG section in BambooTracker module.")
             if r.tell() + 1 > sec_end:
                 raise TruncatedDataError("Truncated SONG section count.")
             song_cnt = r.read_u8()
             if song_cnt < 1:
                 raise FormatError("BambooTracker SONG section must contain at least 1 subsong.")
+            if song_cnt > MAX_BTM_SONGS:
+                raise FormatError(f"BambooTracker subsong count {song_cnt} exceeds maximum ({MAX_BTM_SONGS}).")
             for _ in range(song_cnt):
                 if r.tell() + 5 > sec_end:
                     raise TruncatedDataError("Truncated subsong header in SONG section.")

@@ -17,7 +17,6 @@ from ..._binary import (
     check_alloc_bound,
     decompress_if_zlib,
     peek_magic_prefix,
-    peek_zlib_prefix,
 )
 from ..._validation import (
     HEX_DIGITS_UPPER,
@@ -137,37 +136,75 @@ _MAX_FUR_UNKNOWN_TOTAL = 4096
 _BLOCK_BUDGET_OVERHEAD = 64
 
 
+_ZLIB_STREAM_CHUNK = 65536
+
+
 def _peek_fur_header(data: bytes) -> tuple[bytes, bool] | None:
     """Return ``(header_prefix_at_least_32_bytes, is_compressed)`` or ``None``."""
     return peek_magic_prefix(data, FURNACE_MAGIC, max_bytes=64)
 
 
-def _peek_fur_info_tag(data: bytes, hdr: bytes, compressed: bool, info_ptr: int) -> bytes | None:
-    """Return the 4-byte block tag at ``info_ptr``, or ``None`` if truncated/unreachable."""
+def _stream_zlib_fur_info_tag(data: bytes, info_ptr: int) -> tuple[bytes | None, str | None]:
+    """Stream-inflate compressed Furnace payload in 64 KiB chunks to validate total size and read ``info_ptr``."""
     if info_ptr < 32:
-        return None
+        return None, f"Invalid Furnace info pointer {info_ptr} (< 32)."
+    if info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        return None, (
+            f"Furnace info pointer {info_ptr} exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES})."
+        )
+    decompressor = zlib.decompressobj()
+    total = 0
+    tag_buf = bytearray()
+    tag_start = info_ptr
+    tag_end = info_ptr + 4
+    try:
+        chunk = decompressor.decompress(data, _ZLIB_STREAM_CHUNK)
+        while True:
+            if chunk:
+                c_end = total + len(chunk)
+                if c_end > DEFAULT_MAX_DECOMPRESSED_BYTES:
+                    return None, (
+                        f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+                    )
+                if len(tag_buf) < 4 and c_end > tag_start and total < tag_end:
+                    lo = max(0, tag_start - total)
+                    hi = min(len(chunk), tag_end - total)
+                    tag_buf.extend(chunk[lo:hi])
+                total = c_end
+            if not decompressor.unconsumed_tail:
+                break
+            chunk = decompressor.decompress(decompressor.unconsumed_tail, _ZLIB_STREAM_CHUNK)
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        return None, f"Invalid zlib stream: {exc}"
+    if tail:
+        c_end = total + len(tail)
+        if c_end > DEFAULT_MAX_DECOMPRESSED_BYTES:
+            return None, (
+                f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+            )
+        if len(tag_buf) < 4 and c_end > tag_start and total < tag_end:
+            lo = max(0, tag_start - total)
+            hi = min(len(tail), tag_end - total)
+            tag_buf.extend(tail[lo:hi])
+        total = c_end
+    if not decompressor.eof:
+        return None, "Truncated zlib stream: unexpected end of compressed data."
+    if total < info_ptr + 8 or len(tag_buf) < 4:
+        return None, "Truncated Furnace file before INFO/INF2 block."
+    return bytes(tag_buf), None
+
+
+def _peek_fur_info_tag(data: bytes, hdr: bytes, compressed: bool, info_ptr: int) -> tuple[bytes | None, str | None]:
+    """Return ``(block_tag, error_or_None)`` at ``info_ptr``."""
+    del hdr
+    if info_ptr < 32:
+        return None, f"Invalid Furnace info pointer {info_ptr} (< 32)."
     if not compressed:
         if info_ptr + 8 > len(data):
-            return None
-        return data[info_ptr : info_ptr + 4]
-    if info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
-        return None
-    buf = hdr
-    if len(buf) >= info_ptr + 8:
-        return buf[info_ptr : info_ptr + 4]
-    if info_ptr <= _MAX_PROBE_INFO_PTR:
-        extended = peek_zlib_prefix(data, max_bytes=info_ptr + 8)
-        if extended is not None and len(extended) >= info_ptr + 8:
-            return extended[info_ptr : info_ptr + 4]
-    # Fallback for compressed modules with large info_ptr or incompressible leading blocks
-    decompressor = zlib.decompressobj()
-    try:
-        extended = decompressor.decompress(data, info_ptr + 8)
-    except zlib.error:
-        return None
-    if len(extended) < info_ptr + 8:
-        return None
-    return extended[info_ptr : info_ptr + 4]
+            return None, "Truncated Furnace file before INFO/INF2 block."
+        return data[info_ptr : info_ptr + 4], None
+    return _stream_zlib_fur_info_tag(data, info_ptr)
 
 
 def is_valid_fur(data: bytes) -> bool:
@@ -179,8 +216,8 @@ def is_valid_fur(data: bytes) -> bool:
     if len(hdr) < 32:
         return False
     _version, info_ptr = struct.unpack_from("<H2xI", hdr, 16)
-    block_tag = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
-    return block_tag in (b"INFO", b"INF2")
+    block_tag, err = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
+    return err is None and block_tag in (b"INFO", b"INF2")
 
 
 def is_damaged_fur(data: bytes) -> bool:
@@ -189,7 +226,7 @@ def is_damaged_fur(data: bytes) -> bool:
 
 
 def probe_fur(path: str, data: bytes) -> ProbeResult:
-    """Lightweight probe for a Furnace ``.fur`` module using bounded zlib prefix peeking."""
+    """Lightweight probe for a Furnace ``.fur`` module using bounded streaming verification."""
     warnings: list[str] = []
     errors: list[str] = []
     metadata: dict[str, object] = {}
@@ -213,14 +250,9 @@ def probe_fur(path: str, data: bytes) -> ProbeResult:
         errors.append(f"Invalid Furnace info pointer {info_ptr} (< 32).")
         return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
 
-    block_tag = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
-    if block_tag is None:
-        if compressed and info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
-            errors.append(
-                f"Furnace info pointer {info_ptr} exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES})."
-            )
-        else:
-            errors.append("Truncated Furnace file before INFO/INF2 block.")
+    block_tag, err = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
+    if err is not None or block_tag is None:
+        errors.append(err or "Truncated Furnace file before INFO/INF2 block.")
         return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
     if block_tag not in (b"INFO", b"INF2"):
         errors.append(f"Expected INFO or INF2 block at {info_ptr}, found {block_tag!r}.")
@@ -258,6 +290,16 @@ def _consume_budget(budget: list[int], n_bytes: int, what: str) -> None:
     if n_bytes < 0 or cost > budget[0]:
         raise FormatError(f"Cumulative Furnace decoded payload for {what} exceeds memory budget.")
     budget[0] -= cost
+
+
+def _check_unique_ptrs(ptrs: list[int], what: str) -> None:
+    seen: set[int] = set()
+    for ptr in ptrs:
+        if ptr == 0:
+            continue
+        if ptr in seen:
+            raise FormatError(f"Duplicate Furnace {what} block pointer 0x{ptr:X}.")
+        seen.add(ptr)
 
 
 def _block_at(
@@ -842,10 +884,8 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
 
 
 def _write_sng2(sub: FurnaceSubsong) -> bytes:
-    if not (1 <= sub.n_rows <= 256):
-        raise FormatError(f"Furnace pattern length must be 1..256, got {sub.n_rows}.")
-    if not (1 <= sub.n_orders <= 256):
-        raise FormatError(f"Furnace order length must be 1..256, got {sub.n_orders}.")
+    n_rows = validate_format_int(sub.n_rows, min_value=1, max_value=256, name="Furnace pattern length")
+    n_orders = validate_format_int(sub.n_orders, min_value=1, max_value=256, name="Furnace order length")
     if not (1 <= len(sub.speeds) <= 16):
         raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub.speeds)}.")
     for s_idx, sv in enumerate(sub.speeds):
@@ -872,8 +912,8 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     w.write_f32le(tick_hz)
     w.write_u8(validate_format_int(sub.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
     w.write_u8(validate_format_int(sub.effect_divider, min_value=0, max_value=0xFF, name="Furnace effect_divider"))
-    w.write_u16le(sub.n_rows)
-    w.write_u16le(sub.n_orders)
+    w.write_u16le(n_rows)
+    w.write_u16le(n_orders)
     w.write_u8(validate_format_int(sub.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))
     w.write_u8(validate_format_int(sub.highlight_b, min_value=0, max_value=0xFF, name="Furnace highlight_b"))
     w.write_u16le(vt_num)
@@ -1095,11 +1135,14 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     sng2_ptrs = elements.get(0x01, [])
     if len(sng2_ptrs) > 256:
         raise FormatError(f"Furnace supports at most 256 subsongs, got {len(sng2_ptrs)}.")
+    _check_unique_ptrs(sng2_ptrs, "SNG2")
     subsongs: list[FurnaceSubsong] = []
     for ptr in sng2_ptrs:
         _, sr = _block_at(raw, ptr, (b"SNG2",), version=version)
         _consume_budget(budget, sr.size, "SNG2")
-        subsongs.append(_parse_sng2(sr, total_channels))
+        sub = _parse_sng2(sr, total_channels)
+        _consume_budget(budget, sub.n_channels * sub.n_orders * 16, "SNG2 orders")
+        subsongs.append(sub)
     if not subsongs:
         subsongs = [FurnaceSubsong(total_channels)]
     song.subsongs = subsongs  # type: ignore[assignment]
@@ -1137,6 +1180,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     grov_ptrs = elements.get(0x0A, [])
     if len(grov_ptrs) > 256:
         raise FormatError(f"Furnace supports at most 256 grooves, got {len(grov_ptrs)}.")
+    _check_unique_ptrs(grov_ptrs, "GROV")
     for ptr in grov_ptrs:
         _, gr = _block_at(raw, ptr, (b"GROV",), version=version)
         _consume_budget(budget, gr.size, "GROV")
@@ -1151,6 +1195,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     adi_ptrs = elements.get(0x03, [])
     if len(adi_ptrs) > _MAX_FUR_ASSET_DIRS:
         raise FormatError(f"Furnace supports at most {_MAX_FUR_ASSET_DIRS} asset directory entries, got {len(adi_ptrs)}.")
+    _check_unique_ptrs(adi_ptrs, "ADI2/ADIR")
     for ptr in adi_ptrs:
         if ptr == 0:
             _consume_budget(budget, 0, "ADI2/ADIR")
@@ -1407,10 +1452,13 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     )
 
     subsongs: list[FurnaceSubsong] = [sub0]
+    _check_unique_ptrs(extra_sub_ptrs, "SONG/SNG2")
     for sptr in extra_sub_ptrs:
         stag, sr = _block_at(raw, sptr, (b"SONG", b"SNG2"), version=version, block_bounds=block_bounds)
         _consume_budget(budget, sr.size, "SONG/SNG2")
-        subsongs.append(_parse_sng2(sr, total_channels) if stag == b"SNG2" else _parse_old_song(sr, total_channels, version=version))
+        sub = _parse_sng2(sr, total_channels) if stag == b"SNG2" else _parse_old_song(sr, total_channels, version=version)
+        _consume_budget(budget, sub.n_channels * sub.n_orders * 16, "SONG/SNG2 orders")
+        subsongs.append(sub)
     song.subsongs = subsongs  # type: ignore[assignment]
     song.current_subsong = 0
 
@@ -1652,11 +1700,15 @@ def _load_song_assets_and_patterns(
         raise FormatError(f"Furnace sample count {len(smp_ptrs)} exceeds maximum ({_MAX_FUR_SAMPLES}).")
     if len(pat_ptrs) > _MAX_FUR_PATTERNS:
         raise FormatError(f"Furnace pattern count {len(pat_ptrs)} exceeds maximum ({_MAX_FUR_PATTERNS}).")
+    _check_unique_ptrs(inst_ptrs, "INS2/INST")
+    _check_unique_ptrs(wave_ptrs, "WAVE")
+    _check_unique_ptrs(smp_ptrs, "SMP2/SMPL")
+    _check_unique_ptrs(pat_ptrs, "PATN/PATR")
     instruments: list[FurnaceInstrument] = []
     for ptr in inst_ptrs:
         tag, ir = _block_at(raw, ptr, (b"INS2", b"INST"), version=version, block_bounds=block_bounds)
         _consume_budget(budget, ir.size, "INS2/INST")
-        instruments.append(parse_ins2_block(ir) if tag == b"INS2" else parse_legacy_inst_block(ir))
+        instruments.append(parse_ins2_block(ir, budget=budget) if tag == b"INS2" else parse_legacy_inst_block(ir))
     song.instruments = instruments
 
     waves: list[FurnaceWavetable] = []
@@ -1670,7 +1722,9 @@ def _load_song_assets_and_patterns(
     for ptr in smp_ptrs:
         tag, smr = _block_at(raw, ptr, (b"SMP2", b"SMPL"), version=version, block_bounds=block_bounds)
         _consume_budget(budget, smr.size, "SMP2/SMPL")
-        samples.append(_parse_smp2(smr) if tag == b"SMP2" else _parse_smpl(smr, version=version))
+        smp = _parse_smp2(smr) if tag == b"SMP2" else _parse_smpl(smr, version=version)
+        _consume_budget(budget, max(smp.declared_length, len(smp._raw_payload or b"")) + 1024, "SMP2/SMPL decoded")
+        samples.append(smp)
     song.samples = samples
 
     fx_lookup = [s.effect_columns for s in subsongs]
@@ -1688,5 +1742,6 @@ def _load_song_assets_and_patterns(
             s_idx, ch, pat_idx, track = _decode_patr(
                 pr, version=version, n_rows=nr, effect_cols_lookup=fx_lookup
             )
+        _consume_budget(budget, len(track._sparse or ()) * 256, "PATN/PATR cells")
         if 0 <= s_idx < len(subsongs) and 0 <= ch < subsongs[s_idx].n_channels:
             subsongs[s_idx].tracks[ch][pat_idx] = track

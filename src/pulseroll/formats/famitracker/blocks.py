@@ -437,6 +437,8 @@ def _read_blocks(data: bytes) -> tuple[int, bool, list[tuple[bytes, int, bytes]]
         if tag == b"END":
             saw_end = True
             break
+        if not tag:
+            raise FormatError("Empty FamiTracker block tag.")
         bver = r.read_u32le()
         bsize = r.read_u32le()
         payload = r.read_bytes(bsize)
@@ -446,15 +448,27 @@ def _read_blocks(data: bytes) -> tuple[int, bool, list[tuple[bytes, int, bytes]]
     return file_version, is_dn_magic, blocks
 
 
+_MAX_FTM_SEQUENCES_PER_BLOCK = 1024
+_MAX_FTM_SEQUENCE_STEPS_PER_BLOCK = 131_072
+
+
 def _parse_sequences_block(r: BinaryReader, bver: int, chip: str) -> list[FTMSequence]:
     count = r.read_u32le()
+    if count > _MAX_FTM_SEQUENCES_PER_BLOCK:
+        raise FormatError(
+            f"FamiTracker {chip} sequence count {count} exceeds maximum ({_MAX_FTM_SEQUENCES_PER_BLOCK})."
+        )
     check_alloc_bound(count, 16, max_bytes=4 * 1024 * 1024, what=f"{chip} sequences")
     seqs: list[FTMSequence] = []
+    total_steps = 0
     if chip in ("n163", "s5b"):
         for _ in range(count):
             idx = r.read_u32le()
             stype = r.read_u32le()
             length = r.read_u8()
+            total_steps += length
+            if total_steps > _MAX_FTM_SEQUENCE_STEPS_PER_BLOCK:
+                raise FormatError(f"FamiTracker {chip} sequence steps exceed safety limit.")
             loop = r.read_i32le()
             release = r.read_i32le()
             setting = r.read_u32le()
@@ -476,6 +490,9 @@ def _parse_sequences_block(r: BinaryReader, bver: int, chip: str) -> list[FTMSeq
                 if rep > 0:
                     take = min(rep, max(0, 252 - len(vals_old)))
                     vals_old.extend([val] * take)
+            total_steps += len(vals_old)
+            if total_steps > _MAX_FTM_SEQUENCE_STEPS_PER_BLOCK:
+                raise FormatError(f"FamiTracker {chip} sequence steps exceed safety limit.")
             seqs.append(FTMSequence(index=idx, seq_type=stype, chip=chip, data=vals_old))
         return seqs
 
@@ -485,6 +502,9 @@ def _parse_sequences_block(r: BinaryReader, bver: int, chip: str) -> list[FTMSeq
         idx = r.read_u32le()
         stype = r.read_u32le()
         length = r.read_u8()
+        total_steps += length
+        if total_steps > _MAX_FTM_SEQUENCE_STEPS_PER_BLOCK:
+            raise FormatError(f"FamiTracker {chip} sequence steps exceed safety limit.")
         loop = r.read_i32le()
         release = r.read_i32le() if bver == 4 else -1
         setting = r.read_u32le() if bver == 4 else 0
@@ -1061,17 +1081,14 @@ def serialize_ftm(song: FTMSong) -> bytes:
     for sub in subsongs:
         if sub.n_channels != n_channels:
             raise FormatError(f"All FamiTracker subsongs must have {n_channels} channels, got {sub.n_channels}.")
-        if not (1 <= sub.n_rows <= 256):
-            raise FormatError(f"FamiTracker pattern length must be 1..256, got {sub.n_rows}.")
-        if not (1 <= sub.n_orders <= 256):
-            raise FormatError(f"FamiTracker frame count must be 1..256, got {sub.n_orders}.")
+        _check_save_int(sub.n_rows, 1, 256, "FamiTracker pattern length")
+        _check_save_int(sub.n_orders, 1, 256, "FamiTracker frame count")
         _check_save_int(sub.speed, 0, 255, "subsong.speed")
         _check_save_int(sub.tempo, 0, 255, "subsong.tempo")
         if sub.use_groove and not song.grooves:
             raise FormatError("FamiTracker subsong has use_groove=True but song.grooves is empty.")
         for ch_idx, fc in enumerate(sub.effect_columns):
-            if not (1 <= fc <= 4):
-                raise FormatError(f"FamiTracker effect columns must be 1..4 (channel {ch_idx} has {fc}).")
+            _check_save_int(fc, 1, 4, f"FamiTracker effect_columns[{ch_idx}]")
 
     w = BinaryWriter()
     # Canonical 0x0440 modules always use the standard 18-byte "FamiTracker Module" header
@@ -1144,7 +1161,12 @@ def serialize_ftm(song: FTMSong) -> bytes:
                 ins_w.write_u8(_check_save_int(sidx, 0, 255, "instrument sequence index"))
             if inst.inst_type == INST_2A03:
                 for note_i in range(96):
-                    smp, pitch, delta = inst.dpcm_keymap.get(note_i, (0, 0, -1))
+                    entry = inst.dpcm_keymap.get(note_i, (0, 0, -1))
+                    if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+                        raise FormatError(
+                            f"FamiTracker dpcm_keymap[{note_i}] must be a 3-tuple (sample, pitch, delta), got {entry!r}."
+                        )
+                    smp, pitch, delta = entry
                     ins_w.write_u8(_check_save_int(smp, 0, 255, "dpcm sample index"))
                     ins_w.write_u8(_check_save_int(pitch, 0, 255, "dpcm pitch"))
                     d_val = _check_save_int(delta, I32_MIN, I32_MAX, "dpcm delta")

@@ -641,6 +641,10 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
                     name=f"Cell instrument ({'HVL' if is_hvl else 'AHX'})",
                 )
             if is_hvl:
+                if any(fx is not None for fx in cell.effects[2:]):
+                    raise FormatError(
+                        f"HVL supports at most 2 effect columns per cell (track {tid}, row {row})."
+                    )
                 fx0 = cell.get_effect(0)
                 fx1 = cell.get_effect(1)
                 c0 = 0 if fx0 is None else _encode_hex_fx(fx0.code)
@@ -659,6 +663,10 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
                 w.write_u8(p0)
                 w.write_u8(p1)
             else:
+                if any(fx is not None for fx in cell.effects[1:]):
+                    raise FormatError(
+                        f"AHX supports only 1 effect column per cell (track {tid}, row {row})."
+                    )
                 nv = _encode_ahx_note(cell.note)
                 iv = 0 if cell.instrument is None else (cell.instrument + 1)
                 fx0 = cell.get_effect(0)

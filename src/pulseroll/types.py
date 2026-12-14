@@ -527,7 +527,26 @@ class OrderMatrix:
         return clone
 
     def __copy__(self) -> OrderMatrix:
-        return self.copy()
+        cls = type(self)
+        if cls is OrderMatrix:
+            return self.copy()
+        clone = cls.__new__(cls)
+        clone._n_channels = self._n_channels
+        clone._max_track_idx = self._max_track_idx
+        clone._rows = [r[:] for r in self._rows]
+        clone._transposes = None if self._transposes is None else [r[:] for r in self._transposes]
+        for base in cls.__mro__:
+            if base is OrderMatrix:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
+                    setattr(clone, slot, getattr(self, slot))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(self.__dict__)
+        return clone
 
     def __deepcopy__(self, memo: dict[int, object]) -> OrderMatrix:
         cls = type(self)
@@ -548,7 +567,7 @@ class OrderMatrix:
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     setattr(clone, slot, _copy.deepcopy(getattr(self, slot), memo))
         if hasattr(self, "__dict__"):
             clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
