@@ -7,7 +7,7 @@ __all__: list[str] = []
 
 def register_all() -> None:
     """Register all built-in format detectors and loaders with ``pulseroll.probe``."""
-    from . import ahx, bambootracker, dmf, famitracker, furnace, goattracker, vt2
+    from . import ahx, bambootracker, dmf, famitracker, furnace, goattracker, rad, vt2
 
     furnace.register()
     famitracker.register()
@@ -16,3 +16,4 @@ def register_all() -> None:
     vt2.register()
     goattracker.register()
     bambootracker.register()
+    rad.register()

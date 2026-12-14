@@ -13,6 +13,7 @@ Public symbols exported by :mod:`pulseroll`.
    vt2
    goattracker
    bambootracker
+   rad
 
 Loading & Probing
 -----------------

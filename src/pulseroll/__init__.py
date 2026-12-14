@@ -115,6 +115,12 @@ from .formats.goattracker import (
     GoatTableEntry,
     GoatTrackerSong,
 )
+from .formats.rad import (
+    RADInstrument,
+    RADOPLOperator,
+    RADRiff,
+    RADSong,
+)
 from .formats.vt2 import (
     DEFAULT_VT2_CHIP_FREQ,
     DEFAULT_VT2_INT_FREQ,
@@ -267,6 +273,10 @@ __all__ = [
     "PlayedRow",
     "ProbeResult",
     "PulserollError",
+    "RADInstrument",
+    "RADOPLOperator",
+    "RADRiff",
+    "RADSong",
     "RawFeatureBlock",
     "RowView",
     "SNESFeature",
@@ -310,4 +320,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"

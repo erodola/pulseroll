@@ -110,3 +110,14 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `0Bxx`: Jumps to order `xx`.
   - `0Dxx`: Breaks to row `xx` of the next order.
   - `0Cxx`: Halts playback immediately.
+
+### Reality AdLib Tracker (`.rad`)
+
+- **Clock & BPM**:
+  - Default playback rate is `50.0` Hz (`bpm=None`, `slow_timer=False`).
+  - Custom RAD v2.1 BPM (`46..300`) runs at `bpm * 2 / 5` Hz (`125 BPM -> 50.0 Hz`, `100 BPM -> 40.0 Hz`, `200 BPM -> 80.0 Hz`).
+  - Legacy slow-timer mode (`slow_timer=True`) runs at `18.2` Hz (overriding custom BPM).
+- **Order-list jump markers & decimal effects**:
+  - Order entries with bit 7 set (`order_jumps[order_idx] = target`) redirect immediately to `target` without consuming ticks.
+  - `Fxx` (`01..99` decimal): Updates row speed immediately on the current row.
+  - `Dxx` (`00..63` decimal): Breaks to row `xx` of the next order (resolving any jump marker at the next order position).

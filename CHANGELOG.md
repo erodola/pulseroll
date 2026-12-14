@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
+Adds full Reality AdLib Tracker (`.rad` v1.0 & v2.1) DOS OPL2/OPL3 format support (`#36`).
+
+### Added
+- **Reality AdLib Tracker `.rad` (`#36`)**:
+  - Binary parser, two-stage structural probe (`is_valid_rad`, `is_damaged_rad`, `probe_rad`, cleanly rejecting unsupported RAD version bytes with `UnsupportedFormatError`), and canonical v2.1 (`0x21`) writer via `RADSong` supporting both classic v1.0 (`0x10`, including 18.2 Hz slow-timer mode and RLE-compressed descriptions) and modern v2.1 (`0x21`) with bit-for-bit v2.1 round-trip parity.
+  - Format-native OPL2/OPL3 & MIDI synthesis structs (`RADInstrument`, `RADOPLOperator`, `RADRiff`) supporting 2-op/4-op algorithms (`0..6`), MIDI instruments (`7`), stereo panning, dual feedback, detune, attached instrument riffs, and global 10×9 channel riffs.
+  - Lossless order-list jump markers (`order_jumps`), v2.1 retrigger-last-instrument note flags (`retrigger_cells`), sparse 1-based instrument cleanup across patterns and riffs, and decimal effect parsing/decoding (`1`/`2`/`3`/`5`/`A`/`C`/`D`/`F`/`I`/`M`/`R`/`T`/`U`/`V`).
+  - Playback timing simulator in `RADSong.iter_playback_rows()` supporting 50 Hz default, custom v2.1 BPM (`bpm * 2 / 5` Hz), 18.2 Hz slow-timer mode, order-list jump markers, `Fxx` speed changes, and `Dxx` pattern breaks.
+  - Sphinx API reference (`docs/api/rad.rst`), three non-circular spec-built golden `.rad` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and 13-module real-world `.rad` corpus + external C++ `RADValidate`/`RADPlayer` oracle verification (12/12 bit-exact v2.1 round-trips and 0.0000s timing error).
+
 ## [0.7.1] - 2026-12-14
 
 Post-release audit hardening release addressing BambooTracker (`.btm`) codec, migration, probe, serializer parity, timing, and `BTMSubsong`/`BTMADPCMSample` invariants (`#54`, `#55`).

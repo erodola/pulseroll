@@ -26,6 +26,7 @@ from pulseroll import (
     FurnaceSong,
     GoatTrackerSong,
     HVLSong,
+    RADSong,
     VT2Song,
     load_song,
     load_song_from_bytes,
@@ -542,3 +543,41 @@ def test_golden_bambootracker_v161_and_v102_fixtures() -> None:
     r_old = load_song_from_bytes(b_old, filename=p_old.name)
     assert s_old.diff(r_old) == []
     assert b_old == r_old.to_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Reality AdLib Tracker (.rad) golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_rad_v10_and_v21_fixtures() -> None:
+    # 1. RAD v1.0 slow-timer (18.2 Hz) with RLE description, 2-op instruments, and jump marker
+    p_v1 = _fixture("rad_v10_slow_timer.rad")
+    pr_v1 = probe_file(p_v1)
+    assert pr_v1.supported and pr_v1.detected_format == "rad" and pr_v1.metadata["version"] == "1.0"
+    s_v1 = load_song(p_v1)
+    assert isinstance(s_v1, RADSong)
+    assert s_v1.source_version == "1.0" and s_v1.slow_timer is True
+    assert s_v1.get_duration() == pytest.approx(46.0 / 18.2)
+    b_v1 = s_v1.to_bytes()
+    assert b_v1[16] == 0x21
+    r_v1 = load_song_from_bytes(b_v1, filename=p_v1.name)
+    assert s_v1.diff(r_v1) == []
+    assert b_v1 == r_v1.to_bytes()
+
+    # 2. RAD v2.1 OPL3 4-op + instrument riff + MIDI + channel riffs + retrigger bit (bit-exact)
+    p_v2 = _fixture("rad_v21_opl3_riffs.rad")
+    s_v2 = load_song(p_v2)
+    assert isinstance(s_v2, RADSong)
+    assert len(s_v2.instruments) == 3 and len(s_v2.riffs) == 2
+    assert s_v2.is_retrigger(0, 2, 0) is True
+    b_v2 = s_v2.to_bytes()
+    assert b_v2 == p_v2.read_bytes()
+    assert s_v2.diff(load_song_from_bytes(b_v2, filename=p_v2.name)) == []
+
+    # 3. RAD v2.1 custom BPM (200 BPM -> 80 Hz, speed 4, 8 rows = 0.4 s)
+    p_bpm = _fixture("rad_v21_custom_bpm.rad")
+    s_bpm = load_song(p_bpm)
+    assert isinstance(s_bpm, RADSong)
+    assert s_bpm.bpm == 200 and s_bpm.get_duration() == pytest.approx(0.4)
+    assert s_bpm.to_bytes() == p_bpm.read_bytes()
