@@ -424,7 +424,7 @@ def test_btm_v071_codec_migrations_probe_and_serializer_parity() -> None:
         return struct.pack("<I", len(b)) + b
 
     mod = _u32s("v101") + _u32s("") + _u32s("") + _u32s("") + struct.pack("<II", 60, 4)
-    # SSG waveform with Square (0, sub=100 -> -1) and legacy SQM_TRIANGLE (3 -> 4, sub=0 -> C-0 TP 3816)
+    # SSG waveform with Square (0, sub=100 -> -1) and legacy triangle waveform (3 -> 4, sub=0 -> C-0 TP 3816)
     w_body = struct.pack("<H", 2) + struct.pack("<HHHH", 0, 100, 3, 0) + struct.pack("<HBB", 0, 0, 0)
     prop = bytes([0x30, 1, 0]) + struct.pack("<H", len(w_body) + 2) + w_body
     # FM3-expanded v1.0.1 song with note C-3 (36) on track 0 (FM1) and track 6 (FM4) -> both shift +12 to C-4

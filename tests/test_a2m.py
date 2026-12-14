@@ -665,7 +665,7 @@ def test_a2m_v094_audit_hardening() -> None:
     with pytest.raises(TypeError):
         entry.to_bytes()
 
-    # 9. v5-v8 legacy M00 (ef_ManualFSlide with param 0x00) migrates to no-op instead of &50
+    # 9. v5-v8 legacy M00 (manual frequency slide with param 0x00) migrates to no-op instead of &50
     sd8 = bytearray(11_717)
     sd8[11586 : 11586 + 128] = bytes([0x80] * 128)
     sd8[11586] = 0

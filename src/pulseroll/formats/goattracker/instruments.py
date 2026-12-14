@@ -6,6 +6,29 @@ from dataclasses import dataclass, field
 
 from ..._validation import validate_int
 
+__all__ = [
+    "DEFAULT_GT_NTSC_HZ",
+    "DEFAULT_GT_PAL_HZ",
+    "DEFAULT_GT_PATTERN_ROWS",
+    "DEFAULT_GT_TEMPO",
+    "GT_TABLE_FILTER",
+    "GT_TABLE_PULSE",
+    "GT_TABLE_SPEED",
+    "GT_TABLE_WAVE",
+    "GoatInstrument",
+    "GoatOrderList",
+    "GoatOrderStep",
+    "GoatTableEntry",
+    "MAX_GT_HEADER_STR_LEN",
+    "MAX_GT_INSTRUMENTS",
+    "MAX_GT_INSTR_NAME_LEN",
+    "MAX_GT_ORDER_BYTES",
+    "MAX_GT_PATTERNS",
+    "MAX_GT_PATTERN_ROWS",
+    "MAX_GT_SONGS",
+    "MAX_GT_TABLE_LEN",
+]
+
 MAX_GT_SONGS = 32
 MAX_GT_INSTRUMENTS = 63
 MAX_GT_PATTERNS = 208

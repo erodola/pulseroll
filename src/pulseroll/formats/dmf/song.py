@@ -6,7 +6,7 @@ import os
 from typing import BinaryIO
 
 from ..._validation import validate_bool, validate_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Subsong
@@ -38,6 +38,7 @@ class DMFSong(Song):
     MIN_VOLUME = 0
     MAX_VOLUME = 255
     GLOBAL_EFFECT_CODES = DMF_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_dmf_effect)
     MAX_INSTRUMENTS = 128
     _DIFF_SKIP = frozenset({"format_version", "compressed", "arp_len"})
     _DIFF_PROPERTIES = (
@@ -206,12 +207,6 @@ class DMFSong(Song):
             raise ValueError(f"DefleMask effect code must be 2 uppercase hex digits or '..', got {fx.code!r}.")
         return fx
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_dmf_effect(fx)
-
     def _timing_setup(self, subsong: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong)
         n_rows = sub.n_rows
@@ -233,15 +228,7 @@ class DMFSong(Song):
             return n_rows
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            fxs: list[Effect] = []
-            for ch in range(sub.n_channels):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                cell = tr.peek_cell(row)
-                for fx in cell.effects:
-                    if fx is not None:
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row)
             if not fxs:
                 return []
             return extract_dmf_timing_events(

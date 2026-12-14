@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING
 
 from ..._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
 from ..._validation import (
+    HEX_DIGITS_UPPER,
+    I32_MAX,
+    I32_MIN,
     note_to_semitone,
     semitone_to_note,
     validate_bool,
@@ -56,9 +59,9 @@ VT2_NOTE_TABLE_NAMES: dict[int, str] = {
     4: "Natural",
 }
 
-_I32_MIN = -(1 << 31)
-_I32_MAX = (1 << 31) - 1
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
+_I32_MIN = I32_MIN
+_I32_MAX = I32_MAX
+_HEX_DIGITS = HEX_DIGITS_UPPER
 _SAMPLE_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
 _SECTION_RE = re.compile(r"^\[(Ornament|Sample|Pattern)([0-9]+)\]$", re.IGNORECASE | re.ASCII)
 _SAMPLE_LINE_HEX_RE = re.compile(
@@ -907,7 +910,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     if restart_order >= len(play_order):
         restart_order = 0
 
-    # Allocate empty 64-row (DefPatLen) tracks for any omitted pattern referenced by PlayOrder
+    # Allocate empty 64-row default tracks for any omitted pattern referenced by PlayOrder
     for pat_idx in play_order:
         if pat_idx not in pattern_lengths:
             pattern_lengths[pat_idx] = DEFAULT_VT2_PAT_LEN
@@ -1343,4 +1346,7 @@ def serialize_vt2(song: VT2Song) -> bytes:
         if song._second_chip._second_chip is not None:
             raise FormatError("Nested TurboSound second_chip beyond 2 chips is not supported.")
         text += "\r\n" + _serialize_single_vt2_module(song._second_chip)
-    return text.encode("utf-8")
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FormatError(f"Invalid UTF-8 in VT2 output: {exc}") from exc

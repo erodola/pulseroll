@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import NamedTuple
 
-from ._validation import validate_float, validate_int
+from ._validation import validate_bool, validate_float, validate_int
 
 __all__ = [
     "EventKind",
@@ -93,6 +93,20 @@ class PlayedRow(NamedTuple):
     jumped: bool
 
 
+def validate_playback_options(*, include_cells: object, max_steps: object) -> tuple[bool, int]:
+    """Validate common ``iter_playback_rows`` arguments ``(include_cells, max_steps)``."""
+    return (
+        validate_bool(include_cells, name="include_cells"),
+        validate_int(max_steps, min_value=1, name="max_steps"),
+    )
+
+
+def check_step_limit(visit_idx: int, max_steps: int) -> None:
+    """Raise ``RuntimeError`` when playback simulation reaches ``max_steps`` visited rows."""
+    if visit_idx >= max_steps:
+        raise RuntimeError(f"Playback exceeded max_steps={max_steps}; possible runaway loop.")
+
+
 def _default_tick_seconds(tick_hz: float, virtual_tempo: tuple[int, int]) -> float:
     vnum, vden = virtual_tempo
     if vnum <= 0 or vden <= 0:
@@ -171,8 +185,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             return
         visited.add(state_key)
 
-        if visit_idx >= step_limit:
-            raise RuntimeError(f"Playback exceeded max_steps={step_limit}; possible runaway loop.")
+        check_step_limit(visit_idx, step_limit)
 
         events = setup.row_events(order_idx, row)
 

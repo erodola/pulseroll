@@ -319,7 +319,11 @@ class BinaryWriter:
     def write_f64le(self, value: float) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"Expected float or int for f64le, got {type(value).__name__}.")
-        self._buf.extend(_F64LE.pack(float(value)))
+        try:
+            packed = _F64LE.pack(float(value))
+        except OverflowError as exc:
+            raise ValueError(f"Float {value!r} out of 64-bit IEEE-754 range.") from exc
+        self._buf.extend(packed)
 
     def write_struct(self, fmt: str, *values: Any) -> None:
         self._buf.extend(_compiled_struct(fmt).pack(*values))
@@ -362,6 +366,11 @@ class BinaryWriter:
         pos = self._check_patch(offset, 2)
         val = validate_int(value, min_value=0, max_value=0xFFFF, name="u16le")
         _U16LE.pack_into(self._buf, pos, val)
+
+    def patch_u16be(self, offset: int, value: int) -> None:
+        pos = self._check_patch(offset, 2)
+        val = validate_int(value, min_value=0, max_value=0xFFFF, name="u16be")
+        _U16BE.pack_into(self._buf, pos, val)
 
     def patch_u32le(self, offset: int, value: int) -> None:
         pos = self._check_patch(offset, 4)
@@ -433,6 +442,35 @@ def peek_zlib_prefix(
     except zlib.error:
         return None
     return out if out else None
+
+
+def peek_magic_prefix(
+    data: bytes | bytearray | memoryview,
+    magic: bytes,
+    *,
+    max_bytes: int = 64,
+) -> tuple[bytes, bool] | None:
+    """Return ``(prefix_bytes, compressed)`` if ``data`` starts with ``magic`` raw or zlib-wrapped, else ``None``."""
+    raw = memoryview(data)
+    if len(raw) >= len(magic) and bytes(raw[: len(magic)]) == magic:
+        return bytes(raw[:max_bytes]), False
+    prefix = peek_zlib_prefix(raw, max_bytes=max_bytes)
+    if prefix is not None and prefix.startswith(magic):
+        return prefix, True
+    return None
+
+
+def decompress_if_zlib(
+    data: bytes | bytearray | memoryview,
+    *,
+    magic: bytes,
+    max_output_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> tuple[bytes, bool]:
+    """Return ``(payload_bytes, was_compressed)`` for a format container that may be raw or zlib-wrapped."""
+    raw = bytes(data)
+    if raw.startswith(magic):
+        return raw, False
+    return safe_zlib_decompress(raw, max_output_bytes=max_output_bytes), True
 
 
 def check_alloc_bound(

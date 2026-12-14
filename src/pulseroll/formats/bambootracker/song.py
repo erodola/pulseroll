@@ -6,7 +6,7 @@ import os
 from typing import BinaryIO
 
 from ..._validation import validate_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import OrderMatrix
@@ -56,6 +56,7 @@ class BambooTrackerSong(Song):
     EFFECT_CODE_WIDTH = 2
     ALLOW_MISSING_EFFECT_PARAM = True
     GLOBAL_EFFECT_CODES = BTM_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_btm_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 4
     _DIFF_PROPERTIES = ("tick_frequency", "highlight_a", "highlight_b")
@@ -222,18 +223,7 @@ class BambooTrackerSong(Song):
             ins.index = new_idx
             new_instruments.append(ins)
         self.instruments = new_instruments
-
-        seen_tracks: set[int] = set()
-        for sub in self.subsongs:
-            for _, _, track in sub.iter_unique_tracks():
-                if id(track) in seen_tracks:
-                    continue
-                seen_tracks.add(id(track))
-                for r, cell in list(track.iter_nonempty()):
-                    if cell.instrument is not None and cell.instrument in existing_ids:
-                        updated = cell.copy()
-                        updated.instrument = remap.get(cell.instrument)
-                        track.set_cell(r, updated)
+        self._remap_track_instruments(lambda ins: remap.get(ins) if ins in existing_ids else ins)
         return remap
 
     def _coerce_effect(self, effect: object) -> Effect | None:
@@ -249,12 +239,6 @@ class BambooTrackerSong(Song):
             return None
         return Effect(code, fx.param)
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_btm_effect(fx)
-
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong_idx)
         assert isinstance(sub, BTMSubsong)
@@ -269,15 +253,7 @@ class BambooTrackerSong(Song):
         state = {"tempo": sub.tempo, "speed": sub.speed, "in_groove": 1 if use_groove else 0}
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            fxs: list[Effect] = []
-            for ch in range(sub.n_channels):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                cell = tr.peek_cell(row)
-                for fx in cell.effects:
-                    if fx is not None:
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row)
             if not fxs:
                 return []
             return extract_btm_timing_events(

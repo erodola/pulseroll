@@ -6,7 +6,17 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
-from ..._validation import encode_text_once, parse_note, semitone_to_note, validate_bool, validate_float, validate_int
+from ..._validation import (
+    I32_MAX,
+    I32_MIN,
+    encode_text_once,
+    parse_note,
+    semitone_to_note,
+    validate_bool,
+    validate_float,
+    validate_format_int,
+    validate_int,
+)
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -279,13 +289,8 @@ def probe_ftm(path: str, data: bytes) -> ProbeResult:
     return ProbeResult(path, "ftm", True, "FTMSong", tuple(warnings), tuple(errors), metadata)
 
 
-def expected_channels_for_expansion(expansion: int, n163_channels: int = 0) -> int:
-    """Compute total channel count for 2A03 + FamiTracker expansion chips."""
-    return len(canonical_channel_ids(expansion, n163_channels))
-
-
 def canonical_channel_ids(expansion: int, n163_channels: int = 0) -> list[int]:
-    """Return canonical FamiTracker ``HEADER`` ``chan_id_t`` values for ``expansion``."""
+    """Return canonical FamiTracker ``HEADER`` channel IDs for ``expansion``."""
     ids = [0, 1, 2, 3, 4]  # 2A03: Pulse 1, Pulse 2, Triangle, Noise, DPCM
     if expansion & EXP_VRC6:
         ids.extend([5, 6, 7])
@@ -336,7 +341,7 @@ _FTM_CHANNEL_NAMES: dict[int, str] = {
 
 
 def channel_name_for_id(chan_id: int) -> str:
-    """Return the human-readable channel name for a FamiTracker ``chan_id_t`` value."""
+    """Return the human-readable channel name for a FamiTracker ``HEADER`` channel ID."""
     return _FTM_CHANNEL_NAMES.get(chan_id, f"Channel {chan_id}")
 
 
@@ -504,9 +509,7 @@ _ZEROCC_INDICATOR_BLOCKS = frozenset({b"GROOVES", b"PARAMS_EXTRA", b"BOOKMARKS",
 
 
 def _check_save_int(val: object, min_v: int, max_v: int, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or not (min_v <= val <= max_v):
-        raise FormatError(f"FamiTracker {name} must be an int in {min_v}..{max_v}, got {val!r}.")
-    return val
+    return validate_format_int(val, min_value=min_v, max_value=max_v, name=f"FamiTracker {name}")
 
 
 def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
@@ -922,7 +925,7 @@ def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
                     else:
                         ef_param = ptr_r.read_u8()
                         if pat_ver < 3:
-                            if ef_id == 7:  # Legacy EF_PORTAOFF -> 300
+                            if ef_id == 7:  # Legacy portamento-off effect ID 7 -> 300
                                 ef_id = 6
                                 ef_param = 0
                             elif ef_id == 6 and ef_param < 0xFF:
@@ -1086,7 +1089,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
         iw.write_fixed_str(song.title, 32, pad=0, encoding="latin-1", what="Title")
         iw.write_fixed_str(song.author, 32, pad=0, encoding="latin-1", what="Author")
         iw.write_fixed_str(song.copyright, 32, pad=0, encoding="latin-1", what="Copyright")
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
     _write_block(w, b"INFO", 1, iw.to_bytes())
 
@@ -1096,7 +1099,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
     try:
         for sub in subsongs:
             hw.write_cstr(sub.name, encoding="latin-1", what="Track name")
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
     default_ids = canonical_channel_ids(expansion, n163_channels)
     ch_ids: list[int] = list(song.channel_ids[:n_channels])
@@ -1136,16 +1139,16 @@ def serialize_ftm(song: FTMSong) -> bytes:
                     ins_w.write_u8(pitch & 0xFF)
                     ins_w.write_i8(max(-128, min(127, delta)))
         elif inst.inst_type == INST_VRC7:
-            ins_w.write_u32le(inst.vrc7_patch)
+            ins_w.write_u32le(_check_save_int(inst.vrc7_patch, 0, 0xFFFFFFFF, "vrc7_patch"))
             ins_w.write_bytes((inst.vrc7_regs + b"\x00" * 8)[:8])
         elif inst.inst_type == INST_FDS:
             for b in (inst.fds_wave + [0] * 64)[:64]:
                 ins_w.write_u8(b & 0xFF)
             for b in (inst.fds_mod_table + [0] * 32)[:32]:
                 ins_w.write_u8(b & 0xFF)
-            ins_w.write_u32le(inst.fds_mod_rate)
-            ins_w.write_u32le(inst.fds_mod_depth)
-            ins_w.write_u32le(inst.fds_mod_delay)
+            ins_w.write_u32le(_check_save_int(inst.fds_mod_rate, 0, 0xFFFFFFFF, "fds_mod_rate"))
+            ins_w.write_u32le(_check_save_int(inst.fds_mod_depth, 0, 0xFFFFFFFF, "fds_mod_depth"))
+            ins_w.write_u32le(_check_save_int(inst.fds_mod_delay, 0, 0xFFFFFFFF, "fds_mod_delay"))
             seqs_fds = list(inst.fds_sequences)
             while len(seqs_fds) < 3:
                 seqs_fds.append(FTMSequence(index=inst.index, seq_type=len(seqs_fds), chip="fds"))
@@ -1153,9 +1156,9 @@ def serialize_ftm(song: FTMSong) -> bytes:
                 if len(seq.data) > 252:
                     raise FormatError(f"FDS sequence length {len(seq.data)} exceeds maximum (252).")
                 ins_w.write_u8(len(seq.data))
-                ins_w.write_i32le(seq.loop)
-                ins_w.write_i32le(seq.release)
-                ins_w.write_u32le(seq.setting)
+                ins_w.write_i32le(_check_save_int(seq.loop, I32_MIN, I32_MAX, "fds sequence loop"))
+                ins_w.write_i32le(_check_save_int(seq.release, I32_MIN, I32_MAX, "fds sequence release"))
+                ins_w.write_u32le(_check_save_int(seq.setting, 0, 0xFFFFFFFF, "fds sequence setting"))
                 for v in seq.data:
                     ins_w.write_i8(max(-128, min(127, v)))
         elif inst.inst_type == INST_N163:
@@ -1169,14 +1172,14 @@ def serialize_ftm(song: FTMSong) -> bytes:
                 ins_w.write_u8(1 if en else 0)
                 ins_w.write_u8(sidx & 0xFF)
             ins_w.write_u32le(inst.n163_wave_size)
-            ins_w.write_u32le(inst.n163_wave_pos)
+            ins_w.write_u32le(_check_save_int(inst.n163_wave_pos, 0, 0xFFFFFFFF, "n163_wave_pos"))
             ins_w.write_u32le(len(inst.n163_waves))
             for wave in inst.n163_waves:
                 for b in (wave + [0] * inst.n163_wave_size)[: inst.n163_wave_size]:
                     ins_w.write_u8(b & 0xFF)
         try:
             name_bytes = encode_text_once(inst.name, encoding="latin-1", what="Instrument name")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         ins_w.write_u32le(len(name_bytes))
         ins_w.write_bytes(name_bytes)
@@ -1195,27 +1198,27 @@ def serialize_ftm(song: FTMSong) -> bytes:
         sw = BinaryWriter()
         sw.write_u32le(len(seqs))
         for s in seqs:
-            sw.write_u32le(s.index)
-            sw.write_u32le(s.seq_type)
+            sw.write_u32le(_check_save_int(s.index, 0, 0xFFFFFFFF, "sequence.index"))
+            sw.write_u32le(_check_save_int(s.seq_type, 0, 0xFFFFFFFF, "sequence.seq_type"))
             sw.write_u8(len(s.data))
-            sw.write_i32le(s.loop)
+            sw.write_i32le(_check_save_int(s.loop, I32_MIN, I32_MAX, "sequence.loop"))
             for v in s.data:
                 sw.write_i8(max(-128, min(127, v)))
         for s in seqs:
-            sw.write_i32le(s.release)
-            sw.write_u32le(s.setting)
+            sw.write_i32le(_check_save_int(s.release, I32_MIN, I32_MAX, "sequence.release"))
+            sw.write_u32le(_check_save_int(s.setting, 0, 0xFFFFFFFF, "sequence.setting"))
         _write_block(w, tag, 6, sw.to_bytes())
 
     def _emit_seq_v1(tag: bytes, seqs: list[FTMSequence]) -> None:
         sw = BinaryWriter()
         sw.write_u32le(len(seqs))
         for s in seqs:
-            sw.write_u32le(s.index)
-            sw.write_u32le(s.seq_type)
+            sw.write_u32le(_check_save_int(s.index, 0, 0xFFFFFFFF, "sequence.index"))
+            sw.write_u32le(_check_save_int(s.seq_type, 0, 0xFFFFFFFF, "sequence.seq_type"))
             sw.write_u8(len(s.data))
-            sw.write_i32le(s.loop)
-            sw.write_i32le(s.release)
-            sw.write_u32le(s.setting)
+            sw.write_i32le(_check_save_int(s.loop, I32_MIN, I32_MAX, "sequence.loop"))
+            sw.write_i32le(_check_save_int(s.release, I32_MIN, I32_MAX, "sequence.release"))
+            sw.write_u32le(_check_save_int(s.setting, 0, 0xFFFFFFFF, "sequence.setting"))
             for v in s.data:
                 sw.write_i8(max(-128, min(127, v)))
         _write_block(w, tag, 1, sw.to_bytes())
@@ -1272,17 +1275,17 @@ def serialize_ftm(song: FTMSong) -> bytes:
                     if cell.instrument is None:
                         pat_w.write_u8(FTM_INST_NONE)
                     elif cell.instrument == FTM_INST_HOLD or (
-                        not isinstance(cell.instrument, bool) and 0 <= cell.instrument < FTM_INST_NONE
+                        isinstance(cell.instrument, int)
+                        and not isinstance(cell.instrument, bool)
+                        and 0 <= cell.instrument < FTM_INST_NONE
                     ):
                         pat_w.write_u8(cell.instrument)
                     else:
                         raise FormatError(f"Invalid FamiTracker instrument index {cell.instrument!r}.")
                     if cell.volume is None:
                         pat_w.write_u8(FTM_VOL_NONE)
-                    elif not isinstance(cell.volume, bool) and 0 <= cell.volume <= 15:
-                        pat_w.write_u8(cell.volume)
                     else:
-                        raise FormatError(f"FamiTracker cell volume must be 0..15, got {cell.volume!r}.")
+                        pat_w.write_u8(_check_save_int(cell.volume, 0, 15, "cell volume"))
                     if any(fx is not None for fx in cell.effects[fx_cols:]):
                         raise FormatError(
                             f"Cell at (subsong={t_idx}, ch={ch}, pat={pat_idx}, row={row}) has effects beyond "
@@ -1311,7 +1314,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
         dw.write_u8(dpcm_smp.index)
         try:
             nbytes = encode_text_once(dpcm_smp.name, encoding="latin-1", what="DPCM sample name")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         dw.write_u32le(len(nbytes))
         dw.write_bytes(nbytes)
@@ -1326,7 +1329,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
         cw.write_u32le(1 if song.show_comment_on_open else 0)
         try:
             cw.write_cstr(song.comment, encoding="latin-1", what="Comment")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         _write_block(w, b"COMMENTS", 1, cw.to_bytes())
 
@@ -1356,12 +1359,12 @@ def serialize_ftm(song: FTMSong) -> bytes:
             bw.write_u8(bm.track & 0xFF)
             bw.write_u8(bm.frame & 0xFF)
             bw.write_u8(bm.row & 0xFF)
-            bw.write_u32le(bm.highlight1)
-            bw.write_u32le(bm.highlight2)
+            bw.write_u32le(_check_save_int(bm.highlight1, 0, 0xFFFFFFFF, "bookmark.highlight1"))
+            bw.write_u32le(_check_save_int(bm.highlight2, 0, 0xFFFFFFFF, "bookmark.highlight2"))
             bw.write_u8(1 if bm.persist else 0)
             try:
                 bw.write_cstr(bm.name, encoding="latin-1", what="Bookmark name")
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise FormatError(str(exc)) from exc
         _write_block(w, b"BOOKMARKS", 1, bw.to_bytes())
 

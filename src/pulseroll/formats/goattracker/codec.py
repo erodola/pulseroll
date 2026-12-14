@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
-from ..._validation import encode_text_once, note_to_semitone, semitone_to_note, validate_int
+from ..._validation import note_to_semitone, semitone_to_note, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -32,6 +32,17 @@ from .instruments import (
 
 if TYPE_CHECKING:
     from .song import GoatTrackerSong
+
+__all__ = [
+    "GT2_SUPPORTED_MAGICS",
+    "GT_ALL_MAGICS",
+    "build_subsong_orders",
+    "is_damaged_goattracker",
+    "is_valid_goattracker",
+    "load_goattracker_into",
+    "probe_goattracker",
+    "serialize_goattracker",
+]
 
 GT2_SUPPORTED_MAGICS: frozenset[bytes] = frozenset({b"GTS2", b"GTS3", b"GTS4", b"GTS5"})
 GT_ALL_MAGICS: frozenset[bytes] = GT2_SUPPORTED_MAGICS | {b"GTS!"}
@@ -59,12 +70,8 @@ _CMD_VIBRATO = 4
 _CMD_FUNKTEMPO = 14
 
 
-def _decode_cstr(raw: bytes) -> str:
-    return raw.split(b"\x00", 1)[0].decode("latin-1")
-
-
-def _makespeedtable(speed_table: list[GoatTableEntry], data: int, mode: str) -> int:
-    """Convert a ``GTS2`` inline speed/vibrato/funktempo byte into a 1-based ``STBL`` pointer."""
+def _intern_speed_table_entry(speed_table: list[GoatTableEntry], data: int, mode: str) -> int:
+    """Convert a ``GTS2`` inline speed/vibrato/funktempo byte into a 1-based speed-table pointer."""
     if data == 0:
         return 0
     if mode == "finevib":
@@ -352,9 +359,9 @@ def _parse_gt2_variant(
 
 def _parse_gt2_variant_body(r: BinaryReader, *, magic: bytes, n_channels: int) -> tuple[_ParsedGT2, int]:
     r.skip(4)
-    title = _decode_cstr(r.read_bytes(MAX_GT_HEADER_STR_LEN))
-    author = _decode_cstr(r.read_bytes(MAX_GT_HEADER_STR_LEN))
-    copyright_text = _decode_cstr(r.read_bytes(MAX_GT_HEADER_STR_LEN))
+    title = r.read_fixed_str(MAX_GT_HEADER_STR_LEN, encoding="latin-1", strip_nul=True)
+    author = r.read_fixed_str(MAX_GT_HEADER_STR_LEN, encoding="latin-1", strip_nul=True)
+    copyright_text = r.read_fixed_str(MAX_GT_HEADER_STR_LEN, encoding="latin-1", strip_nul=True)
 
     n_subsongs = r.read_u8()
     if not (1 <= n_subsongs <= MAX_GT_SONGS):
@@ -389,13 +396,13 @@ def _parse_gt2_variant_body(r: BinaryReader, *, magic: bytes, n_channels: int) -
         if is_gts2:
             vib_delay = r.read_u8()
             vib_param = r.read_u8()
-            speed_ptr = _makespeedtable(speed_table, vib_param, "finevib")
+            speed_ptr = _intern_speed_table_entry(speed_table, vib_param, "finevib")
         else:
             speed_ptr = r.read_u8()
             vib_delay = r.read_u8()
         gate_timer = r.read_u8()
         first_wave = r.read_u8()
-        name = _decode_cstr(r.read_bytes(MAX_GT_INSTR_NAME_LEN))
+        name = r.read_fixed_str(MAX_GT_INSTR_NAME_LEN, encoding="latin-1", strip_nul=True)
         instruments.append(
             GoatInstrument(
                 name=name,
@@ -463,11 +470,11 @@ def _parse_gt2_variant_body(r: BinaryReader, *, magic: bytes, n_channels: int) -
 
             if is_gts2:
                 if cmd_b == _CMD_FUNKTEMPO:
-                    dat_b = _makespeedtable(speed_table, dat_b, "funktempo")
+                    dat_b = _intern_speed_table_entry(speed_table, dat_b, "funktempo")
                 elif cmd_b in (_CMD_PORTAUP, _CMD_PORTADOWN, _CMD_TONEPORTA):
-                    dat_b = _makespeedtable(speed_table, dat_b, "portamento")
+                    dat_b = _intern_speed_table_entry(speed_table, dat_b, "portamento")
                 elif cmd_b == _CMD_VIBRATO:
-                    dat_b = _makespeedtable(speed_table, dat_b, "finevib")
+                    dat_b = _intern_speed_table_entry(speed_table, dat_b, "finevib")
 
             note_str = _decode_gt_note(note_b)
             ins_val: int | None = None if ins_b == 0 else (ins_b - 1)
@@ -478,7 +485,7 @@ def _parse_gt2_variant_body(r: BinaryReader, *, magic: bytes, n_channels: int) -
                 cells[row_idx] = Cell(note=note_str, instrument=ins_val, volume=None, effects=effects)
         patterns[pat_idx] = Track._from_cells(n_rows, cells)
 
-    # Version upgrades to canonical GTS5 representation (matching GoatTracker 2 specification):
+    # Upgrade legacy GTS2–GTS4 fields to canonical GTS5 wire representation:
     # 1. < GTS4 (GTS2, GTS3): pulse modulation speed doubled (signed int8 << 1, clamped -128..127)
     if magic in (b"GTS2", b"GTS3"):
         for entry in pulse_table:
@@ -607,17 +614,7 @@ def probe_goattracker(path: str, data: bytes) -> ProbeResult:
         )
     try:
         parsed = _parse_gt2(data)
-    except UnsupportedFormatError as exc:
-        return ProbeResult(
-            path=path,
-            detected_format="goattracker",
-            supported=False,
-            loader=None,
-            warnings=(),
-            errors=(str(exc),),
-            metadata={"magic": magic.decode("latin-1")},
-        )
-    except FormatError as exc:
+    except (UnsupportedFormatError, FormatError) as exc:
         return ProbeResult(
             path=path,
             detected_format="goattracker",
@@ -1011,17 +1008,12 @@ def serialize_goattracker(song: GoatTrackerSong) -> bytes:
 
     w = BinaryWriter()
     w.write_bytes(b"GTS5")
-    w.write_bytes(
-        encode_text_once(song.title, encoding="latin-1", what="Title", max_bytes=MAX_GT_HEADER_STR_LEN, pad=0)
-    )
-    w.write_bytes(
-        encode_text_once(song.author, encoding="latin-1", what="Author", max_bytes=MAX_GT_HEADER_STR_LEN, pad=0)
-    )
-    w.write_bytes(
-        encode_text_once(
-            song.copyright, encoding="latin-1", what="Copyright", max_bytes=MAX_GT_HEADER_STR_LEN, pad=0
-        )
-    )
+    try:
+        w.write_fixed_str(song.title, MAX_GT_HEADER_STR_LEN, pad=0, encoding="latin-1", what="Title")
+        w.write_fixed_str(song.author, MAX_GT_HEADER_STR_LEN, pad=0, encoding="latin-1", what="Author")
+        w.write_fixed_str(song.copyright, MAX_GT_HEADER_STR_LEN, pad=0, encoding="latin-1", what="Copyright")
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
 
     w.write_u8(len(song.subsongs))
     for enc_ol in encoded_orders:
@@ -1038,9 +1030,10 @@ def serialize_goattracker(song: GoatTrackerSong) -> bytes:
         w.write_u8(ins.vib_delay)
         w.write_u8(ins.gate_timer)
         w.write_u8(ins.first_wave)
-        w.write_bytes(
-            encode_text_once(ins.name, encoding="latin-1", what="Instrument name", max_bytes=MAX_GT_INSTR_NAME_LEN, pad=0)
-        )
+        try:
+            w.write_fixed_str(ins.name, MAX_GT_INSTR_NAME_LEN, pad=0, encoding="latin-1", what="Instrument name")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
 
     for tbl in (wave_table, pulse_table, filter_table, speed_table):
         w.write_u8(len(tbl))

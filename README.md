@@ -65,9 +65,9 @@ song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
 song.save("edited.fur")
 ```
 
-## Verification Note
+## Verification & Compatibility
 
-Round-trip fidelity, diff invariance, and byte-stability are tested against real-world collections of Furnace, FamiTracker/0CC, AHX, HivelyTracker, DefleMask, Vortex Tracker II, GoatTracker 2, BambooTracker, Reality AdLib Tracker, and AdLib Tracker II modules (`tests/test_local_corpus.py`), with AHX/HivelyTracker timing cross-checked against `hvl2wav`, RAD validation/timing cross-checked against Reality/AdPlug's `RADValidate`/`RADPlayer`, and A2M round-trips/timing cross-checked against AdPlug's `Ca2mv2Player`.
+`pulseroll` is implemented independently from binary and plain-text format specifications. Round-trip fidelity, structural diff invariance, and byte-stability are verified against real-world module collections across all 10 supported formats (`tests/test_local_corpus.py`). Where external command-line players or validators are available, serialized output and playback durations are additionally cross-checked as black-box interoperability oracles (including `hvl2wav` for AHX/HivelyTracker, Reality's standalone validator/player for RAD, and AdPlug for RAD and A2M).
 
 ## Development
 

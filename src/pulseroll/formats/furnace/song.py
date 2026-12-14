@@ -8,7 +8,7 @@ from typing import BinaryIO
 
 from ..._binary import RawBlock
 from ..._validation import validate_int, validate_note
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from .blocks import (
@@ -37,6 +37,7 @@ class FurnaceSong(Song):
     MIN_VOLUME = 0
     MAX_VOLUME = 255
     GLOBAL_EFFECT_CODES = FURNACE_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_furnace_effect)
     MAX_INSTRUMENTS = 256
     _DIFF_SKIP = frozenset({
         "format_version",
@@ -170,12 +171,6 @@ class FurnaceSong(Song):
             raise ValueError(f"Furnace effect code must be 2 hex digits or '..', got {fx.code!r}.")
         return fx
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_furnace_effect(fx)
-
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]
         vt_num = sub.virtual_tempo_num if isinstance(sub, FurnaceSubsong) else 150
@@ -188,15 +183,7 @@ class FurnaceSong(Song):
             return sub.n_rows
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            fxs: list[Effect] = []
-            for ch in range(sub.n_channels):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                cell = tr.peek_cell(row)
-                for fx in cell.effects:
-                    if fx is not None and fx.code != "..":
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row, skip_codes=frozenset({".."}))
             if not fxs:
                 return []
             events = extract_timing_events(

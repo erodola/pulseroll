@@ -7,11 +7,10 @@ import zlib
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryWriter
-from ..._validation import validate_bool, validate_int
+from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
-from ...song import note_to_semitone, semitone_to_note
 from ...types import Cell, OrderMatrix, Subsong, Track
 from .compression import (
     compress_lzh,
@@ -49,7 +48,16 @@ from .instruments import (
 if TYPE_CHECKING:
     from .song import A2MSong
 
-# Binary layout constants matching AdLib Tracker II tOLD_FIXED_SONGDATA / tFIXED_SONGDATA
+__all__ = [
+    "compute_a2m_crc32",
+    "is_damaged_a2m",
+    "is_valid_a2m",
+    "load_a2m_into",
+    "probe_a2m",
+    "serialize_a2m",
+]
+
+# Uncompressed A2M song-data block sizes (v1–v8 legacy and v9–v14 modern wire layouts)
 _OLD_SONGDATA_SIZE = 11_717
 _NEW_SONGDATA_V9_SIZE = 1_124_517
 _NEW_SONGDATA_V10_SIZE = 1_124_538
@@ -69,8 +77,8 @@ _INS_4OP_FLAGS_SIZE = 129
 _RESERVED_DATA_SIZE = 1024
 
 
-def _update32(buf: bytes | memoryview, crc: int) -> int:
-    """AdLib Tracker II ``Update32`` CRC32 step (un-inverted IEEE 802.3 CRC32)."""
+def _crc32_step(buf: bytes | memoryview, crc: int) -> int:
+    """Un-inverted IEEE 802.3 CRC32 accumulation step used by the A2M header checksum."""
     return (zlib.crc32(buf, crc ^ 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
 
 
@@ -78,9 +86,9 @@ def compute_a2m_crc32(blocks: list[bytes], header_lens: list[int]) -> int:
     """Compute the exact AdLib Tracker II header CRC32 over compressed blocks and low 16-bit lengths."""
     crc = 0xFFFFFFFF
     for blk in blocks:
-        crc = _update32(blk, crc)
+        crc = _crc32_step(blk, crc)
     for length in header_lens:
-        crc = _update32(struct.pack("<H", length & 0xFFFF), crc)
+        crc = _crc32_step(struct.pack("<H", length & 0xFFFF), crc)
     return crc
 
 
@@ -196,54 +204,54 @@ def _convert_v1_4_effect(def_b: int, val_b: int) -> tuple[int, int]:
 
     Returns ``(-1, 1)`` for legacy ``F5`` (switch ADSR to carrier) and ``(-1, 0)``
     for legacy ``F6`` (switch ADSR to modulator); ADSR operator selection is
-    resolved in playback order via :func:`_resolve_v1_4_adsr`.
+    resolved in playback order during pattern unpacking.
     """
     simple = {
         0x00: 0,   # Arpeggio
-        0x01: 1,   # FSlideUp
-        0x02: 2,   # FSlideDown
-        0x03: 7,   # FSlideUpFine
-        0x04: 8,   # FSlideDownFine
-        0x05: 3,   # TonePortamento
-        0x06: 5,   # TPortamVolSlide
+        0x01: 1,   # Frequency slide up
+        0x02: 2,   # Frequency slide down
+        0x03: 7,   # Fine frequency slide up
+        0x04: 8,   # Fine frequency slide down
+        0x05: 3,   # Tone portamento
+        0x06: 5,   # Tone portamento + volume slide
         0x07: 4,   # Vibrato
-        0x08: 6,   # VibratoVolSlide
-        0x0A: 12,  # SetInsVolume (C)
-        0x0B: 13,  # PatternBreak (D)
-        0x0C: 11,  # PositionJump (B)
-        0x0D: 15,  # SetSpeed (F)
-        0x0E: 14,  # SetTempo (E)
+        0x08: 6,   # Vibrato + volume slide
+        0x0A: 12,  # Set instrument volume (C)
+        0x0B: 13,  # Pattern break (D)
+        0x0C: 11,  # Position jump (B)
+        0x0D: 15,  # Set speed (F)
+        0x0E: 14,  # Set tempo (E)
     }
     if def_b in simple:
         return simple[def_b], val_b
-    if def_b == 0x09:  # SetOpIntensity
+    if def_b == 0x09:  # Set operator intensity
         if val_b & 0xF0:
-            return 18, ((val_b >> 4) * 4 + 3)  # I: SetCarrierVol
+            return 18, ((val_b >> 4) * 4 + 3)  # I: set carrier volume
         if val_b & 0x0F:
-            return 9, ((val_b & 0x0F) * 4 + 3)  # 9: SetModulatorVol
+            return 9, ((val_b & 0x0F) * 4 + 3)  # 9: set modulator volume
         return 0, 0
     if def_b == 0x0F:  # Extended
         hi = (val_b >> 4) & 0x0F
         lo = val_b & 0x0F
         if hi == 0x00:  # AM depth -> Z0x
             return 35, (0x00 | lo)
-        if hi == 0x01:  # Vib depth -> Z1x
+        if hi == 0x01:  # Vibrato depth -> Z1x
             return 35, (0x10 | lo)
         if hi == 0x02:  # Waveform -> Jxy
             return 19, ((lo << 4) | 0x0F) if lo < 4 else (((lo - 4) & 0x0F) | 0xF0)
-        if hi == 0x03:  # ManSlideUp -> &4x
+        if hi == 0x03:  # Manual frequency slide up -> &4x
             return 36, (0x40 | lo)
-        if hi == 0x04:  # ManSlideDown -> &5x
+        if hi == 0x04:  # Manual frequency slide down -> &5x
             return 36, (0x50 | lo)
-        if hi == 0x05:  # VSlideUp -> Ax0
+        if hi == 0x05:  # Volume slide up -> Ax0
             return 10, (lo << 4)
-        if hi == 0x06:  # VSlideDown -> A0x
+        if hi == 0x06:  # Volume slide down -> A0x
             return 10, lo
-        if hi == 0x07:  # VSlideUpFine -> Kx0
+        if hi == 0x07:  # Fine volume slide up -> Kx0
             return 20, (lo << 4)
-        if hi == 0x08:  # VSlideDownFine -> K0x
+        if hi == 0x08:  # Fine volume slide down -> K0x
             return 20, lo
-        if hi == 0x09:  # RetrigNote -> Lxx
+        if hi == 0x09:  # Retrigger note -> Lxx
             return 21, min(255, lo + 1)
         if hi == 0x0A:  # Attack rate -> initially Z2x (upgraded to Z6x if carrier active)
             return 35, (0x20 | lo)
@@ -255,16 +263,16 @@ def _convert_v1_4_effect(def_b: int, val_b: int) -> tuple[int, int]:
             return 35, (0x50 | lo)
         if hi == 0x0E:  # Feedback -> ZAx
             return 35, (0xA0 | lo)
-        if hi == 0x0F:  # ExtendedCmd2 -> ZFx
+        if hi == 0x0F:  # Extended command 2 -> ZFx
             sub_map = {
-                0: 0,  # RSS
-                1: 2,  # LockVol
-                2: 3,  # UnlockVol
-                3: 4,  # LockVP
-                4: 5,  # UnlockVP
-                7: 7,  # VSlide_car
-                8: 6,  # VSlide_mod
-                9: 8,  # VSlide_def
+                0: 0,  # Release sustaining sound
+                1: 2,  # Lock volume
+                2: 3,  # Unlock volume
+                3: 4,  # Lock volume and peak
+                4: 5,  # Unlock volume and peak
+                7: 7,  # Carrier volume slide
+                8: 6,  # Modulator volume slide
+                9: 8,  # Default volume slide
             }
             if lo == 5:
                 return -1, 1  # carrier ADSR toggle sentinel
@@ -418,7 +426,7 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
         # Determine how many non-zero FM register macro entries exist
         step_base = moff + 6
         last_nz = mlen
-        # Check if any entries past mlen are non-zero (AT2 can keep entries beyond length)
+        # Check if any entries past mlen are non-zero (wire tables may retain non-zero data beyond length)
         if mv[step_base : step_base + 255 * 15].tobytes().rstrip(b"\x00"):
             raw_steps = mv[step_base : step_base + 255 * 15]
             nz_end = len(raw_steps.tobytes().rstrip(b"\x00"))
@@ -596,7 +604,7 @@ def _parse_a2m_patterns(
                         ev_map[(r, ch)] = (note_s, is_fixed, ins_val, m_def, m_val)
                 raw_pats[pat_idx] = ev_map
 
-        # Second pass: resolve ADSR carrier/modulator switches in playback order (AT2 replace_old_adsr).
+        # Second pass: resolve legacy v1–v4 ADSR carrier/modulator operator toggles in playback order.
         # Walk raw_orders following 0x80|target jumps without cycling, and keep (-1, m_val) sentinels
         # intact until track building so revisited patterns re-apply their F5/F6 toggles.
         adsr_carrier = [False] * 9
@@ -674,7 +682,7 @@ def _parse_a2m_patterns(
                             continue
                         note_s, is_fixed = _decode_a2m_note(note_b)
                         ins_val = (ins_b - 1) if (1 <= ins_b <= A2M_MAX_INSTRUMENTS) else None
-                        if def_b == 22:  # legacy ef_ManualFSlide -> &4x / &5x (M00 is a no-op)
+                        if def_b == 22:  # legacy v5–v8 manual frequency slide (Mxy) -> &4x / &5x (M00 is a no-op)
                             if val_b >> 4:
                                 def_b = 36
                                 val_b = 0x40 | (val_b >> 4)
@@ -967,7 +975,7 @@ def serialize_a2m(song: A2MSong) -> bytes:
     if not isinstance(song.reserved_data, bytes) or len(song.reserved_data) != _RESERVED_DATA_SIZE:
         raise FormatError(f"A2M reserved_data must be {_RESERVED_DATA_SIZE} bytes.")
 
-    # Build tFIXED_SONGDATA (1,138,338 bytes)
+    # Build v14 uncompressed song-data block (1,138,338 bytes)
     sd = bytearray(_NEW_SONGDATA_V14_SIZE)
     _write_pascal_str(sd, 0, song.title, 42, label="song.title")
     _write_pascal_str(sd, 43, song.author, 42, label="song.author")

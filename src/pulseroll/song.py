@@ -6,8 +6,9 @@ import copy
 import io
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Sequence
-from typing import Any, BinaryIO, Literal, TypeVar
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from collections.abc import Set as AbstractSet
+from typing import Any, BinaryIO, ClassVar, Literal, TypeVar
 
 from . import _diff, _io
 from ._validation import (
@@ -62,6 +63,7 @@ class Song(ABC):
     GLOBAL_EFFECT_CODES: frozenset[str] = frozenset()
     MAX_INSTRUMENTS: int = 256
     IMMUTABLE_SHARED_TRACK_ZERO: bool = False
+    _EFFECT_DECODER: ClassVar[staticmethod[[Effect], EffectInfo] | None] = None
 
     def __init__(
         self,
@@ -822,6 +824,54 @@ class Song(ABC):
                 sub.orders.set(o, ch, remap_ch[sub.orders.get(o, ch)])
         return mapping
 
+    def _remap_track_instruments(self, remap_fn: Callable[[int], int | None]) -> None:
+        """Apply ``remap_fn`` to every non-``None`` instrument index across all unique tracks."""
+        seen_tracks: set[int] = set()
+        for sub in self.subsongs:
+            for _, _, track in sub.iter_unique_tracks():
+                if id(track) in seen_tracks:
+                    continue
+                seen_tracks.add(id(track))
+                for r, cell in list(track.iter_nonempty()):
+                    if cell.instrument is not None:
+                        new_ins = remap_fn(cell.instrument)
+                        if new_ins != cell.instrument:
+                            updated = cell.copy()
+                            updated.instrument = new_ins
+                            track.set_cell(r, updated)
+
+    def _compact_whole_pattern_tracks(
+        self,
+        sub: Subsong,
+        *,
+        skip_orders: Container[int] = frozenset(),
+    ) -> tuple[dict[int, int], dict[tuple[int | None, int], int]]:
+        """Compact whole-pattern track banks referenced by ``sub.orders`` (skipping jump orders)."""
+        used_pats: set[int] = set()
+        for o in range(sub.n_orders):
+            if o in skip_orders:
+                continue
+            for ch in range(sub.n_channels):
+                used_pats.add(sub.orders.get(o, ch))
+        pat_remap = {old: new for new, old in enumerate(sorted(used_pats))}
+        mapping: dict[tuple[int | None, int], int] = {}
+        for ch in range(sub.n_channels):
+            old_bank = sub.tracks[ch]
+            new_bank: dict[int, Track] = {}
+            for old_p, new_p in pat_remap.items():
+                if old_p in old_bank:
+                    new_bank[new_p] = old_bank[old_p]
+                mapping[(ch, old_p)] = new_p
+            sub.tracks[ch] = new_bank
+        for o in range(sub.n_orders):
+            if o in skip_orders:
+                for ch in range(sub.n_channels):
+                    sub.orders.set(o, ch, 0)
+            else:
+                for ch in range(sub.n_channels):
+                    sub.orders.set(o, ch, pat_remap[sub.orders.get(o, ch)])
+        return pat_remap, mapping
+
     def remove_unused_instruments(self) -> dict[int, int]:
         """Remove instruments unreferenced across all subsongs, renumbering cells accordingly."""
         used: set[int] = set()
@@ -831,19 +881,7 @@ class Song(ABC):
         kept_indices = [i for i in range(old_count) if i in used]
         remap = {old: new for new, old in enumerate(kept_indices)}
         self.instruments = [self.instruments[i] for i in kept_indices]
-
-        seen_tracks: set[int] = set()
-        for sub in self.subsongs:
-            for _, _, track in sub.iter_unique_tracks():
-                if id(track) in seen_tracks:
-                    continue
-                seen_tracks.add(id(track))
-                for r, cell in list(track.iter_nonempty()):
-                    if cell.instrument is not None and cell.instrument < old_count:
-                        new_ins = remap.get(cell.instrument)
-                        updated = cell.copy()
-                        updated.instrument = new_ins
-                        track.set_cell(r, updated)
+        self._remap_track_instruments(lambda ins: remap.get(ins) if ins < old_count else ins)
         return remap
 
     # ------------------------------------------------------------------
@@ -855,6 +893,9 @@ class Song(ABC):
         fx = self._coerce_effect(effect)
         if fx is None:
             raise ValueError("Cannot decode an empty effect.")
+        decoder = type(self)._EFFECT_DECODER
+        if decoder is not None:
+            return decoder(fx)
         return EffectInfo(
             raw=fx.raw(),
             code=fx.code,
@@ -919,6 +960,50 @@ class Song(ABC):
 
         return sorted(seen) if order == "sorted" else seen
 
+    @staticmethod
+    def _collect_row_effects(
+        sub: Subsong,
+        order_idx: int,
+        row: int,
+        *,
+        skip_codes: AbstractSet[str] = frozenset(),
+    ) -> list[Effect]:
+        """Collect all non-``None`` effects across channels at ``(order_idx, row)``."""
+        fxs: list[Effect] = []
+        for ch in range(sub.n_channels):
+            tr = sub.get_track_at(order_idx, ch)
+            if tr is None or row >= tr.n_rows:
+                continue
+            for fx in tr.peek_cell(row).effects:
+                if fx is not None and (not skip_codes or fx.code not in skip_codes):
+                    fxs.append(fx)
+        return fxs
+
+    @staticmethod
+    def _snapshot_row_cells(sub: Subsong, order_idx: int, row: int) -> tuple[CellView, ...]:
+        """Build an immutable tuple of :class:`CellView` snapshots across all channels at ``(order_idx, row)``."""
+        row_cells: list[CellView] = []
+        for ch in range(sub.n_channels):
+            tid = sub.orders.get(order_idx, ch)
+            tr = sub.get_track(ch, tid)
+            if tr is None or row >= tr.n_rows:
+                row_cells.append(CellView(order_idx, row, ch, tid, "", None, None, ()))
+            else:
+                cell = tr.peek_cell(row)
+                row_cells.append(
+                    CellView(
+                        order_idx,
+                        row,
+                        ch,
+                        tid,
+                        cell.note,
+                        cell.instrument,
+                        cell.volume,
+                        cell.effects,
+                    )
+                )
+        return tuple(row_cells)
+
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         """Build a :class:`TimingSetup` for ``subsong_idx`` (override in format subclasses)."""
         sub = self.subsongs[subsong_idx]
@@ -952,29 +1037,7 @@ class Song(ABC):
         want_cells = validate_bool(include_cells, name="include_cells")
         setup = self._timing_setup(idx)
         for played in simulate(setup, max_steps=max_steps):
-            cells: tuple[CellView, ...] = ()
-            if want_cells:
-                row_cells: list[CellView] = []
-                for ch in range(sub.n_channels):
-                    tid = sub.orders.get(played.order_idx, ch)
-                    tr = sub.get_track(ch, tid)
-                    if tr is None or played.row >= tr.n_rows:
-                        row_cells.append(CellView(played.order_idx, played.row, ch, tid, "", None, None, ()))
-                    else:
-                        cell = tr.peek_cell(played.row)
-                        row_cells.append(
-                            CellView(
-                                played.order_idx,
-                                played.row,
-                                ch,
-                                tid,
-                                cell.note,
-                                cell.instrument,
-                                cell.volume,
-                                cell.effects,
-                            )
-                        )
-                cells = tuple(row_cells)
+            cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if want_cells else ()
             yield PlaybackRowView(
                 visit_idx=played.visit_idx,
                 subsong_idx=idx,

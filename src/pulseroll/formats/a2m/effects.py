@@ -5,6 +5,16 @@ from __future__ import annotations
 from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 
+__all__ = [
+    "A2M_EFFECT_NAMES",
+    "A2M_FX_DIGITS",
+    "A2M_GLOBAL_EFFECTS",
+    "a2m_effect_code_from_int",
+    "a2m_effect_int_from_code",
+    "decode_a2m_effect",
+    "validate_a2m_effect",
+]
+
 # Exact 48-character AdLib Tracker II effect digit table (indices 0..47)
 A2M_FX_DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ&%!@=#$~^`><"
 

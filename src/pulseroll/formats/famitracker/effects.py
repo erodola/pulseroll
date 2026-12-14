@@ -15,55 +15,55 @@ __all__ = [
     "extract_ftm_timing_events",
 ]
 
-# Binary effect_t ID (1..44) -> 1-character tracker command code.
+# Binary FTM pattern effect ID (1..44) -> 1-character tracker command code.
 FTM_EFFECT_ID_TO_CODE: dict[int, str] = {
-    1: "F",   # EF_SPEED (speed / tempo)
-    2: "B",   # EF_JUMP (jump to frame)
-    3: "D",   # EF_SKIP (skip to next frame)
-    4: "C",   # EF_HALT (halt)
-    5: "E",   # EF_VOLUME (legacy set volume)
-    6: "3",   # EF_PORTAMENTO (automatic portamento)
-    # 7 (EF_PORTAOFF) is preserved as raw "#07" on modern blocks and migrated to 300 on PATTERNS < v3
-    8: "H",   # EF_SWEEPUP (2A03 hardware sweep up)
-    9: "I",   # EF_SWEEPDOWN (2A03 hardware sweep down)
-    10: "0",  # EF_ARPEGGIO
-    11: "4",  # EF_VIBRATO
-    12: "7",  # EF_TREMOLO
-    13: "P",  # EF_PITCH (fine pitch)
-    14: "G",  # EF_DELAY (note delay)
-    15: "Z",  # EF_DAC (2A03 DPCM delta counter)
-    16: "1",  # EF_PORTA_UP
-    17: "2",  # EF_PORTA_DOWN
-    18: "V",  # EF_DUTY_CYCLE (duty / noise mode / VRC7 patch)
-    19: "Y",  # EF_SAMPLE_OFFSET (DPCM sample offset)
-    20: "Q",  # EF_SLIDE_UP
-    21: "R",  # EF_SLIDE_DOWN
-    22: "A",  # EF_VOLUME_SLIDE
-    23: "S",  # EF_NOTE_CUT (delayed note cut)
-    24: "X",  # EF_RETRIGGER (DPCM retrigger)
-    25: "M",  # EF_DELAYED_VOLUME (0CC/Dn)
-    26: "H",  # EF_FDS_MOD_DEPTH
-    27: "I",  # EF_FDS_MOD_SPEED_HI
-    28: "J",  # EF_FDS_MOD_SPEED_LO
-    29: "W",  # EF_DPCM_PITCH
-    30: "H",  # EF_SUNSOFT_ENV_TYPE
-    31: "I",  # EF_SUNSOFT_ENV_HI
-    32: "J",  # EF_SUNSOFT_ENV_LO
-    33: "W",  # EF_SUNSOFT_NOISE
-    34: "H",  # EF_VRC7_PORT
-    35: "I",  # EF_VRC7_WRITE
-    36: "L",  # EF_NOTE_RELEASE (0CC/Dn)
-    37: "O",  # EF_GROOVE (0CC/Dn)
-    38: "T",  # EF_TRANSPOSE (0CC/Dn)
-    39: "Z",  # EF_N163_WAVE_BUFFER
-    40: "E",  # EF_FDS_VOLUME
-    41: "Z",  # EF_FDS_MOD_BIAS
-    42: "=",  # EF_PHASE_RESET (Dn)
-    43: "K",  # EF_HARMONIC (Dn)
-    44: "N",  # EF_TARGET_VOLUME_SLIDE (Dn)
+    1: "F",   # speed / tempo
+    2: "B",   # jump to frame
+    3: "D",   # skip to next frame
+    4: "C",   # halt
+    5: "E",   # legacy set volume
+    6: "3",   # automatic portamento
+    # 7 (legacy portamento off) is preserved as raw "#07" on modern blocks and migrated to 300 on PATTERNS < v3
+    8: "H",   # 2A03 hardware sweep up
+    9: "I",   # 2A03 hardware sweep down
+    10: "0",  # arpeggio
+    11: "4",  # vibrato
+    12: "7",  # tremolo
+    13: "P",  # fine pitch
+    14: "G",  # note delay
+    15: "Z",  # 2A03 DPCM delta counter
+    16: "1",  # portamento up
+    17: "2",  # portamento down
+    18: "V",  # duty cycle / noise mode / VRC7 patch
+    19: "Y",  # DPCM sample offset
+    20: "Q",  # note slide up
+    21: "R",  # note slide down
+    22: "A",  # volume slide
+    23: "S",  # delayed note cut
+    24: "X",  # DPCM retrigger
+    25: "M",  # delayed channel volume (0CC/Dn)
+    26: "H",  # FDS modulation depth
+    27: "I",  # FDS modulation speed high
+    28: "J",  # FDS modulation speed low
+    29: "W",  # DPCM pitch
+    30: "H",  # Sunsoft 5B envelope type
+    31: "I",  # Sunsoft 5B envelope period high
+    32: "J",  # Sunsoft 5B envelope period low
+    33: "W",  # Sunsoft 5B noise pitch
+    34: "H",  # VRC7 custom register port
+    35: "I",  # VRC7 custom register write
+    36: "L",  # delayed note release (0CC/Dn)
+    37: "O",  # groove selection (0CC/Dn)
+    38: "T",  # delayed transpose (0CC/Dn)
+    39: "Z",  # N163 wave buffer offset
+    40: "E",  # FDS volume envelope
+    41: "Z",  # FDS modulation bias
+    42: "=",  # phase reset (Dn)
+    43: "K",  # harmonic (Dn)
+    44: "N",  # target volume slide (Dn)
 }
 
-# Canonical 1-char effect code -> default (2A03) binary effect_t ID.
+# Canonical 1-char effect code -> default (2A03) binary pattern effect ID.
 FTM_EFFECT_CODE_TO_ID: dict[str, int] = {
     "F": 1,
     "B": 2,
@@ -101,7 +101,7 @@ FTM_EFFECT_CODE_TO_ID: dict[str, int] = {
 
 
 def effect_code_to_id(code: str, *, channel_id: int = 0) -> int | None:
-    """Resolve a 1-char FTM effect code (or raw ``#XX`` token) to its binary ``effect_t`` ID."""
+    """Resolve a 1-char FTM effect code (or raw ``#XX`` token) to its binary pattern effect ID."""
     if len(code) == 3 and code[0] == "#" and all(c in "0123456789ABCDEF" for c in code[1:]):
         raw_id = int(code[1:], 16)
         return raw_id if 1 <= raw_id <= 255 else None
@@ -240,7 +240,7 @@ def extract_ftm_timing_events(
             if 1 <= val < speed_split_point:
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=-1))
             elif val >= speed_split_point:
-                # In FamiTracker (CSoundGen::SetupSpeed), tempo > 0 sets tick_hz = 0.4 * tempo
+                # In the FTM timing model, tempo > 0 sets tick_hz = 0.4 * tempo
                 # (2.5 * speed / tempo seconds per row) independently of custom engine_speed.
                 events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=0.4 * val))
         elif code == "O":

@@ -18,6 +18,16 @@ import struct
 
 from ...errors import FormatError, TruncatedDataError
 
+__all__ = [
+    "compress_lzh",
+    "decompress_aplib",
+    "decompress_lzh",
+    "decompress_lzss",
+    "decompress_lzw",
+    "decompress_sixpack",
+    "decompress_unpacked",
+]
+
 # ---------------------------------------------------------------------------
 # Unpacked (v4, v8)
 # ---------------------------------------------------------------------------
@@ -425,7 +435,7 @@ def decompress_aplib(data: bytes, max_output: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# LZH (v12, v13, v14) - AdLib Tracker II tweaked Okumura LZH
+# LZH (v12, v13, v14) - LZSS + canonical Huffman (8 KiB / 16 KiB window)
 # ---------------------------------------------------------------------------
 
 _LZH_MAX_MATCH = 256
@@ -808,7 +818,7 @@ def _build_canonical_huffman(freqs: list[int], max_bits: int = 16) -> tuple[int,
             stack.append((left_c[node], depth + 1))
             stack.append((right_c[node], depth + 1))
 
-    # Kraft inequality repair (matching Okumura / AdT2pack MakeLen)
+    # Enforce the Kraft inequality for length-limited canonical Huffman codes
     kraft = 0
     for d in range(1, max_bits + 1):
         kraft += len_count[d] << (max_bits - d)
@@ -846,12 +856,12 @@ def compress_lzh(data: bytes) -> bytes:
     """Compress ``data`` into AdLib Tracker II LZH format (``ultra=0``, 8 KiB dictionary)."""
     n = len(data)
     out = bytearray()
-    out.append(0)  # ultra=0 (8 KiB dictionary, compatible with both AT2 and AdPlug)
+    out.append(0)  # compression mode 0 (standard 8 KiB sliding-window dictionary)
     out.extend(struct.pack("<I", n))
     if n == 0:
         return bytes(out)
 
-    # Bit writer (MSB-first, matching AdT2pack PutBits)
+    # MSB-first bit writer for the A2M LZH bitstream
     bit_acc = 0
     bit_len = 0
 
@@ -931,7 +941,7 @@ def compress_lzh(data: bytes) -> bytes:
                 put_bits(_LZH_TBIT, 0)
                 put_bits(_LZH_TBIT, t_root)
 
-            # WriteCharLen
+            # Emit RLE-encoded character/length Huffman bit-length table
             put_bits(_LZH_CBIT, cnt)
             i = 0
             while i < cnt:

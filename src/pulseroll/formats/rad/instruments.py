@@ -8,6 +8,38 @@ from ..._validation import validate_bool, validate_int
 from ...effects import Effect
 from ...types import Cell
 
+__all__ = [
+    "RADInstrument",
+    "RADOPLOperator",
+    "RADRiff",
+    "RAD_ALG_2OP_ADD",
+    "RAD_ALG_2OP_FM",
+    "RAD_ALG_4OP_ADD_ADD",
+    "RAD_ALG_4OP_ADD_FM",
+    "RAD_ALG_4OP_ALL_ADD",
+    "RAD_ALG_4OP_FM_ADD",
+    "RAD_ALG_4OP_FM_FM",
+    "RAD_ALG_MIDI",
+    "RAD_CHANNEL_NAMES",
+    "RAD_DEFAULT_HZ",
+    "RAD_DEFAULT_SPEED",
+    "RAD_MAGIC",
+    "RAD_MAX_BPM",
+    "RAD_MAX_INSTRUMENTS",
+    "RAD_MAX_INSTRUMENTS_V1",
+    "RAD_MAX_ORDERS",
+    "RAD_MAX_PATTERNS",
+    "RAD_MAX_PATTERNS_V1",
+    "RAD_MAX_RIFF_TRACKS",
+    "RAD_MIN_BPM",
+    "RAD_N_CHANNELS",
+    "RAD_PATTERN_ROWS",
+    "RAD_SLOW_TIMER_HZ",
+    "RAD_VERSION_10",
+    "RAD_VERSION_21",
+    "validate_rad_effect",
+]
+
 RAD_MAGIC = b"RAD by REALiTY!!"
 RAD_VERSION_10 = 0x10
 RAD_VERSION_21 = 0x21
@@ -246,19 +278,12 @@ class RADInstrument:
 
 def validate_rad_effect(effect: Effect) -> tuple[int, int]:
     """Validate and convert an :class:`Effect` into RAD ``(cmd_int, param)`` bytes."""
+    from .effects import rad_effect_int_from_code
+
     if not isinstance(effect.code, str):
         raise TypeError(f"Expected str for effect.code, got {type(effect.code).__name__}.")
-    code = effect.code.upper()
-    if len(code) != 1:
-        raise ValueError(f"RAD effect code must be 1 character ('1'..'9' or 'A'..'V'), got {effect.code!r}.")
-    ch = code[0]
-    if "1" <= ch <= "9":
-        cmd = ord(ch) - ord("0")
-    elif "A" <= ch <= "V":
-        cmd = ord(ch) - 55
-    else:
-        raise ValueError(f"Unsupported RAD effect code {effect.code!r} (expected '1'..'9' or 'A'..'V').")
+    cmd = rad_effect_int_from_code(effect.code)
     if effect.param is None:
-        raise ValueError(f"RAD effect {code!r} requires a decimal parameter (0..99).")
+        raise ValueError(f"RAD effect {effect.code.upper()!r} requires a decimal parameter (0..99).")
     param = validate_int(effect.param, min_value=0, max_value=99, name="effect.param")
     return cmd, param

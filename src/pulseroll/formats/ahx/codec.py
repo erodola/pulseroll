@@ -6,7 +6,14 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
-from ..._validation import note_to_semitone, parse_note, semitone_to_note
+from ..._validation import (
+    HEX_DIGITS_UPPER,
+    note_to_semitone,
+    parse_note,
+    semitone_to_note,
+    validate_format_bool,
+    validate_format_int,
+)
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError
 from ...probe import ProbeResult
@@ -470,21 +477,17 @@ def load_ahx_or_hvl(song: AHXSong | HVLSong, data: bytes, *, expect_hvl: bool) -
 
 
 def _encode_hex_fx(code: str) -> int:
-    if len(code) != 1 or code not in "0123456789ABCDEF":
+    if len(code) != 1 or code not in HEX_DIGITS_UPPER:
         raise FormatError(f"Invalid AHX/HVL effect code {code!r}; expected single hex digit '0'..'F'.")
     return int(code, 16)
 
 
 def _check_ahx_int(val: object, lo: int, hi: int, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
-        raise FormatError(f"AHX/HVL {name} must be an int in {lo}..{hi}, got {val!r}.")
-    return val
+    return validate_format_int(val, min_value=lo, max_value=hi, name=f"AHX/HVL {name}")
 
 
 def _check_ahx_bool(val: object, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise FormatError(f"AHX/HVL {name} must be bool, got {type(val).__name__}.")
-    return val
+    return validate_format_bool(val, name=f"AHX/HVL {name}")
 
 
 def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
@@ -630,11 +633,12 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
         track_obj = pool.get(tid)
         for row in range(trkl):
             cell = track_obj.peek_cell(row) if (track_obj is not None and row < track_obj.n_rows) else Cell()
-            if cell.instrument is not None and (
-                isinstance(cell.instrument, bool) or not (0 <= cell.instrument <= max_cell_inst)
-            ):
-                raise FormatError(
-                    f"Cell instrument {cell.instrument!r} out of range 0..{max_cell_inst} for {'HVL' if is_hvl else 'AHX'}."
+            if cell.instrument is not None:
+                validate_format_int(
+                    cell.instrument,
+                    min_value=0,
+                    max_value=max_cell_inst,
+                    name=f"Cell instrument ({'HVL' if is_hvl else 'AHX'})",
                 )
             if is_hvl:
                 fx0 = cell.get_effect(0)
@@ -709,22 +713,19 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
                 w.write_u8(entry.fx0_param & 0xFF)
                 w.write_u8(entry.fx1_param & 0xFF)
 
-    # Patch big-endian 16-bit string table offset
+    # Patch big-endian 16-bit string table offset and append NUL-terminated strings
     str_offset = w.tell()
     if str_offset > 0xFFFF:
         raise FormatError(f"AHX/HVL string table offset {str_offset} exceeds 16-bit format limit (65535).")
-    raw_buf = bytearray(w.to_bytes())
-    struct.pack_into(">H", raw_buf, name_ptr_pos, str_offset)
+    w.patch_u16be(name_ptr_pos, str_offset)
 
-    tw = BinaryWriter()
     try:
-        tw.write_cstr(song.title, encoding="latin-1", what="Title")
+        w.write_cstr(song.title, encoding="latin-1", what="Title")
         for inst in song.instruments:
-            tw.write_cstr(inst.name, encoding="latin-1", what="Instrument name")
-    except ValueError as exc:
+            w.write_cstr(inst.name, encoding="latin-1", what="Instrument name")
+    except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
-    raw_buf.extend(tw.to_bytes())
-    return bytes(raw_buf)
+    return w.to_bytes()
 
 
 def serialize_ahx(song: AHXSong | HVLSong) -> bytes:

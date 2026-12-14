@@ -4,6 +4,21 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-14
+
+Behavior-neutral architecture, code-reuse, error-handling coherence, and independent-specification spirit audit across all 10 supported formats (`#75`, `#76`).
+
+### Changed
+- **Independent-specification voice & reference audit (`#76`)**:
+  - Removed all third-party player/tracker source filenames, C/C++/Pascal internal symbol names, and `"matching X"` / `"ported from"` phrasing across all 63 files in `src/pulseroll/`, `docs/`, and test comments; rewrote every rule directly in independent format-specification terms.
+  - Consolidated empirical black-box interoperability verification notes into a single `Verification & Compatibility` section in `README.md`.
+- **Architecture, code-reuse & cross-format coherence (`#75`)**:
+  - Added shared save-time validation helpers (`validate_format_int`, `validate_format_optional_int`, `validate_format_bool`, `validate_format_float`) and shared `HEX_DIGITS_UPPER` / `HEX_DIGITS` / `I32_MIN` / `I32_MAX` constants in `pulseroll._validation`.
+  - Added `BinaryWriter.patch_u16be()`, `peek_magic_prefix()`, and `decompress_if_zlib()` in `pulseroll._binary`, hardened `BinaryWriter.write_f64le()` against raw `OverflowError`, adopted `patch_u16be()` in AHX/HVL, `read_fixed_str()`/`write_fixed_str()` in GoatTracker 2, and shared zlib container helpers in Furnace and DefleMask.
+  - Consolidated repeated `Song` and timing boilerplate (`_EFFECT_DECODER`, `_remap_track_instruments()`, `_compact_whole_pattern_tracks()`, `_collect_row_effects()`, `_snapshot_row_cells()`, `validate_playback_options()`, and `check_step_limit()`) and extracted `_load_song_assets_and_patterns()` in Furnace and `_write_btm_section()` in BambooTracker.
+  - Tightened remaining save-time exception leaks (lone-surrogate UTF-8 and mutated non-int fields in DMF, VT2, Furnace, FamiTracker, and AHX/HVL) so malformed state raises `FormatError` consistently.
+  - Standardized explicit `__all__` declarations across all format submodules (`a2m`, `bambootracker`, `goattracker`, `rad`) and removed two unused internal helpers.
+
 ## [0.9.4] - 2026-12-14
 
 Wave 3 audit hardening release for AdLib Tracker II (`.a2m`) and Sphinx API documentation, timing docs, and golden fixtures (`#71`, `#72`).

@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from ...effects import Effect, EffectInfo
 
+__all__ = [
+    "GOATTRACKER_EFFECT_NAMES",
+    "decode_goattracker_effect",
+]
+
 GOATTRACKER_EFFECT_NAMES: dict[str, str] = {
     "0": "No Effect",
     "1": "Portamento Up",

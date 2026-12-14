@@ -83,7 +83,7 @@ def extract_ahx_timing_events(
         elif code == "B":
             target = pos_jump_hi * 100 + _bcd(val)
             pattern_break_triggered = True
-            # Later Bxx replaces earlier jump target while preserving any earlier Dyy row target (ht_PosJumpNote).
+            # Later Bxx replaces earlier jump target while preserving any earlier Dyy row target.
             events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
             if target <= current_order:
                 events.append(TimingEvent(EventKind.HALT))

@@ -8,6 +8,8 @@ import sys
 import warnings
 from typing import TYPE_CHECKING
 
+from .errors import FormatError
+
 if TYPE_CHECKING:
     from types import FrameType
 
@@ -16,6 +18,10 @@ __all__: list[str] = []
 NOTE_NAMES: tuple[str, ...] = ("C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-")
 _NOTE_TO_SEMITONE: dict[str, int] = {name: idx for idx, name in enumerate(NOTE_NAMES)}
 SPECIAL_NOTES: frozenset[str] = frozenset({"off", "cut", "release", "macro_release"})
+HEX_DIGITS_UPPER: frozenset[str] = frozenset("0123456789ABCDEF")
+HEX_DIGITS: frozenset[str] = frozenset("0123456789ABCDEFabcdef")
+I32_MIN: int = -(1 << 31)
+I32_MAX: int = (1 << 31) - 1
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -90,6 +96,65 @@ def validate_bool(value: object, *, name: str = "value") -> bool:
     if not isinstance(value, bool):
         raise TypeError(f"Expected bool for {name}, got {type(value).__name__}.")
     return value
+
+
+def validate_format_int(
+    value: object,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    name: str = "value",
+) -> int:
+    """Save-time wrapper around :func:`validate_int` converting type/range errors to :class:`FormatError`."""
+    try:
+        return validate_int(value, min_value=min_value, max_value=max_value, name=name)
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
+
+
+def validate_format_optional_int(
+    value: object,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    name: str = "value",
+) -> int | None:
+    """Save-time wrapper around :func:`validate_optional_int` converting errors to :class:`FormatError`."""
+    try:
+        return validate_optional_int(value, min_value=min_value, max_value=max_value, name=name)
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
+
+
+def validate_format_bool(value: object, *, name: str = "value") -> bool:
+    """Save-time wrapper around :func:`validate_bool` converting type errors to :class:`FormatError`."""
+    try:
+        return validate_bool(value, name=name)
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
+
+
+def validate_format_float(
+    value: object,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    allow_nan: bool = False,
+    allow_inf: bool = False,
+    name: str = "value",
+) -> float:
+    """Save-time wrapper around :func:`validate_float` converting type/range errors to :class:`FormatError`."""
+    try:
+        return validate_float(
+            value,
+            min_value=min_value,
+            max_value=max_value,
+            allow_nan=allow_nan,
+            allow_inf=allow_inf,
+            name=name,
+        )
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
 
 
 def encode_text_once(

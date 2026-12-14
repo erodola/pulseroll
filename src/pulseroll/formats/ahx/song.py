@@ -135,19 +135,12 @@ class _AHXBaseSong(Song):
         last_order = [-1]
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            # In HivelyTracker replay.c (lines 1910-1927), natural end-of-track order advance
-            # goes through the ht_PatternBreak block and resets ht_PosJump = 0.
+            # Natural end-of-track order advance resets the pending 0xx position-jump
+            # hundreds digit to 0.
             if order_idx != last_order[0]:
                 pos_jump_hi_state[0] = 0
                 last_order[0] = order_idx
-            fxs: list[Effect] = []
-            for ch in range(sub.n_channels):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                for fx in tr.peek_cell(row).effects:
-                    if fx is not None:
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row)
             if not fxs:
                 return []
             return extract_ahx_timing_events(

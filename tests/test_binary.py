@@ -344,3 +344,71 @@ def test_audit_regressions_binary_and_validation() -> None:
     # parse_note rejects Unicode superscript and non-ASCII digits without crashing
     assert _validation.parse_note("C-²") is None
     assert _validation.parse_note("C-٠") is None
+
+
+def test_v095_shared_helpers_and_save_error_coherence() -> None:
+    import zlib
+
+    from pulseroll import AHXSong, DMFSong, FTMSong, FurnaceSong, VT2Song
+    from pulseroll.types import Cell
+
+    # 1. BinaryWriter.patch_u16be and write_f64le overflow handling
+    w = _binary.BinaryWriter()
+    w.write_u16be(0)
+    w.write_bytes(b"OK")
+    w.patch_u16be(0, 0x1234)
+    assert w.to_bytes() == b"\x12\x34OK"
+    with pytest.raises(ValueError, match="IEEE-754"):
+        w.write_f64le(10**400)
+
+    # 2. peek_magic_prefix and decompress_if_zlib
+    raw = b"MAGIC!" + b"payload"
+    comp = zlib.compress(raw)
+    assert _binary.peek_magic_prefix(raw, b"MAGIC!") == (raw, False)
+    assert _binary.peek_magic_prefix(comp, b"MAGIC!") == (raw, True)
+    assert _binary.peek_magic_prefix(b"NOPE", b"MAGIC!") is None
+    assert _binary.decompress_if_zlib(raw, magic=b"MAGIC!") == (raw, False)
+    assert _binary.decompress_if_zlib(comp, magic=b"MAGIC!") == (raw, True)
+
+    # 3. validate_format_* wrappers convert TypeError/ValueError into FormatError
+    with pytest.raises(FormatError):
+        _validation.validate_format_int(True, min_value=0, max_value=10, name="x")
+    with pytest.raises(FormatError):
+        _validation.validate_format_bool(1, name="flag")
+    with pytest.raises(FormatError):
+        _validation.validate_format_float(float("nan"), name="hz")
+
+    # 4. Save-time UTF-8 lone-surrogate & mutated non-int field parity -> FormatError
+    dmf = DMFSong()
+    dmf.title = "\ud800"
+    with pytest.raises(FormatError):
+        dmf.to_bytes()
+
+    vt2 = VT2Song()
+    vt2.title = "\ud800"
+    with pytest.raises(FormatError):
+        vt2.to_bytes()
+
+    fur = FurnaceSong()
+    fur.subsong.virtual_tempo_num = "bad"  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        fur.to_bytes()
+
+    ahx = AHXSong()
+    ahx.orders.set(0, 0, 1)
+    ahx.set_note(0, 0, 0, "C-3")
+    bad_ahx_cell = Cell(note="C-3")
+    bad_ahx_cell.instrument = "bad"  # type: ignore[assignment]
+    ahx.track_pool[1].set_cell(0, bad_ahx_cell)
+    with pytest.raises(FormatError):
+        ahx.to_bytes()
+
+    ftm = FTMSong()
+    ftm.set_note(0, 0, 0, "C-4")
+    tr0 = ftm.subsong.get_track(0, 0)
+    assert tr0 is not None
+    bad_ftm_cell = Cell(note="C-4")
+    bad_ftm_cell.volume = "bad"  # type: ignore[assignment]
+    tr0.set_cell(0, bad_ftm_cell)
+    with pytest.raises(FormatError):
+        ftm.to_bytes()
