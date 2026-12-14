@@ -19,7 +19,6 @@ NOTE_NAMES: tuple[str, ...] = ("C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "
 _NOTE_TO_SEMITONE: dict[str, int] = {name: idx for idx, name in enumerate(NOTE_NAMES)}
 SPECIAL_NOTES: frozenset[str] = frozenset({"off", "cut", "release", "macro_release"})
 HEX_DIGITS_UPPER: frozenset[str] = frozenset("0123456789ABCDEF")
-HEX_DIGITS: frozenset[str] = frozenset("0123456789ABCDEFabcdef")
 I32_MIN: int = -(1 << 31)
 I32_MAX: int = (1 << 31) - 1
 
@@ -108,20 +107,6 @@ def validate_format_int(
     """Save-time wrapper around :func:`validate_int` converting type/range errors to :class:`FormatError`."""
     try:
         return validate_int(value, min_value=min_value, max_value=max_value, name=name)
-    except (TypeError, ValueError) as exc:
-        raise FormatError(str(exc)) from exc
-
-
-def validate_format_optional_int(
-    value: object,
-    *,
-    min_value: int | None = None,
-    max_value: int | None = None,
-    name: str = "value",
-) -> int | None:
-    """Save-time wrapper around :func:`validate_optional_int` converting errors to :class:`FormatError`."""
-    try:
-        return validate_optional_int(value, min_value=min_value, max_value=max_value, name=name)
     except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
 

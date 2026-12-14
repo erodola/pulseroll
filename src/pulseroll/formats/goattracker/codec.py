@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
-from ..._validation import note_to_semitone, semitone_to_note, validate_int
+from ..._validation import HEX_DIGITS_UPPER, note_to_semitone, semitone_to_note, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -673,8 +673,12 @@ class _GoatOrderMatrix(OrderMatrix):
     def _ensure_step(self, ch: int, target_idx: int) -> None:
         assert self._channel_orders is not None
         ol = self._channel_orders[ch]
-        for k in range(len(ol.steps), target_idx + 1):
-            ol.steps.append(GoatOrderStep(pattern=self._rows[k][ch], repeat=1, transpose=None))
+        if target_idx >= len(ol.steps):
+            was_halt = ol.loop_step >= len(ol.steps)
+            for k in range(len(ol.steps), target_idx + 1):
+                ol.steps.append(GoatOrderStep(pattern=self._rows[k][ch], repeat=1, transpose=None))
+            if was_halt:
+                ol.loop_step = len(ol.steps)
 
     def _sync_channel_transposes(self, ch: int) -> None:
         assert self._channel_orders is not None and self._transposes is not None
@@ -718,10 +722,13 @@ class _GoatOrderMatrix(OrderMatrix):
         if self._channel_orders is not None:
             for ch in range(self._n_channels):
                 ol = self._channel_orders[ch]
+                was_halt = ol.loop_step >= len(ol.steps)
                 for k in range(len(ol.steps), prev_len):
                     ol.steps.append(GoatOrderStep(pattern=self._rows[k][ch], repeat=1, transpose=None))
                 tr_val = None if transposes is None else int(transposes[ch])
                 ol.steps.append(GoatOrderStep(pattern=self._rows[new_idx][ch], repeat=1, transpose=tr_val))
+                if was_halt:
+                    ol.loop_step = len(ol.steps)
                 self._sync_channel_transposes(ch)
         return new_idx
 
@@ -761,14 +768,19 @@ class _GoatOrderMatrix(OrderMatrix):
                 ol = self._channel_orders[ch]
                 if order_idx < len(ol.steps):
                     was_halt = ol.loop_step >= len(ol.steps)
+                    orig_loop = ol.loop_step
                     ol.steps.pop(order_idx)
                     if was_halt:
                         ol.loop_step = len(ol.steps)
-                    elif ol.loop_step > order_idx:
-                        ol.loop_step -= 1
+                        ol.loop_prefix_skip = 0
+                    elif orig_loop > order_idx:
+                        ol.loop_step = orig_loop - 1
+                    elif orig_loop == order_idx:
+                        ol.loop_step = min(orig_loop, len(ol.steps))
+                        ol.loop_prefix_skip = 0
                     elif ol.loop_step >= len(ol.steps):
                         ol.loop_step = len(ol.steps)
-                    ol.loop_prefix_skip = 0
+                        ol.loop_prefix_skip = 0
                 self._sync_channel_transposes(ch)
 
 
@@ -1078,7 +1090,7 @@ def serialize_goattracker(song: GoatTrackerSong) -> bytes:
                 fx = non_none[0]
                 if not isinstance(fx, Effect):
                     raise FormatError(f"Expected Effect at pattern {pid} row {r_idx}, got {type(fx).__name__}.")
-                if len(fx.code) != 1 or fx.code.upper() not in "0123456789ABCDEF":
+                if len(fx.code) != 1 or fx.code.upper() not in HEX_DIGITS_UPPER:
                     raise FormatError(f"Invalid GoatTracker 2 effect code {fx.code!r} at pattern {pid} row {r_idx}.")
                 cmd_b = int(fx.code, 16)
                 if fx.param is None:

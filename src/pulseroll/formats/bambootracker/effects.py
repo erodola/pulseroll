@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
+from ..._validation import HEX_DIGITS_UPPER
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -67,6 +69,7 @@ BTM_EFFECT_NAMES: dict[str, str] = {
 BTM_GLOBAL_EFFECTS: frozenset[str] = frozenset({"0B", "0C", "0D", "0F", "0O"})
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_btm_effect(effect: Effect) -> EffectInfo:
     """Decode a BambooTracker 2-character effect command and optional byte parameter."""
     code = effect.code.upper()
@@ -74,7 +77,7 @@ def decode_btm_effect(effect: Effect) -> EffectInfo:
     x = None if param is None else ((param >> 4) & 0x0F)
     y = None if param is None else (param & 0x0F)
 
-    if len(code) == 2 and code[0] == "M" and code[1] in "0123456789ABCDEF":
+    if len(code) == 2 and code[0] == "M" and code[1] in HEX_DIGITS_UPPER:
         name = "Volume Delay"
     elif code == "0F" and param is not None:
         name = "Set Speed" if param < 0x20 else "Set Tempo"

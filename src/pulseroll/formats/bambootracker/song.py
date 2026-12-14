@@ -208,6 +208,16 @@ class BambooTrackerSong(Song):
         )
         return len(self.subsongs) - 1
 
+    def remove_subsong(self, idx: int) -> None:
+        """Remove subsong ``idx`` and detach it from this song's highlight synchronization."""
+        if len(self.subsongs) <= 1:
+            raise ValueError("Cannot remove the last remaining subsong.")
+        target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
+        removed = self.subsongs[target]
+        super().remove_subsong(target)
+        if isinstance(removed, BTMSubsong):
+            removed._owner = None
+
     def remove_unused_instruments(self) -> dict[int, int]:
         """Remove unreferenced sparse :class:`BTMInstrument` slots (``0..127``) and renumber cells."""
         used: set[int] = set()

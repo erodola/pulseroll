@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
 from ..._validation import (
+    HEX_DIGITS_UPPER,
     I32_MAX,
     I32_MIN,
     encode_text_once,
@@ -394,7 +395,7 @@ def _encode_ftm_note(note: str) -> tuple[int, int]:
     if len(note) == 2 and note[0] == "^" and note[1] in ("1", "2", "3"):
         return 15, int(note[1])
     if len(note) == 3 and note[1:] == "-#":
-        if note[0].upper() not in "0123456789ABCDEF":
+        if note[0].upper() not in HEX_DIGITS_UPPER:
             raise FormatError(f"Cannot serialize invalid FTM noise note {note!r}.")
         period = int(note[0], 16)
         return (period % 12) + 1, period // 12

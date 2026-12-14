@@ -7,7 +7,7 @@ from typing import BinaryIO, Literal
 
 from ... import _io
 from ..._binary import RawBlock
-from ..._validation import validate_int, validate_note
+from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -28,7 +28,6 @@ from .instruments import FTMBookmark, FTMDPCMSample, FTMInstrument, FTMSequence
 
 __all__ = ["FTMSong", "FTMSubsong"]
 
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
 _VALID_FTM_EFFECT_CODES = frozenset(FTM_EFFECT_CODE_TO_ID)
 
 
@@ -200,7 +199,7 @@ class FTMSong(Song):
         if isinstance(note, str):
             if note == "^0":
                 return "echo"
-            if len(note) == 3 and note[1:] == "-#" and note[0].upper() in _HEX_DIGITS:
+            if len(note) == 3 and note[1:] == "-#" and note[0].upper() in HEX_DIGITS_UPPER:
                 return f"{note[0].upper()}-#"
         return validate_note(
             note,
@@ -240,7 +239,7 @@ class FTMSong(Song):
     def _coerce_effect(self, effect: object) -> Effect | None:
         if isinstance(effect, Effect) and len(effect.code) == 3 and effect.code[0] == "#":
             if (
-                all(ch in _HEX_DIGITS for ch in effect.code[1:])
+                all(ch in HEX_DIGITS_UPPER for ch in effect.code[1:])
                 and int(effect.code[1:], 16) >= 1
                 and effect.param is not None
             ):
@@ -248,7 +247,7 @@ class FTMSong(Song):
             raise ValueError(f"Invalid raw FamiTracker effect token {effect!r}.")
         if isinstance(effect, str):
             cleaned = effect.strip().upper()
-            if len(cleaned) == 5 and cleaned[0] == "#" and all(ch in _HEX_DIGITS for ch in cleaned[1:]):
+            if len(cleaned) == 5 and cleaned[0] == "#" and all(ch in HEX_DIGITS_UPPER for ch in cleaned[1:]):
                 raw_id = int(cleaned[1:3], 16)
                 if raw_id >= 1:
                     return Effect(cleaned[:3], int(cleaned[3:5], 16))

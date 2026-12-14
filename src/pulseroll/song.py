@@ -22,7 +22,7 @@ from ._validation import (
     validate_optional_int,
 )
 from .effects import Effect, EffectInfo, parse_effect_text
-from .timing import TimingEvent, TimingSetup, simulate
+from .timing import TimingEvent, TimingSetup, _validate_playback_options, simulate
 from .types import _EMPTY_CELL, Cell, OrderMatrix, Subsong, Track
 from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
 
@@ -394,7 +394,11 @@ class Song(ABC):
                     if new_fx is None:
                         continue
                     old_fx = existing_cell.get_effect(col_idx)
-                    if old_fx is not None and self._is_global_effect(old_fx) and old_fx.code != new_fx.code:
+                    if (
+                        old_fx is not None
+                        and self._is_global_effect(old_fx)
+                        and not self._same_global_effect_family(old_fx, new_fx)
+                    ):
                         raise ValueError(
                             f"Refusing to overwrite global effect {self._format_effect(old_fx)!r} with {self._format_effect(new_fx)!r}; "
                             "clear it explicitly or use set_effect(..., if_occupied='free_column'/'free_channel')."
@@ -1034,9 +1038,9 @@ class Song(ABC):
     ) -> Iterator[PlaybackRowView]:
         """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
         idx, sub = self._resolve_subsong(subsong)
-        want_cells = validate_bool(include_cells, name="include_cells")
+        want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         setup = self._timing_setup(idx)
-        for played in simulate(setup, max_steps=max_steps):
+        for played in simulate(setup, max_steps=steps_limit):
             cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if want_cells else ()
             yield PlaybackRowView(
                 visit_idx=played.visit_idx,
@@ -1107,35 +1111,85 @@ class Song(ABC):
         order_only_flag = validate_bool(order_only, name="order_only")
         include_empty_flag = validate_bool(include_empty, name="include_empty")
         _, sub = self._resolve_subsong(subsong)
+        n_channels = sub.n_channels
         if order_only_flag:
+            tracks_banks = sub.tracks
             for o in range(self._effective_n_orders(sub)):
-                row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+                row_tids = [self._channel_order_track(sub, o, ch) for ch in range(n_channels)]
                 row_tracks = [
-                    None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
-                    for ch in range(sub.n_channels)
+                    None if row_tids[ch] is None else tracks_banks[ch].get(row_tids[ch])  # type: ignore[arg-type]
+                    for ch in range(n_channels)
                 ]
-                n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
-                for r in range(n_rows):
-                    for ch in range(sub.n_channels):
+                if not include_empty_flag:
+                    by_row: dict[int, list[tuple[int, int, Cell]]] = {}
+                    for ch in range(n_channels):
                         tid = row_tids[ch]
+                        tr = row_tracks[ch]
+                        if tid is None or tr is None:
+                            continue
+                        dense = tr._cells
+                        if dense is not None:
+                            for r, cell in enumerate(dense):
+                                if not cell.is_empty():
+                                    bucket = by_row.get(r)
+                                    if bucket is None:
+                                        by_row[r] = [(ch, tid, cell)]
+                                    else:
+                                        bucket.append((ch, tid, cell))
+                        else:
+                            sparse = tr._sparse
+                            assert sparse is not None
+                            for r, cell in sparse.items():
+                                if not cell.is_empty():
+                                    bucket = by_row.get(r)
+                                    if bucket is None:
+                                        by_row[r] = [(ch, tid, cell)]
+                                    else:
+                                        bucket.append((ch, tid, cell))
+                    for r in sorted(by_row):
+                        for ch, tid, cell in by_row[r]:
+                            yield CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+                    continue
+
+                n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+                ch_info = [
+                    (
+                        row_tids[ch],
+                        0 if tr is None else tr.n_rows,
+                        None if tr is None else tr._cells,
+                        None if tr is None else tr._sparse,
+                    )
+                    for ch, tr in enumerate(row_tracks)
+                ]
+                for r in range(n_rows):
+                    for ch in range(n_channels):
+                        tid, tr_rows, dense, sparse = ch_info[ch]
                         if tid is None:
                             continue
-                        tr = row_tracks[ch]
-                        if tr is None or r >= tr.n_rows:
-                            if include_empty_flag:
-                                yield CellView(o, r, ch, tid, "", None, None, ())
+                        if r >= tr_rows:
+                            yield CellView(o, r, ch, tid, "", None, None, ())
                             continue
-                        cell = tr.peek_cell(r)
-                        if include_empty_flag or not cell.is_empty():
-                            yield CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+                        if dense is not None:
+                            cell = dense[r]
+                        else:
+                            assert sparse is not None
+                            cell = sparse.get(r, _EMPTY_CELL)
+                        yield CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
             return
 
         for ch_u, tid, tr_u in sub.iter_unique_tracks():
             eff_ch = 0 if ch_u is None else ch_u
             if include_empty_flag:
-                for r in range(tr_u.n_rows):
-                    cell = tr_u.peek_cell(r)
-                    yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+                dense = tr_u._cells
+                if dense is not None:
+                    for r, cell in enumerate(dense):
+                        yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
+                else:
+                    sparse = tr_u._sparse
+                    assert sparse is not None
+                    for r in range(tr_u._n_rows):
+                        cell = sparse.get(r, _EMPTY_CELL)
+                        yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
             else:
                 for r, cell in tr_u.iter_nonempty():
                     yield CellView(-1, r, eff_ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
@@ -1156,24 +1210,38 @@ class Song(ABC):
         if not order_only_flag:
             raise ValueError("iter_rows requires order_only=True because per-channel tracks are independent.")
         _, sub = self._resolve_subsong(subsong)
+        n_channels = sub.n_channels
+        tracks_banks = sub.tracks
         for o in range(self._effective_n_orders(sub)):
-            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(n_channels)]
             if all(tid is None for tid in row_tids):
                 continue
             row_tracks = [
-                None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
-                for ch in range(sub.n_channels)
+                None if row_tids[ch] is None else tracks_banks[ch].get(row_tids[ch])  # type: ignore[arg-type]
+                for ch in range(n_channels)
             ]
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            ch_info = [
+                (
+                    row_tids[ch],
+                    0 if tr is None else tr.n_rows,
+                    None if tr is None else tr._cells,
+                    None if tr is None else tr._sparse,
+                )
+                for ch, tr in enumerate(row_tracks)
+            ]
             for r in range(n_rows):
                 cells: list[CellView] = []
-                for ch in range(sub.n_channels):
-                    tid = row_tids[ch]
-                    tr = row_tracks[ch]
-                    if tid is None or tr is None or r >= tr.n_rows:
+                for ch in range(n_channels):
+                    tid, tr_rows, dense, sparse = ch_info[ch]
+                    if tid is None or r >= tr_rows:
                         cells.append(CellView(o, r, ch, -1 if tid is None else tid, "", None, None, ()))
                     else:
-                        cell = tr.peek_cell(r)
+                        if dense is not None:
+                            cell = dense[r]
+                        else:
+                            assert sparse is not None
+                            cell = sparse.get(r, _EMPTY_CELL)
                         cells.append(
                             CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
                         )
@@ -1192,16 +1260,27 @@ class Song(ABC):
         include_empty_flag = validate_bool(include_empty, name="include_empty")
         decoded_flag = validate_bool(decoded, name="decoded")
         _, sub = self._resolve_subsong(subsong)
+        eff_cols = sub.effect_columns
+        decoded_cache: dict[Effect, EffectInfo] = {}
+        raw_cache: dict[Effect, tuple[str, int | None, int | None]] = {}
+        decode_fn = self.decode_effect
+        fmt_fn = self._format_effect
+        xy_fn = self._effect_xy
         for cell_view in self.iter_cells(order_only=order_only_flag, include_empty=include_empty_flag, subsong=subsong):
-            n_cols = sub.effect_columns[cell_view.channel] if include_empty_flag else len(cell_view.effects)
+            effects = cell_view.effects
+            n_fx = len(effects)
+            n_cols = eff_cols[cell_view.channel] if include_empty_flag else n_fx
+            o_idx = cell_view.order_idx
+            r_idx = cell_view.row
+            ch_idx = cell_view.channel
             for col in range(n_cols):
-                fx = cell_view.get_effect(col)
+                fx = effects[col] if col < n_fx else None
                 if fx is None:
                     if include_empty_flag:
                         yield EffectView(
-                            order_idx=cell_view.order_idx,
-                            row=cell_view.row,
-                            channel=cell_view.channel,
+                            order_idx=o_idx,
+                            row=r_idx,
+                            channel=ch_idx,
                             column=col,
                             code="",
                             param=None,
@@ -1209,11 +1288,14 @@ class Song(ABC):
                         )
                     continue
                 if decoded_flag:
-                    info = self.decode_effect(fx)
+                    info = decoded_cache.get(fx)
+                    if info is None:
+                        info = decode_fn(fx)
+                        decoded_cache[fx] = info
                     yield EffectView(
-                        order_idx=cell_view.order_idx,
-                        row=cell_view.row,
-                        channel=cell_view.channel,
+                        order_idx=o_idx,
+                        row=r_idx,
+                        channel=ch_idx,
                         column=col,
                         code=info.code,
                         param=info.param,
@@ -1224,15 +1306,20 @@ class Song(ABC):
                         value=info.value,
                     )
                 else:
-                    fx_x, fx_y = self._effect_xy(fx)
+                    cached_raw = raw_cache.get(fx)
+                    if cached_raw is None:
+                        fx_x, fx_y = xy_fn(fx)
+                        cached_raw = (fmt_fn(fx), fx_x, fx_y)
+                        raw_cache[fx] = cached_raw
+                    raw_s, fx_x, fx_y = cached_raw
                     yield EffectView(
-                        order_idx=cell_view.order_idx,
-                        row=cell_view.row,
-                        channel=cell_view.channel,
+                        order_idx=o_idx,
+                        row=r_idx,
+                        channel=ch_idx,
                         column=col,
                         code=fx.code,
                         param=fx.param,
-                        raw=self._format_effect(fx),
+                        raw=raw_s,
                         x=fx_x,
                         y=fx_y,
                     )
@@ -1249,6 +1336,9 @@ class Song(ABC):
         include_headers_flag = validate_bool(include_headers, name="include_headers")
         idx, sub = self._resolve_subsong(subsong)
         lines: list[str] = []
+        fmt_cell = self._format_cell_ascii
+        empty_str = fmt_cell(_EMPTY_CELL)
+        empty_len = len(empty_str)
         if include_headers_flag:
             title_part = f" - {self.title}" if self.title else ""
             sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
@@ -1261,35 +1351,61 @@ class Song(ABC):
             for ch_u, tid, tr_u in sub.iter_unique_tracks():
                 ch_label = "pool" if ch_u is None else f"ch{ch_u}"
                 lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
-                for r in range(tr_u.n_rows):
-                    lines.append(f"{r:02X} | {self._format_cell_ascii(tr_u.peek_cell(r))}")
+                dense = tr_u._cells
+                if dense is not None:
+                    for r, cell in enumerate(dense):
+                        lines.append(f"{r:02X} | {empty_str if cell.is_empty() else fmt_cell(cell)}")
+                else:
+                    sparse = tr_u._sparse
+                    assert sparse is not None
+                    for r in range(tr_u._n_rows):
+                        cell_opt = sparse.get(r)
+                        lines.append(f"{r:02X} | {empty_str if cell_opt is None else fmt_cell(cell_opt)}")
             return "\n".join(lines) + "\n"
 
+        n_channels = sub.n_channels
+        tracks_banks = sub.tracks
         for o in range(self._effective_n_orders(sub)):
-            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(n_channels)]
             tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
             if all(tid is None for tid in row_tids):
                 continue
             row_tracks = [
-                None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
-                for ch in range(sub.n_channels)
+                None if row_tids[ch] is None else tracks_banks[ch].get(row_tids[ch])  # type: ignore[arg-type]
+                for ch in range(n_channels)
             ]
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            ch_info = [
+                (
+                    0 if tr is None else tr.n_rows,
+                    None if tr is None else tr._cells,
+                    None if tr is None else tr._sparse,
+                )
+                for tr in row_tracks
+            ]
             rendered_rows: list[list[str]] = []
-            col_widths = [0] * sub.n_channels
+            col_widths = [empty_len] * n_channels
             for r in range(n_rows):
                 cols: list[str] = []
-                for ch in range(sub.n_channels):
-                    tr = row_tracks[ch]
-                    cell = tr.peek_cell(r) if (tr is not None and r < tr.n_rows) else _EMPTY_CELL
-                    text = self._format_cell_ascii(cell)
+                for ch in range(n_channels):
+                    tr_rows, dense, sparse = ch_info[ch]
+                    if r >= tr_rows:
+                        text = empty_str
+                    elif dense is not None:
+                        cell = dense[r]
+                        text = empty_str if cell.is_empty() else fmt_cell(cell)
+                    else:
+                        assert sparse is not None
+                        cell_opt = sparse.get(r)
+                        text = empty_str if cell_opt is None else fmt_cell(cell_opt)
                     cols.append(text)
-                    if len(text) > col_widths[ch]:
-                        col_widths[ch] = len(text)
+                    tlen = len(text)
+                    if tlen > col_widths[ch]:
+                        col_widths[ch] = tlen
                 rendered_rows.append(cols)
             for r, cols in enumerate(rendered_rows):
-                padded = [cols[ch].ljust(col_widths[ch]) for ch in range(sub.n_channels)]
+                padded = [cols[ch].ljust(col_widths[ch]) for ch in range(n_channels)]
                 lines.append(f"{r:02X} | " + " | ".join(padded))
         return "\n".join(lines) + "\n"
 

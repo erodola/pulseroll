@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 from typing import BinaryIO
 
-from ..._validation import validate_int
-from ...effects import Effect, EffectInfo
+from ..._validation import HEX_DIGITS_UPPER, validate_int
+from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Subsong, Track
@@ -28,6 +28,7 @@ class _AHXBaseSong(Song):
     MIN_VOLUME = None
     MAX_VOLUME = None
     GLOBAL_EFFECT_CODES = AHX_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_ahx_effect)
     MAX_INSTRUMENTS = 63
     IMMUTABLE_SHARED_TRACK_ZERO = True
     _DIFF_SKIP = frozenset({"format_version", "track_pool", "_speed_multiplier"})
@@ -85,7 +86,7 @@ class _AHXBaseSong(Song):
         fx = super()._coerce_effect(effect)
         if fx is None:
             return None
-        if len(fx.code) != 1 or fx.code not in "0123456789ABCDEF":
+        if len(fx.code) != 1 or fx.code not in HEX_DIGITS_UPPER:
             raise ValueError(f"AHX/HVL effect code must be a single hex digit '0'..'F', got {fx.code!r}.")
         if fx.code == "0" and fx.param == 0:
             raise ValueError("AHX/HVL effect '000' encodes an empty slot; pass None to clear.")
@@ -121,12 +122,6 @@ class _AHXBaseSong(Song):
         )
         self.subsongs.append(new_sub)
         return len(self.subsongs) - 1
-
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_ahx_effect(fx)
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]

@@ -439,6 +439,7 @@ def decompress_aplib(data: bytes, max_output: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 _LZH_MAX_MATCH = 256
+_LZH_ZERO_RUN = b"\x00" * _LZH_MAX_MATCH
 _LZH_THRESHOLD = 2
 _LZH_DIC_BIT = 14
 _LZH_CODE_BIT = 16
@@ -747,7 +748,8 @@ def decompress_lzh(data: bytes, max_output: int) -> bytes:
                 copy_rem = match_len
                 if dist == 0:
                     take = copy_rem if copy_rem <= (chunk_target - r) else (chunk_target - r)
-                    ring[r : r + take] = bytes((ring[copy_idx],)) * take
+                    val = ring[copy_idx]
+                    ring[r : r + take] = _LZH_ZERO_RUN[:take] if val == 0 else (bytes((val,)) * take)
                     copy_idx = (copy_idx + take) & dic_mask
                     r += take
                     copy_rem -= take
@@ -895,18 +897,20 @@ def compress_lzh(data: bytes) -> bytes:
                     i += 1
                 put_bits(2, (i - 3) & 3)
 
-    def send_block(tokens: list[tuple[int, int]]) -> None:
-        if not tokens:
+    def send_block(tok_syms: list[int], tok_dists: list[int]) -> None:
+        nonlocal bit_acc, bit_len
+        n_tok = len(tok_syms)
+        if not n_tok:
             return
         c_freq = [0] * _LZH_NC
         p_freq = [0] * _LZH_NP
-        for sym, dist in tokens:
+        for sym, dist in zip(tok_syms, tok_dists):
             c_freq[sym] += 1
             if sym >= 256:
                 p_freq[dist.bit_length()] += 1
 
         c_root, c_len, c_code = _build_canonical_huffman(c_freq)
-        put_bits(16, len(tokens))
+        put_bits(16, n_tok)
 
         if c_root >= _LZH_NC:
             t_freq = [0] * _LZH_NT
@@ -980,51 +984,91 @@ def compress_lzh(data: bytes) -> bytes:
             put_bits(_LZH_PBIT, 0)
             put_bits(_LZH_PBIT, p_root)
 
-        for sym, dist in tokens:
-            put_bits(c_len[sym], c_code[sym])
+        acc = bit_acc
+        blen = bit_len
+        out_append = out.append
+        for sym, dist in zip(tok_syms, tok_dists):
+            nb = c_len[sym]
+            if nb:
+                acc = (acc << nb) | c_code[sym]
+                blen += nb
+                while blen >= 8:
+                    blen -= 8
+                    out_append((acc >> blen) & 0xFF)
+                    acc &= (1 << blen) - 1
             if sym >= 256:
                 bl = dist.bit_length()
-                put_bits(p_len[bl], p_code[bl])
+                nb = p_len[bl]
+                if nb:
+                    acc = (acc << nb) | p_code[bl]
+                    blen += nb
+                    while blen >= 8:
+                        blen -= 8
+                        out_append((acc >> blen) & 0xFF)
+                        acc &= (1 << blen) - 1
                 if bl > 1:
-                    put_bits(bl - 1, dist & ((1 << (bl - 1)) - 1))
+                    nb = bl - 1
+                    acc = (acc << nb) | (dist & ((1 << nb) - 1))
+                    blen += nb
+                    while blen >= 8:
+                        blen -= 8
+                        out_append((acc >> blen) & 0xFF)
+                        acc &= (1 << blen) - 1
+        bit_acc = acc
+        bit_len = blen
 
     # Fast LZSS tokenization with RLE fast-path + 3-byte hash table (8 KiB window)
     dic_size = 8192
     block_limit = 8192  # tokens per Huffman block (well under uint16 65535)
-    head: dict[bytes, int] = {}
-    tokens: list[tuple[int, int]] = []
+    head: dict[int, int] = {}
+    tok_syms: list[int] = []
+    tok_dists: list[int] = []
+    syms_append = tok_syms.append
+    dists_append = tok_dists.append
+    head_get = head.get
+    zero_run = _LZH_ZERO_RUN
+    sym_bias = 256 - _LZH_THRESHOLD
     pos = 0
 
     while pos < n:
         # Fast path: repeated-byte run (distance 0 -> previous byte)
         if pos > 0 and data[pos] == data[pos - 1]:
             b = data[pos]
-            end = min(n, pos + _LZH_MAX_MATCH)
-            run_end = pos + 1
-            while run_end < end and data[run_end] == b:
-                run_end += 1
+            end = pos + _LZH_MAX_MATCH
+            if end > n:
+                end = n
+            span = end - pos
+            if b == 0 and data[pos:end] == zero_run[:span]:
+                run_end = end
+            else:
+                run_end = pos + 1
+                while run_end < end and data[run_end] == b:
+                    run_end += 1
             run_len = run_end - pos
             if run_len >= 2:
-                # Record start triplet if helpful
                 if pos + 3 <= n:
-                    head[data[pos : pos + 3]] = pos
-                tokens.append((run_len + (256 - _LZH_THRESHOLD), 0))
+                    head[(data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]] = pos
+                syms_append(run_len + sym_bias)
+                dists_append(0)
                 pos = run_end
-                if len(tokens) >= block_limit:
-                    send_block(tokens)
-                    tokens.clear()
+                if len(tok_syms) >= block_limit:
+                    send_block(tok_syms, tok_dists)
+                    tok_syms.clear()
+                    tok_dists.clear()
                 continue
 
         best_len = 0
         best_dist = 0
         if pos + 3 <= n:
-            key = data[pos : pos + 3]
-            prev = head.get(key)
+            key = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]
+            prev = head_get(key)
             head[key] = pos
             if prev is not None:
                 dist = pos - prev - 1
                 if 0 <= dist < dic_size:
-                    max_l = min(_LZH_MAX_MATCH, n - pos)
+                    max_l = n - pos
+                    if max_l > _LZH_MAX_MATCH:
+                        max_l = _LZH_MAX_MATCH
                     ml = 3
                     while ml < max_l and data[prev + ml] == data[pos + ml]:
                         ml += 1
@@ -1032,22 +1076,25 @@ def compress_lzh(data: bytes) -> bytes:
                     best_dist = dist
 
         if best_len >= 3:
-            tokens.append((best_len + (256 - _LZH_THRESHOLD), best_dist))
-            # Index a couple intermediate positions for better match chaining
+            syms_append(best_len + sym_bias)
+            dists_append(best_dist)
             limit_pos = pos + best_len
             if best_len <= 16:
-                for p2 in range(pos + 1, min(limit_pos, n - 2)):
-                    head[data[p2 : p2 + 3]] = p2
+                end_idx = limit_pos if limit_pos < n - 2 else n - 2
+                for p2 in range(pos + 1, end_idx):
+                    head[(data[p2] << 16) | (data[p2 + 1] << 8) | data[p2 + 2]] = p2
             pos = limit_pos
         else:
-            tokens.append((data[pos], 0))
+            syms_append(data[pos])
+            dists_append(0)
             pos += 1
 
-        if len(tokens) >= block_limit:
-            send_block(tokens)
-            tokens.clear()
+        if len(tok_syms) >= block_limit:
+            send_block(tok_syms, tok_dists)
+            tok_syms.clear()
+            tok_dists.clear()
 
-    if tokens:
-        send_block(tokens)
+    if tok_syms:
+        send_block(tok_syms, tok_dists)
     put_bits(7, 0)  # Flush trailing bits
     return bytes(out)

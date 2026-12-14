@@ -4,6 +4,31 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-14
+
+Audit bug fixes, reproducible micro-benchmark suite, and end-to-end performance and memory efficiency pass across all 10 supported formats (`#77`, `#78`, `#99`).
+
+### Fixed
+- **Audit functional, copy & order-matrix fixes (`#99`)**:
+  - Guarded `Song.set_cell()` with `_same_global_effect_family()` so non-global A2M `Z0x..ZBx` and `&2x..&Fx` subcommands cannot overwrite global `ZCx`/`ZDx` or `&0x`/`&1x` commands.
+  - Preserved halt (`loop_step >= len(steps)`) and `loop_prefix_skip` invariants across `_GoatOrderMatrix._ensure_step()`, `append_order()`, and `remove_order()`.
+  - Added explicit `BTMADPCMSample.__copy__` and `__deepcopy__` copying slots directly without re-running `sample_rate.setter`, fixing `root_delta_n` rounding drift across `song.copy()`.
+  - Snapshotted source `VT2Song.cell_env_orn` entries before clearing destination keys in `VT2Song.copy_track_from()` so self-copy preserves envelope/ornament annotations.
+  - Pruned empty cells and empty global/instrument riffs in `RADSong.remove_unused_instruments()` and excluded `note == "off"` from retrigger propagation in `RADSong.copy_track_from()`.
+  - Cleared `removed._owner = None` in `BambooTrackerSong.remove_subsong()` and validated `BTMSequence.prop_id` / `index` via `validate_format_int` in `serialize_btm()`.
+  - Finished `#75` consolidation polish across `HEX_DIGITS_UPPER`, `_AHXBaseSong._EFFECT_DECODER`, `_snapshot_row_cells()`, `_remap_track_instruments()`, and private `timing.py` helpers.
+
+### Added
+- **Reproducible micro-benchmark suite (`#77`)**:
+  - Added stdlib-only `benchmarks/micro.py` and `benchmarks/README.md` measuring median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 10 formats and 14 core operations, with `--format`, `--op`, `--repeats`, `--json`, and `--compare` regression gating.
+
+### Performance
+- **End-to-end efficiency pass (`#78`)**:
+  - Added single-open progressive head peeking (`_io.peek(..., max_bytes=...)`, `_io.peek_progressive()`) and RFC 1950 zlib header pre-filtering so `detect_format()` and `probe_file()` read `<= 4 KiB` on multi-MB `.fur` and `.dmf` modules (cutting peak probe heap on a 2 MiB `.fur` from ~2 MiB to ~9 KiB) and eliminated redundant double-parsing in `probe_file()` across `rad`, `sng`, `a2m`, and `btm`.
+  - Implemented fast `__copy__` / `__deepcopy__` on `Effect`, `Cell`, `Track`, `OrderMatrix`, `RawBlock`, `SampleBuffer`, and `Wavetable`, delivering 12x–39x faster `Song.copy()` and 6x–15x lower peak heap across all 10 formats.
+  - Added sparse fast paths and cached class field metadata in `Song.diff()` (2.3x–4.6x faster), direct sparse iteration and cached decoding in `iter_cells()`, `iter_rows()`, `iter_effects()`, `to_ascii()`, and bounded `@functools.lru_cache` on `parse_effect_text()` and all 9 format `decode_*_effect()` decoders (1.6x–4.5x faster).
+  - Optimized pure-Python AdLib Tracker II LZH compression (`compress_lzh()`) and songdata/pattern zero-table skipping (`_parse_a2m_songdata()`, `_parse_a2m_patterns()`), delivering 4.3x faster `A2MSong` saves and 1.25x–1.54x faster loads/probes with bit-for-bit identical output.
+
 ## [0.9.5] - 2026-12-14
 
 Behavior-neutral architecture, code-reuse, error-handling coherence, and independent-specification spirit audit across all 10 supported formats (`#75`, `#76`).

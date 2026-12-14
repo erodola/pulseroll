@@ -9,9 +9,9 @@ from typing import Any, BinaryIO, Literal
 from ..._validation import validate_bool, validate_int, validate_optional_int
 from ...effects import Effect
 from ...song import UNSET, Song
-from ...timing import TimingSetup, check_step_limit, validate_playback_options
+from ...timing import TimingSetup, _check_step_limit, _validate_playback_options
 from ...types import Cell, Subsong, Track
-from ...views import CellView, PlaybackRowView
+from ...views import PlaybackRowView
 from .codec import _RADOrderMatrix, load_rad_into, serialize_rad
 from .effects import RAD_GLOBAL_EFFECTS, decode_rad_effect, rad_effect_int_from_code
 from .instruments import (
@@ -432,7 +432,7 @@ class RADSong(Song):
         for r in src_retrig_rows:
             if copied_tr is not None and r < copied_tr.n_rows:
                 cell = copied_tr.peek_cell(r)
-                if cell.note and cell.instrument is None:
+                if cell.note and cell.note != "off" and cell.instrument is None:
                     self.retrigger_cells.setdefault(dst_pat, set()).add((r, dst_ch))
 
     def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
@@ -542,13 +542,20 @@ class RADSong(Song):
                     if new_i != cell.instrument:
                         updated = cell.copy()
                         updated.instrument = new_i
-                        riff.cells[pos] = updated
+                        if updated.is_empty():
+                            del riff.cells[pos]
+                        else:
+                            riff.cells[pos] = updated
 
-        for riff in self.riffs.values():
+        for r_key, riff in list(self.riffs.items()):
             _remap_riff(riff)
+            if not riff.cells:
+                del self.riffs[r_key]
         for ins in self.instruments:
             if ins.riff is not None:
                 _remap_riff(ins.riff)
+                if not ins.riff.cells:
+                    ins.riff = None
 
         return remap
 
@@ -564,7 +571,7 @@ class RADSong(Song):
     ) -> Iterator[PlaybackRowView]:
         """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``."""
         sub_idx, sub = self._resolve_subsong(subsong)
-        want_cells, steps_limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
+        want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         n_orders = sub.n_orders
         if n_orders == 0:
             return
@@ -590,29 +597,16 @@ class RADSong(Song):
             state_key = (order, row)
             if state_key in visited:
                 break
-            check_step_limit(visit_idx, steps_limit)
+            _check_step_limit(visit_idx, steps_limit)
             visited.add(state_key)
 
             line_jump: int | None = None
-            row_cells: list[CellView] = []
             for ch in range(RAD_N_CHANNELS):
                 pat_idx = sub.orders.get(order, ch)
                 tr = sub.get_track(ch, pat_idx)
-                cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
-                if want_cells:
-                    row_cells.append(
-                        CellView(
-                            order,
-                            row,
-                            ch,
-                            pat_idx,
-                            cell.note,
-                            cell.instrument,
-                            cell.volume,
-                            cell.effects,
-                        )
-                    )
-                for fx in cell.effects:
+                if tr is None or row >= tr.n_rows:
+                    continue
+                for fx in tr.peek_cell(row).effects:
                     if fx is None or fx.param is None:
                         continue
                     code = fx.code.upper()
@@ -632,7 +626,7 @@ class RADSong(Song):
                 end_sec=end_sec,
                 ticks=speed,
                 tick_hz=hz,
-                cells=tuple(row_cells) if want_cells else (),
+                cells=self._snapshot_row_cells(sub, order, row) if want_cells else (),
             )
             time_sec = end_sec
             visit_idx += 1

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -36,6 +38,7 @@ def _bcd(val: int) -> int:
     return (val >> 4) * 10 + (val & 0x0F)
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_ahx_effect(fx: Effect) -> EffectInfo:
     """Decode one AHX/HivelyTracker hex effect command into an :class:`EffectInfo`."""
     name = AHX_EFFECT_NAMES.get(fx.code)

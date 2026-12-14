@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 
@@ -158,6 +160,7 @@ def validate_a2m_effect(effect: Effect) -> tuple[int, int]:
     return cmd_i, param_i
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_a2m_effect(effect: Effect) -> EffectInfo:
     """Decode an AdLib Tracker II effect command into an :class:`EffectInfo`."""
     cmd_i, param_i = validate_a2m_effect(effect)

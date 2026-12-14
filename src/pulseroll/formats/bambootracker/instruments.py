@@ -487,6 +487,28 @@ class BTMADPCMSample(SampleBuffer):
         self._repeat_begin = rep_b
         self._repeat_end = rep_e
 
+    def __copy__(self) -> BTMADPCMSample:
+        dup = self.__class__.__new__(self.__class__)
+        dup.name = self.name
+        dup.depth = self.depth
+        dup.loop_mode = self.loop_mode
+        dup._pending = self._pending
+        dup._data = None if self._data is None else array.array(self._data.typecode, self._data)
+        dup._decoded_snapshot = self._decoded_snapshot
+        dup.index = self.index
+        dup.root_key = self.root_key
+        dup._root_delta_n = self._root_delta_n
+        dup._repeat = self._repeat
+        dup._repeat_begin = self._repeat_begin
+        dup._repeat_end = self._repeat_end
+        dup._raw_adpcm = self._raw_adpcm
+        return dup
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> BTMADPCMSample:
+        dup = self.__copy__()
+        memo[id(self)] = dup
+        return dup
+
     @property
     def root_delta_n(self) -> int:
         """YM2608 Delta-N pitch multiplier at :attr:`root_key` (synchronized with :attr:`sample_rate`)."""

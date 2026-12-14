@@ -6,12 +6,12 @@ import os
 from collections.abc import Iterator, Sequence
 from typing import Any, BinaryIO, Literal
 
-from ..._validation import validate_bool, validate_int
+from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import UNSET, Song
-from ...timing import TimingSetup, check_step_limit, validate_playback_options
+from ...timing import TimingSetup, _check_step_limit, _validate_playback_options
 from ...types import Cell, OrderMatrix, Subsong, Track
-from ...views import CellView, PlaybackRowView
+from ...views import PlaybackRowView
 from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, load_a2m_into, serialize_a2m
 from .effects import A2M_GLOBAL_EFFECTS, a2m_effect_int_from_code, decode_a2m_effect, validate_a2m_effect
 from .instruments import (
@@ -33,8 +33,6 @@ from .instruments import (
 )
 
 __all__ = ["A2MSong"]
-
-_HEX_DIGITS = frozenset("0123456789ABCDEFabcdef")
 
 
 class A2MSong(Song):
@@ -514,7 +512,7 @@ class A2MSong(Song):
                 raise ValueError(f"A2M effect string must be 3 characters (e.g. 'F06', 'B02', '&14'), got {effect!r}.")
             code = text[0].upper() if (text[0].isascii() and text[0].isalpha()) else text[0]
             cmd_i = a2m_effect_int_from_code(code)
-            if text[1] not in _HEX_DIGITS or text[2] not in _HEX_DIGITS:
+            if text[1].upper() not in HEX_DIGITS_UPPER or text[2].upper() not in HEX_DIGITS_UPPER:
                 raise ValueError(f"A2M effect parameter must be 2 ASCII hex digits (00..FF), got {effect!r}.")
             param = int(text[1:], 16)
             if cmd_i == 0 and param == 0:
@@ -603,7 +601,7 @@ class A2MSong(Song):
     ) -> Iterator[PlaybackRowView]:
         """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``."""
         sub_idx, sub = self._resolve_subsong(subsong)
-        want_cells, steps_limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
+        want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         n_orders = sub.n_orders
         if n_orders == 0:
             return
@@ -660,30 +658,16 @@ class A2MSong(Song):
             state_key = (order, row, loop_sig)
             if state_key in visited:
                 break
-            check_step_limit(visit_idx, steps_limit)
+            _check_step_limit(visit_idx, steps_limit)
             visited.add(state_key)
 
             # Fetch row cells once across all channels
             row_raw_cells: list[Cell] = []
-            row_cells: list[CellView] = []
             for ch in range(n_ch):
                 pat_idx = sub.orders.get(order, ch)
                 tr = sub.get_track(ch, pat_idx)
                 cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
                 row_raw_cells.append(cell)
-                if want_cells:
-                    row_cells.append(
-                        CellView(
-                            order,
-                            row,
-                            ch,
-                            pat_idx,
-                            cell.note,
-                            cell.instrument,
-                            cell.volume,
-                            cell.effects,
-                        )
-                    )
 
             # Process effect column 0 across all channels before column 1 per A2M row-evaluation order
             pos_jump: int | None = None
@@ -758,7 +742,7 @@ class A2MSong(Song):
                 end_sec=end_sec,
                 ticks=total_ticks,
                 tick_hz=hz,
-                cells=tuple(row_cells) if want_cells else (),
+                cells=self._snapshot_row_cells(sub, order, row) if want_cells else (),
             )
             time_sec = end_sec
             visit_idx += 1

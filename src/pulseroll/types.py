@@ -85,7 +85,20 @@ class Cell:
 
     def copy(self) -> Cell:
         """Return a shallow copy of this cell (``Effect`` entries are immutable)."""
-        return Cell(self.note, self.instrument, self.volume, self.effects)
+        clone = Cell.__new__(Cell)
+        clone.note = self.note
+        clone.instrument = self.instrument
+        clone.volume = self.volume
+        clone.effects = self.effects
+        return clone
+
+    def __copy__(self) -> Cell:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Cell:
+        clone = self.copy()
+        memo[id(self)] = clone
+        return clone
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Cell):
@@ -282,8 +295,25 @@ class Track:
 
     def copy(self) -> Track:
         """Return a deep copy of this track, preserving lazy sparse representation."""
-        copied_cells = {row: cell.copy() for row, cell in self.iter_nonempty()}
-        return Track._from_cells(self.n_rows, copied_cells, name=self.name)
+        clone = Track.__new__(Track)
+        clone.name = self.name
+        if self._cells is not None:
+            clone._n_rows = len(self._cells)
+            clone._sparse = {row: cell.copy() for row, cell in enumerate(self._cells) if not cell.is_empty()}
+        else:
+            assert self._sparse is not None
+            clone._n_rows = self._n_rows
+            clone._sparse = {row: cell.copy() for row, cell in self._sparse.items() if not cell.is_empty()}
+        clone._cells = None
+        return clone
+
+    def __copy__(self) -> Track:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Track:
+        clone = self.copy()
+        memo[id(self)] = clone
+        return clone
 
     def __len__(self) -> int:
         return self.n_rows
@@ -489,13 +519,40 @@ class OrderMatrix:
 
     def copy(self) -> OrderMatrix:
         """Return a deep copy of this order matrix."""
-        return OrderMatrix(
-            self._n_channels,
-            [list(r) for r in self._rows],
-            transposes=None if self._transposes is None else [list(r) for r in self._transposes],
-            supports_transposes=self._transposes is not None,
-            max_track_idx=self._max_track_idx,
-        )
+        clone = OrderMatrix.__new__(OrderMatrix)
+        clone._n_channels = self._n_channels
+        clone._max_track_idx = self._max_track_idx
+        clone._rows = [r[:] for r in self._rows]
+        clone._transposes = None if self._transposes is None else [r[:] for r in self._transposes]
+        return clone
+
+    def __copy__(self) -> OrderMatrix:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> OrderMatrix:
+        cls = type(self)
+        if cls is OrderMatrix:
+            clone = self.copy()
+            memo[id(self)] = clone
+            return clone
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        clone._n_channels = self._n_channels
+        clone._max_track_idx = self._max_track_idx
+        clone._rows = [r[:] for r in self._rows]
+        clone._transposes = None if self._transposes is None else [r[:] for r in self._transposes]
+        for base in cls.__mro__:
+            if base is OrderMatrix:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    setattr(clone, slot, _copy.deepcopy(getattr(self, slot), memo))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
+        return clone
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, OrderMatrix):

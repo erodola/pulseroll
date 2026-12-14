@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+
+from ..._validation import HEX_DIGITS_UPPER
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -102,7 +105,7 @@ FTM_EFFECT_CODE_TO_ID: dict[str, int] = {
 
 def effect_code_to_id(code: str, *, channel_id: int = 0) -> int | None:
     """Resolve a 1-char FTM effect code (or raw ``#XX`` token) to its binary pattern effect ID."""
-    if len(code) == 3 and code[0] == "#" and all(c in "0123456789ABCDEF" for c in code[1:]):
+    if len(code) == 3 and code[0] == "#" and all(c in HEX_DIGITS_UPPER for c in code[1:]):
         raw_id = int(code[1:], 16)
         return raw_id if 1 <= raw_id <= 255 else None
     if channel_id == 19:  # FDS
@@ -185,6 +188,7 @@ _CHANNEL_SPECIFIC_NAMES: dict[str, dict[str, str]] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_ftm_effect(
     fx: Effect,
     *,

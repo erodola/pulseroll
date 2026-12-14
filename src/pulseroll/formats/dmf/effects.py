@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -61,6 +63,7 @@ DMF_EFFECT_NAMES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_dmf_effect(fx: Effect) -> EffectInfo:
     """Decode one DefleMask 2-hex-digit effect command into an :class:`EffectInfo`."""
     return EffectInfo(

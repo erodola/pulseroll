@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import BinaryIO
 
-from ..._validation import validate_bool, validate_int
+from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -21,8 +21,6 @@ from .instruments import DMFInstrument, DMFSample, DMFWavetable
 from .systems import DMF_SYSTEM_GENESIS, DMF_SYSTEMS, get_dmf_system
 
 __all__ = ["DMFSong"]
-
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
 
 
 class DMFSong(Song):
@@ -203,7 +201,7 @@ class DMFSong(Song):
             if fx.param is None:
                 raise ValueError("DefleMask effect cannot have both empty code ('..') and empty parameter.")
             return fx
-        if len(fx.code) != 2 or not all(ch in _HEX_DIGITS for ch in fx.code):
+        if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
             raise ValueError(f"DefleMask effect code must be 2 uppercase hex digits or '..', got {fx.code!r}.")
         return fx
 
