@@ -10,6 +10,30 @@ from .errors import (
     UnsupportedFormatError,
 )
 from .formats.ahx import AHXInstrument, AHXSong, HVLSong, PListEntry
+from .formats.bambootracker import (
+    BTM_INST_ADPCM,
+    BTM_INST_DRUMKIT,
+    BTM_INST_FM,
+    BTM_INST_SSG,
+    BTM_MIXER_CUSTOM,
+    BTM_MIXER_UNSPECIFIED,
+    BTM_SONG_FM3_EXPANDED,
+    BTM_SONG_STANDARD,
+    BTMADPCMSample,
+    BTMBookmark,
+    BTMDrumkitEntry,
+    BTMFMEnvelope,
+    BTMFMLFO,
+    BTMFMOperator,
+    BTMInstrument,
+    BTMKeySignature,
+    BTMProperties,
+    BTMRawSection,
+    BTMSequence,
+    BTMSequenceLoop,
+    BTMSubsong,
+    BambooTrackerSong,
+)
 from .formats.dmf import (
     DMF_SAMPLE_RATES,
     DMF_SYSTEM_ARCADE,
@@ -135,6 +159,28 @@ from .views import (
 __all__ = [
     "AHXInstrument",
     "AHXSong",
+    "BTMADPCMSample",
+    "BTMBookmark",
+    "BTMDrumkitEntry",
+    "BTMFMEnvelope",
+    "BTMFMLFO",
+    "BTMFMOperator",
+    "BTMInstrument",
+    "BTMKeySignature",
+    "BTMProperties",
+    "BTMRawSection",
+    "BTMSequence",
+    "BTMSequenceLoop",
+    "BTMSubsong",
+    "BTM_INST_ADPCM",
+    "BTM_INST_DRUMKIT",
+    "BTM_INST_FM",
+    "BTM_INST_SSG",
+    "BTM_MIXER_CUSTOM",
+    "BTM_MIXER_UNSPECIFIED",
+    "BTM_SONG_FM3_EXPANDED",
+    "BTM_SONG_STANDARD",
+    "BambooTrackerSong",
     "C64Feature",
     "Cell",
     "CellView",
@@ -264,4 +310,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"

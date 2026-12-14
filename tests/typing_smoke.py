@@ -12,6 +12,20 @@ import pulseroll
 from pulseroll import (
     AHXInstrument,
     AHXSong,
+    BTMADPCMSample,
+    BTMBookmark,
+    BTMDrumkitEntry,
+    BTMFMEnvelope,
+    BTMFMLFO,
+    BTMFMOperator,
+    BTMInstrument,
+    BTMKeySignature,
+    BTMProperties,
+    BTMRawSection,
+    BTMSequence,
+    BTMSequenceLoop,
+    BTMSubsong,
+    BambooTrackerSong,
     Cell,
     CellView,
     DMFC64Params,
@@ -164,7 +178,25 @@ def check_core_types() -> None:
     assert_type(gt.to_bytes(), bytes)
     assert_type(gt.copy(), GoatTrackerSong)
 
+    btm = assert_type(BambooTrackerSong(n_rows=16), BambooTrackerSong)
+    btm.instruments = [assert_type(BTMInstrument(index=0, name="FM"), BTMInstrument)]
+    btm.properties.fm_envelopes[0] = assert_type(BTMFMEnvelope(index=0), BTMFMEnvelope)
+    btm.samples = [assert_type(BTMADPCMSample(index=0, raw_adpcm=b"\x00\x11"), BTMADPCMSample)]
+    btm.set_note(0, 0, 0, "C-4", instrument=0, volume=0, effect="0F06")
+    assert_type(btm.to_bytes(), bytes)
+    assert_type(btm.copy(), BambooTrackerSong)
+    assert isinstance(btm.subsong, BTMSubsong)
+
     _ = (
+        BTMBookmark,
+        BTMDrumkitEntry,
+        BTMFMLFO,
+        BTMFMOperator,
+        BTMKeySignature,
+        BTMProperties,
+        BTMRawSection,
+        BTMSequence,
+        BTMSequenceLoop,
         CellView,
         DMFC64Params,
         DMFFMOperator,

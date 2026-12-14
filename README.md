@@ -7,7 +7,7 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/pulseroll)](https://pypi.org/project/pulseroll/)
 [![License](https://img.shields.io/pypi/l/pulseroll)](https://pypi.org/project/pulseroll/)
 [![Last Commit](https://img.shields.io/github/last-commit/erodola/pulseroll)](https://github.com/erodola/pulseroll/commits/main)
-[![Formats](https://img.shields.io/badge/formats-7-4c8bf5)](https://github.com/erodola/pulseroll/blob/main/docs/formats.md)
+[![Formats](https://img.shields.io/badge/formats-8-4c8bf5)](https://github.com/erodola/pulseroll/blob/main/docs/formats.md)
 
 **pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, and writing structured chip-synth and hardware-register tracker modules.
 
@@ -17,7 +17,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader and writer.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove-driven playback timing** (NTSC/PAL/custom tick rates, groove tables, virtual tempo, jumps, breaks, halts, and loops).
-- **Honest format-native synthesis structs** (Furnace chip feature blocks, FamiTracker chip instruments & macro sequences, DefleMask FM/STD/C64/GB instruments, Vortex Tracker II AY samples & ornaments, GoatTracker 2 SID instruments & wave/pulse/filter/speed tables, AHX/HVL PList synth scripts) with lossless raw-block pass-through.
+- **Honest format-native synthesis structs** (Furnace chip feature blocks, FamiTracker chip instruments & macro sequences, DefleMask FM/STD/C64/GB instruments, Vortex Tracker II AY samples & ornaments, GoatTracker 2 SID instruments & wave/pulse/filter/speed tables, BambooTracker YM2608 OPNA FM/SSG/ADPCM/Drumkit instruments & shared property tables, AHX/HVL PList synth scripts) with lossless raw-block pass-through.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge) with PEP 561 `py.typed` typing annotations.
 
 Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`, `.kss`) and raw timestamped register-write logs (`.vgm`, `.ym`, `.dro`, `.imf`) are explicitly out of scope.
@@ -35,6 +35,7 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 | **DefleMask** | `DMFSong` | `.dmf` | 16 systems (3–17 ch) | 1–4 per channel | No |
 | **Vortex Tracker II** | `VT2Song` | `.vt2` | 3 (AY) / 6 (TurboSound) | 1 per channel | No |
 | **GoatTracker 2** | `GoatTrackerSong` | `.sng` | 3 (SID) / 6 (Dual SID) | 1 per channel | Yes |
+| **BambooTracker** | `BambooTrackerSong` | `.btm` | 16 (Standard) / 19 (FM3 Exp.) | 1–4 per channel | Yes |
 
 ## Installation
 
@@ -53,7 +54,7 @@ pip install 'pulseroll[numpy]'
 ```python
 from pulseroll import load_song
 
-song = load_song("track.fur")          # .fur, .ftm, .0cc, .dnm, .ahx, .hvl, .dmf, .vt2, .sng
+song = load_song("track.fur")          # .fur, .ftm, .0cc, .dnm, .ahx, .hvl, .dmf, .vt2, .sng, .btm
 print(song.title, song.get_duration())
 
 # Uniform (order_idx, row, channel) coordinates everywhere:
@@ -64,7 +65,7 @@ song.save("edited.fur")
 
 ## Verification Note
 
-Round-trip fidelity, diff invariance, and byte-stability are tested against real-world collections of Furnace, FamiTracker/0CC, AHX, HivelyTracker, DefleMask, Vortex Tracker II, and GoatTracker 2 modules (`tests/test_local_corpus.py`), with AHX/HivelyTracker playback timing cross-checked against `hvl2wav`.
+Round-trip fidelity, diff invariance, and byte-stability are tested against real-world collections of Furnace, FamiTracker/0CC, AHX, HivelyTracker, DefleMask, Vortex Tracker II, GoatTracker 2, and BambooTracker modules (`tests/test_local_corpus.py`), with AHX/HivelyTracker playback timing cross-checked against `hvl2wav`.
 
 ## Development
 

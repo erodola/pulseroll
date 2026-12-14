@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+Adds full BambooTracker (`.btm`) NEC PC-98 YM2608 (OPNA) format support (`#35`).
+
+### Added
+- **BambooTracker `.btm` (`#35`)**:
+  - Binary parser, two-stage structural probe (`is_valid_btm`, `is_damaged_btm`, `probe_btm`, cleanly rejecting unsupported future BCD versions `> 1.6.1` with `UnsupportedFormatError`), and canonical v1.6.1 (`0x010601`) writer via `BambooTrackerSong` supporting module versions `1.0.0`–`1.6.1` with automatic legacy migration (15-channel pre-v1.3 ADPCM synthesis, pre-v1.3.1 SSG noise pitch inversion, legacy instrument and sequence wire formats) and lossless unknown-section pass-through (`BTMRawSection`).
+  - Multi-subsong (`BTMSubsong`) support for both Standard 16-channel (6 FM + 3 SSG + 6 Rhythm + 1 ADPCM) and FM3-expanded 19-channel layouts, 1–4 effect columns per channel, groove tables, custom mixer levels, invisible channels, bookmarks (`BTMBookmark`), and key signatures (`BTMKeySignature`).
+  - Format-native OPNA synthesis structs (`BTMInstrument` for FM, SSG, ADPCM, and ADPCM Drumkit; `BTMProperties` with `BTMFMEnvelope`, `BTMFMOperator`, `BTMFMLFO`, `BTMSequence`, `BTMSequenceLoop`, `BTMDrumkitEntry`) and lazy YM2608 4-bit Delta-T ADPCM sample decoding/encoding (`BTMADPCMSample`, `decode_ym2608_adpcm`, `encode_ym2608_adpcm`) with raw wire pass-through and optional NumPy `from_numpy()`/`to_numpy()`.
+  - Playback timing engine integration covering tempo mode (`tempo / 2.5` Hz), groove mode (`tick_frequency` Hz), `0Fxx` speed/tempo transitions, `0Oxx` groove switching, `0Bxx` order jumps, `0Dxx` pattern breaks, and `0Cxx` song end, plus full 40-effect decoding (`decode_btm_effect`, `BTM_EFFECT_NAMES`).
+  - Sphinx API reference (`docs/api/bambootracker.rst`), three non-circular spec-built golden `.btm` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and 13-module official BambooTracker demo corpus verification (v1.0.2–v1.6.1, including bit-for-bit v1.6.1 parity).
+
 ## [0.6.1] - 2026-12-14
 
 Post-release audit hardening release addressing GoatTracker 2 codec, timing, order-list/`Song` integration, and bulk-editing fixes (`#50`, `#51`).

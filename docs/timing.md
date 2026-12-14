@@ -97,3 +97,16 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `F00`–`F7F`: Global tempo across all channels (`F03`–`F7F` set `val` ticks/row; `F02` sets 3 ticks/row; `F00`/`F01` enable funktempo).
   - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
   - `Exx`: Funktempo selecting alternating `(left, right)` tick counts from `speed_table[xx - 1]` (or reusing the current funktempo speeds, initially `(9, 6) * speed_multiplier`, when `xx == 0`) across all channels.
+
+### BambooTracker (`.btm`)
+
+- **Tempo vs groove modes**:
+  - In tempo mode (`use_tempo=True`), row duration is governed by `tempo` (BPM) and `speed` (ticks per row) with effective tick rate `tempo / 2.5` Hz (`150 BPM -> 60.0 Hz`, `125 BPM -> 50.0 Hz`).
+  - In groove mode (`use_tempo=False` or after `0Oxx`), tempo is bypassed and ticks advance directly at the module's interrupt `tick_frequency` (default `60` Hz NTSC or `50` Hz PAL) using the selected groove's per-row tick counts.
+- **Effects**:
+  - `0F01`–`0F1F`: Exits groove mode, sets scalar speed to `xx`, and restores tick rate `tempo / 2.5` Hz.
+  - `0F20`–`0FFF`: Exits groove mode, sets BPM tempo to `xx`, and updates tick rate to `xx / 2.5` Hz.
+  - `0Oxx`: Enters groove mode using `grooves[xx]` (when `xx < len(grooves)`) at `tick_frequency` Hz.
+  - `0Bxx`: Jumps to order `xx`.
+  - `0Dxx`: Breaks to row `xx` of the next order.
+  - `0Cxx`: Halts playback immediately.
