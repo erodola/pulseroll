@@ -12,3 +12,6 @@ DefleMask (.dmf)
 
 .. automodule:: pulseroll.formats.dmf.effects
    :members:
+
+.. automodule:: pulseroll.formats.dmf.codec
+   :members:

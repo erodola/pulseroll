@@ -280,13 +280,13 @@ def _decode_a2m_note(note_byte: int) -> tuple[str, bool]:
     """Decode a raw A2M note byte into ``(note_str, is_fixed_note)``."""
     if note_byte == 0:
         return "", False
-    if note_byte == _KEYOFF_NOTE:
+    if note_byte == _KEYOFF_NOTE or note_byte == 0x80:
         return "off", False
     if 1 <= note_byte <= 97:
         return semitone_to_note(11 + note_byte), False  # 1 -> C-1 (12) .. 97 -> C-9 (108)
     if _FIXED_NOTE_FLAG + 1 <= note_byte <= _FIXED_NOTE_FLAG + 97:
         return semitone_to_note(11 + (note_byte - _FIXED_NOTE_FLAG)), True
-    if (note_byte & 0x80) and 1 <= (note_byte & 0x7F) <= 97:
+    if 0x81 <= note_byte < _FIXED_NOTE_FLAG:
         return "off", False
     return "", False
 
@@ -334,7 +334,12 @@ def _import_old_flags(common_flag: int, lock_flags: list[int]) -> None:
 
 def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
     if ffver <= 8:
-        padded = unpacked + bytes(max(0, _OLD_SONGDATA_SIZE - len(unpacked)))
+        min_old = 11_716 if ffver <= 4 else _OLD_SONGDATA_SIZE
+        if len(unpacked) < min_old:
+            raise TruncatedDataError(
+                f"A2M v{ffver} songdata block is truncated: got {len(unpacked)} bytes, expected at least {min_old}."
+            )
+        padded = unpacked if len(unpacked) >= _OLD_SONGDATA_SIZE else (unpacked + bytes(_OLD_SONGDATA_SIZE - len(unpacked)))
         title = _read_pascal_str(padded, 0, 42)
         author = _read_pascal_str(padded, 43, 42)
 
@@ -451,7 +456,15 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
                 disabled_fmreg_cols=dis_cols,
             )
         )
-    while raw_insts and raw_insts[-1].is_empty():
+    ins_4op_flags = bytes(mv[1137182 : 1137182 + _INS_4OP_FLAGS_SIZE]) if ffver >= 12 else bytes(_INS_4OP_FLAGS_SIZE)
+    min_keep_insts = 0
+    if ffver >= 12:
+        n_4op = min(ins_4op_flags[0], _INS_4OP_FLAGS_SIZE - 1, 128)
+        for k in range(n_4op):
+            idx1 = ins_4op_flags[1 + k]
+            if 1 <= idx1 <= A2M_MAX_INSTRUMENTS - 1:
+                min_keep_insts = max(min_keep_insts, idx1 + 1)
+    while len(raw_insts) > min_keep_insts and raw_insts[-1].is_empty():
         raw_insts.pop()
 
     # Shared arpeggio & vibrato macro tables (1..255)
@@ -513,7 +526,6 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
             if pname:
                 pattern_names[p_idx] = pname
 
-    ins_4op_flags = bytes(mv[1137182 : 1137182 + _INS_4OP_FLAGS_SIZE]) if ffver >= 12 else bytes(_INS_4OP_FLAGS_SIZE)
     reserved_data = bytes(mv[1137311 : 1137311 + _RESERVED_DATA_SIZE]) if ffver >= 12 else bytes(_RESERVED_DATA_SIZE)
     if ffver >= 14:
         bpm_rpb = mv[1138335]
@@ -584,10 +596,27 @@ def _parse_a2m_patterns(
                         ev_map[(r, ch)] = (note_s, is_fixed, ins_val, m_def, m_val)
                 raw_pats[pat_idx] = ev_map
 
-        # Second pass: resolve ADSR carrier/modulator switches in playback order (AT2 replace_old_adsr)
+        # Second pass: resolve ADSR carrier/modulator switches in playback order (AT2 replace_old_adsr).
+        # Walk raw_orders following 0x80|target jumps without cycling, and keep (-1, m_val) sentinels
+        # intact until track building so revisited patterns re-apply their F5/F6 toggles.
         adsr_carrier = [False] * 9
         rewritten_pats: set[int] = set()
-        order_seq = [e for e in (raw_orders or []) if e < 0x80 and e in raw_pats]
+        order_seq: list[int] = []
+        if raw_orders:
+            seen_order_pos: set[int] = set()
+            o_pos = 0
+            while 0 <= o_pos < len(raw_orders) and o_pos not in seen_order_pos:
+                seen_order_pos.add(o_pos)
+                entry = raw_orders[o_pos]
+                if entry >= 0x80:
+                    target = entry & 0x7F
+                    if target in seen_order_pos:
+                        break
+                    o_pos = target
+                    continue
+                if entry in raw_pats:
+                    order_seq.append(entry)
+                o_pos += 1
         for pat_idx in order_seq:
             ev_map = raw_pats[pat_idx]
             first_visit = pat_idx not in rewritten_pats
@@ -604,7 +633,6 @@ def _parse_a2m_patterns(
                     if m_def == -1:
                         if r <= patt_break:
                             adsr_carrier[ch] = bool(m_val)
-                        ev_map[(r, ch)] = (note_s, is_fixed, ins_val, 0, 0)
                     elif first_visit and m_def == 35 and (0x20 <= m_val <= 0x5F) and adsr_carrier[ch]:
                         ev_map[(r, ch)] = (note_s, is_fixed, ins_val, 35, m_val + 0x40)
 
@@ -646,13 +674,16 @@ def _parse_a2m_patterns(
                             continue
                         note_s, is_fixed = _decode_a2m_note(note_b)
                         ins_val = (ins_b - 1) if (1 <= ins_b <= A2M_MAX_INSTRUMENTS) else None
-                        if def_b == 22:  # legacy ef_ManualFSlide -> &4x / &5x
+                        if def_b == 22:  # legacy ef_ManualFSlide -> &4x / &5x (M00 is a no-op)
                             if val_b >> 4:
                                 def_b = 36
                                 val_b = 0x40 | (val_b >> 4)
-                            else:
+                            elif val_b & 0x0F:
                                 def_b = 36
                                 val_b = 0x50 | (val_b & 0x0F)
+                            else:
+                                def_b = 0
+                                val_b = 0
                         fx0 = _decode_effect_pair(def_b, val_b)
                         fxs = (fx0,) if fx0 is not None else ()
                         cell = Cell(note=note_s, instrument=ins_val, effects=fxs)

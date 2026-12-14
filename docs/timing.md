@@ -50,8 +50,8 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 
 - **Clock & tempo scaling**:
-  - Base engine rate is `60.0` Hz on NTSC (`machine == 0`), `50.0` Hz on PAL (`machine == 1`), or `float(engine_speed)` when a custom refresh rate is set.
-  - Reference BPM (`base_tempo`) is `150.0` for NTSC and `125.0` for PAL. Effective tick rate is `engine_hz * tempo / base_tempo`, or `engine_hz` directly when `tempo == 0`.
+  - Base engine rate is `60.0` Hz on NTSC (`machine == 0`), `50.0` Hz on PAL (`machine == 1`), or `float(engine_speed)` when a custom refresh rate (`engine_speed > 0`) is set.
+  - Reference BPM (`base_tempo`) is `150.0` for NTSC, `125.0` for PAL, or `2.5 * engine_speed` when a custom `engine_speed` is set. Effective tick rate is `engine_hz * tempo / base_tempo` (which simplifies to `0.4 * tempo` Hz whenever `tempo > 0`), or `engine_hz` directly when `tempo == 0`.
 - **Effects**:
   - `Fxx`: Values `1 <= xx < speed_split_point` (default `32`, `21` in older files) set scalar speed; values `>= speed_split_point` set BPM tempo (`engine_hz * xx / base_tempo`).
   - `Oxx`: Selects groove `xx` (`0..31`) if defined; undefined groove indices are ignored.
@@ -128,10 +128,10 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `tempo` (`1..255`) specifies the playback IRQ tick rate directly in Hz (default `50` Hz; `18` maps to the DOS `18.2` Hz PIT rate).
   - `speed` (`1..255`) specifies ticks per row (default `6`).
 - **Order-list jump markers & dual-column effects**:
-  - Order entries with bit 7 set (`order_jumps[order_idx] = target`) follow jump chains (`0x80 | target`) with circular-jump protection; trailing `0x80` padding jumps back to order `0`.
+  - Order entries with bit 7 set (`order_jumps[order_idx] = target`) follow jump chains (`0x80 | target`) with circular-jump protection; jumps to unvisited orders (including backward jumps) continue playback until cycle detection hits a visited state or the cursor runs past the order list into implicit `0x80` end-of-song padding.
   - `Exx` (`01..FF`): Updates IRQ tempo in Hz (`18 -> 18.2` Hz).
   - `Fxx` (`01..FF`): Updates row speed in ticks per row.
-  - `Bxx`: Jumps to order `xx` (suppressed while a `ZCx`/`ZDx` pattern loop is pending on the same channel/row).
-  - `Dxx`: Breaks to row `min(xx, n_rows - 1)` of the next order.
-  - `ZCx` / `ZDx`: Per-channel pattern loop (`x = 0` marks loop start; `x = 1..F` repeats `x` times).
-  - `&0x` / `&1x`: Pattern delay adding `x` ticks (`&0x`) or `x * speed` ticks (`&1x`) to the current row.
+  - `Bxx`: Jumps to order `xx` (suppressed while a `ZCx`/`ZDx` pattern loop is pending on the same channel/row). When combined with `Dyy` on the same row, jumps to `(order=xx, row=yy)`.
+  - `Dxx`: Breaks to row `xx` of the next order when `xx < n_rows`, wrapping to row `0` when `xx >= n_rows`.
+  - `ZCx` / `ZDx`: Per-channel pattern loop (`x = 0` marks loop start, defaulting to row `0` per pattern when no `ZC0`/`ZD0` precedes it; `x = 1..F` repeats `x` times; simultaneous cross-channel loops respect earlier-channel priority).
+  - `&0x` / `&1x`: Pattern delay adding `max(1, x)` ticks (`&0x`, so `&00` adds 1 tick) or `max(1, x * speed)` ticks (`&1x`, so `&10` adds 1 tick) to the current row.

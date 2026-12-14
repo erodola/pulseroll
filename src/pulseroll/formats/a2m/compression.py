@@ -51,7 +51,7 @@ _SIX_COPYMIN = (0, 16, 80, 336, 1360, 5456)
 
 def decompress_sixpack(data: bytes, max_output: int) -> bytes:
     """Decompress a Sixpack-compressed ``.a2m`` v1/v5 block with strict output bounds."""
-    if len(data) < 2:
+    if len(data) < 2 or len(data) % 2 != 0:
         raise TruncatedDataError("Truncated Sixpack block in A2M module.")
     n_words = len(data) // 2
     words = struct.unpack_from(f"<{n_words}H", data, 0)
@@ -123,7 +123,7 @@ def decompress_sixpack(data: bytes, max_output: int) -> bytes:
         while a <= _SIX_MAXCHAR:
             if ibitcount == 0:
                 if ibufcount >= n_words:
-                    return bytes(out)
+                    raise TruncatedDataError("Truncated Sixpack stream (missing terminate code) in A2M module.")
                 ibitbuffer = words[ibufcount]
                 ibufcount += 1
                 ibitcount = 15
@@ -151,8 +151,7 @@ def decompress_sixpack(data: bytes, max_output: int) -> bytes:
             for bi in range(nbits):
                 if ibitcount == 0:
                     if ibufcount >= n_words:
-                        bits_val = 0
-                        break
+                        raise TruncatedDataError("Truncated Sixpack distance code in A2M module.")
                     ibitbuffer = words[ibufcount]
                     ibufcount += 1
                     ibitcount = 15
@@ -187,9 +186,9 @@ def decompress_lzw(data: bytes, max_output: int) -> bytes:
 
     def next_code() -> int:
         nonlocal bitpos
-        byte_idx = bitpos >> 3
-        if byte_idx >= n:
+        if bitpos + bitshift > n * 8:
             raise TruncatedDataError("Truncated LZW bitstream in A2M module.")
+        byte_idx = bitpos >> 3
         b0 = data[byte_idx]
         b1 = data[byte_idx + 1] if byte_idx + 1 < n else 0
         b2 = data[byte_idx + 2] if byte_idx + 2 < n else 0
@@ -203,6 +202,7 @@ def decompress_lzw(data: bytes, max_output: int) -> bytes:
     limit = 0x200
     prev_code = 0
     first_char = 0
+    initialized = False
     out = bytearray()
 
     while True:
@@ -220,10 +220,14 @@ def decompress_lzw(data: bytes, max_output: int) -> bytes:
                 raise FormatError(f"Invalid LZW initial symbol {code} after clear code.")
             prev_code = code
             first_char = code
+            initialized = True
             if len(out) >= max_output:
                 raise FormatError(f"LZW block decompressed size exceeds {max_output}-byte limit.")
             out.append(code)
             continue
+
+        if not initialized:
+            raise FormatError(f"LZW stream in A2M module missing initial CLEAR (0x100) code (got {code:#x}).")
 
         orig_code = code
         stack: list[int] = []

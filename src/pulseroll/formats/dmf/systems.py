@@ -32,23 +32,40 @@ __all__ = [
     "hz_to_dmf_rate",
 ]
 
+#: DefleMask system ID for legacy Yamaha YMU759 (17 channels).
 DMF_SYSTEM_YMU759 = 0x01
+#: DefleMask system ID for Sega Genesis / Mega Drive (YM2612 + SN76489, 10 channels).
 DMF_SYSTEM_GENESIS = 0x02
+#: DefleMask system ID for Sega Genesis with FM3 extended mode (13 channels).
 DMF_SYSTEM_GENESIS_EXT = 0x42
+#: DefleMask system ID for Sega Master System (SN76489, 4 channels).
 DMF_SYSTEM_SMS = 0x03
+#: DefleMask system ID for Sega Master System + YM2413 OPLL (13 channels).
 DMF_SYSTEM_SMS_OPLL = 0x43
+#: DefleMask system ID for Nintendo Game Boy (4 channels).
 DMF_SYSTEM_GB = 0x04
+#: DefleMask system ID for NEC PC Engine / TurboGrafx-16 (6 channels).
 DMF_SYSTEM_PCE = 0x05
+#: DefleMask system ID for Nintendo NES 2A03 (5 channels).
 DMF_SYSTEM_NES = 0x06
+#: DefleMask system ID for Nintendo NES + VRC7 (11 channels).
 DMF_SYSTEM_NES_VRC7 = 0x46
+#: DefleMask system ID for Nintendo NES + FDS (6 channels).
 DMF_SYSTEM_NES_FDS = 0x86
+#: DefleMask system ID for Commodore 64 SID 8580 (3 channels).
 DMF_SYSTEM_C64_8580 = 0x07
+#: DefleMask system ID for Commodore 64 SID 6581 (3 channels).
 DMF_SYSTEM_C64_6581 = 0x47
+#: DefleMask system ID for Arcade (YM2151 + SegaPCM, 13 channels).
 DMF_SYSTEM_ARCADE = 0x08
+#: DefleMask system ID for SNK Neo Geo (YM2610, 13 channels).
 DMF_SYSTEM_NEOGEO = 0x09
+#: DefleMask system ID for SNK Neo Geo with FM2 extended mode (16 channels).
 DMF_SYSTEM_NEOGEO_EXT = 0x49
+#: DefleMask system ID for MSX2 (AY-3-8910 + Konami SCC, 8 channels).
 DMF_SYSTEM_MSX2 = 0x0A
 
+#: Standard DefleMask PCM sample playback rates in Hz indexed by ``DMFSample.rate`` (``0..5``).
 DMF_SAMPLE_RATES: tuple[int, ...] = (4000, 8000, 11025, 16000, 22050, 32000)
 DMF_SAMPLE_PITCHES: tuple[float, ...] = (
     0.1666666666,

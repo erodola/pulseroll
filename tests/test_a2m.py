@@ -422,14 +422,18 @@ def test_a2m_v091_codec_compression_serializer_and_timing_fixes() -> None:
     s_lp.set_effect(0, 2, 1, "D00")
     assert len(list(s_lp.iter_playback_rows())) == 9
 
-    # Simultaneous ZD1 on two channels completes loop and continues to rows 2..3
+    # Simultaneous ZD1 on two channels applies _no_loop(): ch 0 inner loop (2x) inside ch 1 outer loop (2x) = 4 passes
     s_zd = A2MSong(n_channels=2, n_rows=4, tempo=50, speed=4)
     s_zd.set_effect(0, 0, 0, "ZD0")
     s_zd.set_effect(0, 1, 0, "ZD1")
     s_zd.set_effect(0, 0, 1, "ZD0")
     s_zd.set_effect(0, 1, 1, "ZD1")
     assert [(r.order_idx, r.row) for r in s_zd.iter_playback_rows()] == [
-        (0, 0), (0, 1), (0, 0), (0, 1), (0, 2), (0, 3)
+        (0, 0), (0, 1),
+        (0, 0), (0, 1),
+        (0, 0), (0, 1),
+        (0, 0), (0, 1),
+        (0, 2), (0, 3),
     ]
 
     # 128-order song wraparound stops cleanly instead of replaying order 0 at D04
@@ -493,3 +497,189 @@ def test_a2m_v091_4op_instruments_global_effects_and_fmdata_eq() -> None:
     s_sh.subsong.n_rows = 8  # shrink subsong without resizing track
     s_sh.clear_cell(0, 10, 0)
     assert s_sh.fixed_note_cells == {}
+
+
+def test_a2m_v094_audit_hardening() -> None:
+    from pulseroll.formats.a2m.codec import _decode_a2m_note, _parse_a2m_songdata
+
+    # 1. Truncated v1-v8 songdata blocks & Sixpack streams raise TruncatedDataError (never zero-pad)
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(1, bytes(11_715))
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(4, bytes(2))
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(5, bytes(11_716))
+    with pytest.raises(TruncatedDataError):
+        _parse_a2m_songdata(8, bytes(0))
+    # Exact minimums succeed: 11716 for v1-v4, 11717 for v5-v8
+    assert _parse_a2m_songdata(4, bytes(11_716))["n_channels"] == 9
+    assert _parse_a2m_songdata(5, bytes(11_717))["n_channels"] == 18
+
+    # Sixpack rejects odd-byte blocks and truncated bitstreams (missing terminate / mid-distance EOF)
+    with pytest.raises(TruncatedDataError):
+        decompress_sixpack(b"\x00\x00\x00", 1024)
+    with pytest.raises(TruncatedDataError):
+        decompress_sixpack(b"\x00\x00", 1024)
+
+    # Crafted 2-byte b"\x00\x00" valid-CRC containers for v1/v4/v5/v8 fail probe & load
+    for ffver in (1, 4, 5, 8):
+        b0 = b"\x00\x00"
+        b1 = b"\x00\x00"
+        lens = [len(b0), len(b1)] + ([0, 0, 0] if ffver <= 4 else [0] * 7)
+        crc = compute_a2m_crc32([b0, b1], lens)
+        fmt = "<IBB5H" if ffver <= 4 else "<IBB9H"
+        raw_bad = b"_A2module_" + struct.pack(fmt, crc, ffver, 1, *lens) + b0 + b1
+        assert probe_bytes(raw_bad).supported is False
+        with pytest.raises((TruncatedDataError, FormatError)):
+            load_song_from_bytes(raw_bad)
+
+    # 2. LZW rejects missing initial CLEAR (0x100) and truncated final bit-reads
+    # 9-bit code 0x041 ('A') followed by 0x101 (EOI) without leading 0x100 CLEAR
+    bad_lzw_no_clear = bytes([0x41, 0x02, 0x02])
+    with pytest.raises(FormatError, match="CLEAR"):
+        decompress_lzw(bad_lzw_no_clear, 64)
+    # 9-bit CLEAR (0x100) in only 1 byte (8 bits < 9 bits) -> TruncatedDataError
+    with pytest.raises(TruncatedDataError):
+        decompress_lzw(b"\x00", 64)
+
+    # 3. Playback timing: Bxx + Dyy combined, unvisited backward Bxx/order_jumps, ZCx default row 0, Dxx >= patt_len -> row 0
+    s_bd = A2MSong(n_channels=2, n_rows=8, tempo=50, speed=4)
+    s_bd.append_order_pattern(1)
+    s_bd.append_order_pattern(2)
+    s_bd.set_effect(0, 1, 0, "B02")
+    s_bd.set_effect(0, 1, 1, "D05")
+    # Also test Dyy in earlier channel + Bxx in later channel
+    s_bd.set_effect(2, 6, 0, "D03")
+    s_bd.set_effect(2, 6, 1, "B01")
+    visited_bd = [(r.order_idx, r.row) for r in s_bd.iter_playback_rows()]
+    assert visited_bd[:5] == [(0, 0), (0, 1), (2, 5), (2, 6), (1, 3)]
+
+    # Backward Bxx to unvisited orders: 0 -> B02 -> 2 -> B01 -> 1 -> B03 -> 3
+    s_bw = A2MSong(n_channels=1, n_rows=2, tempo=50, speed=4)
+    s_bw.append_order_pattern(1)
+    s_bw.append_order_pattern(2)
+    s_bw.append_order_pattern(3)
+    s_bw.set_effect(0, 0, 0, "B02")
+    s_bw.set_effect(2, 0, 0, "B01")
+    s_bw.set_effect(1, 0, 0, "B03")
+    assert [(r.order_idx, r.row) for r in s_bw.iter_playback_rows()] == [
+        (0, 0), (2, 0), (1, 0), (3, 0), (3, 1)
+    ]
+
+    # Backward order_jumps to unvisited order: [jump->2, pat1, pat2, jump->1]
+    s_oj = A2MSong(n_channels=1, n_rows=2, tempo=50, speed=4)
+    s_oj.set_order_jump(0, 2)
+    s_oj.append_order_pattern(1)
+    s_oj.append_order_pattern(2)
+    s_oj.append_order_jump(1)
+    assert [(r.order_idx, r.row) for r in s_oj.iter_playback_rows()] == [
+        (2, 0), (2, 1), (1, 0), (1, 1)
+    ]
+
+    # ZCx without preceding ZC0 defaults loop start to row 0
+    s_z0 = A2MSong(n_channels=1, n_rows=4, tempo=50, speed=4)
+    s_z0.set_effect(0, 1, 0, "ZC2")
+    assert [(r.order_idx, r.row) for r in s_z0.iter_playback_rows()] == [
+        (0, 0), (0, 1), (0, 0), (0, 1), (0, 0), (0, 1), (0, 2), (0, 3)
+    ]
+
+    # Dxx with val >= patt_len wraps to row 0
+    s_dw = A2MSong(n_channels=1, n_rows=4, tempo=50, speed=4)
+    s_dw.append_order_pattern(1)
+    s_dw.set_effect(0, 0, 0, "D0A")
+    assert [(r.order_idx, r.row) for r in s_dw.iter_playback_rows()] == [
+        (0, 0), (1, 0), (1, 1), (1, 2), (1, 3)
+    ]
+
+    # 4. Legacy v1-v4 ADSR operator toggle (F5/F6) preserved across pattern revisits & order jumps
+    sd4 = bytearray(11_716)
+    sd4[11586 : 11586 + 128] = bytes([0x80] * 128)
+    # Orders: [0, 1, 0, 0x85, 99(skipped), 2] -> plays pat 0 (F5), pat 1 (F6), pat 0 (F5 again!), jump->5 -> pat 2 (A7 -> Z67)
+    sd4[11586 : 11592] = bytes([0, 1, 0, 0x85, 3, 2])
+    sd4[11714] = 50
+    sd4[11715] = 6
+    pat4 = bytearray(16 * 64 * 9 * 4)
+    # pat 0 row 0 ch 0: F5 (carrier)
+    pat4[0:4] = bytes([0, 0, 0x0F, 0xF5])
+    # pat 1 row 0 ch 0: F6 (modulator)
+    p1 = 1 * 64 * 9 * 4
+    pat4[p1 : p1 + 4] = bytes([0, 0, 0x0F, 0xF6])
+    # pat 2 row 0 ch 0: 0x0F/0xA7 (must become carrier Z67 because revisited pat 0 re-applied F5!)
+    p2 = 2 * 64 * 9 * 4
+    pat4[p2 : p2 + 4] = bytes([37, 1, 0x0F, 0xA7])
+    lens4 = [len(sd4), len(pat4), 0, 0, 0]
+    crc4 = compute_a2m_crc32([bytes(sd4), bytes(pat4)], lens4)
+    raw_v4 = b"_A2module_" + struct.pack("<IBB5H", crc4, 4, 4, *lens4) + bytes(sd4) + bytes(pat4)
+    loaded_v4 = load_song_from_bytes(raw_v4)
+    assert isinstance(loaded_v4, A2MSong)
+    assert loaded_v4.get_cell(5, 0, 0).effects == (Effect("Z", 0x67),)
+
+    # 5. Global effect overwrite guard protects ZCx/ZDx from Z0x..ZBx and &0x/&1x from &2x..&Fx
+    s_g = A2MSong(n_channels=1, n_rows=4)
+    s_g.set_effect(0, 0, 0, "ZC2")
+    with pytest.raises(ValueError, match="global effect"):
+        s_g.set_effect(0, 0, 0, "Z01", if_occupied="replace")
+    with pytest.raises(ValueError, match="global effect"):
+        s_g.set_note(0, 0, 0, "C-4", effect="Z01")
+    s_g.set_effect(0, 0, 0, "ZC3", if_occupied="replace")  # same global family allowed
+    assert s_g.get_cell(0, 0, 0).effects == (Effect("Z", 0xC3),)
+
+    s_g.set_effect(0, 1, 0, "&04")
+    with pytest.raises(ValueError, match="global effect"):
+        s_g.set_effect(0, 1, 0, "&41", if_occupied="replace")
+    s_g.set_effect(0, 1, 0, "&12", if_occupied="replace")  # same global family allowed
+    assert s_g.get_cell(0, 1, 0).effects == (Effect("&", 0x12),)
+
+    # 6. Trailing empty 4-op partner instrument preserved on load & remove_unused_instruments()
+    s_4op = A2MSong(n_channels=6, n_rows=8)
+    s_4op.instruments = [
+        A2MInstrument(name="Primary4Op", fm_data=A2MFMOPLData(ksl_vol_car=12)),
+        A2MInstrument(),  # completely empty partner slot
+    ]
+    s_4op.ins_4op_flags = bytes([1, 1]) + bytes(127)  # 1-based pair (1, 2) -> 0-based (0, 1)
+    s_4op.set_note(0, 0, 0, "C-4", instrument=0)
+    reloaded_4op = load_song_from_bytes(s_4op.to_bytes())
+    assert isinstance(reloaded_4op, A2MSong)
+    assert len(reloaded_4op.instruments) == 2
+    assert reloaded_4op.get_used_instruments() == [0, 1]
+    assert reloaded_4op.remove_unused_instruments() == {0: 0, 1: 1}
+    assert len(reloaded_4op.instruments) == 2
+
+    # 7. _decode_a2m_note handles 0x80 (keyoff) and 0x90 (not keyoff / not fixed note)
+    assert _decode_a2m_note(0x80) == ("off", False)
+    assert _decode_a2m_note(0xFF) == ("off", False)
+    assert _decode_a2m_note(0x90) == ("", False)
+    assert _decode_a2m_note(0x91) == ("C-1", True)
+
+    # 8. A2MFMRegEntry.to_bytes() validation parity
+    entry = A2MFMRegEntry(freq_slide=10, panning=1, duration=4)
+    entry.freq_slide = True
+    with pytest.raises(TypeError):
+        entry.to_bytes()
+    entry.freq_slide = 10
+    entry.panning = 300
+    with pytest.raises(ValueError):
+        entry.to_bytes()
+    entry.panning = 1
+    entry.fm_data = "bad"  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        entry.to_bytes()
+
+    # 9. v5-v8 legacy M00 (ef_ManualFSlide with param 0x00) migrates to no-op instead of &50
+    sd8 = bytearray(11_717)
+    sd8[11586 : 11586 + 128] = bytes([0x80] * 128)
+    sd8[11586] = 0
+    sd8[11714] = 50
+    sd8[11715] = 6
+    pat8 = bytearray(8 * 18 * 64 * 4)
+    pat8[0:4] = bytes([37, 1, 22, 0x00])  # M00 -> no-op
+    pat8[4:8] = bytes([0, 0, 22, 0x03])   # M03 -> &53
+    pat8[8:12] = bytes([0, 0, 22, 0x20])  # M20 -> &42
+    lens8 = [len(sd8), len(pat8)] + [0] * 7
+    crc8 = compute_a2m_crc32([bytes(sd8), bytes(pat8)], lens8)
+    raw_v8 = b"_A2module_" + struct.pack("<IBB9H", crc8, 8, 1, *lens8) + bytes(sd8) + bytes(pat8)
+    loaded_v8 = load_song_from_bytes(raw_v8)
+    assert isinstance(loaded_v8, A2MSong)
+    assert loaded_v8.get_cell(0, 0, 0).effects == ()
+    assert loaded_v8.get_cell(0, 1, 0).effects == (Effect("&", 0x53),)
+    assert loaded_v8.get_cell(0, 2, 0).effects == (Effect("&", 0x42),)

@@ -35,6 +35,7 @@ class _UnsetType:
         return "UNSET"
 
 
+#: Sentinel distinguishing omitted optional arguments from explicit ``None``.
 UNSET: Any = _UnsetType()
 
 TSong = TypeVar("TSong", bound="Song")
@@ -231,6 +232,10 @@ class Song(ABC):
 
     def _is_global_effect(self, effect: Effect) -> bool:
         return effect.code in self.GLOBAL_EFFECT_CODES
+
+    def _same_global_effect_family(self, existing: Effect, replacement: Effect) -> bool:
+        """Return True if ``replacement`` may overwrite global ``existing`` under ``if_occupied='replace'``."""
+        return existing.code == replacement.code
 
     def _effective_n_orders(self, sub: Subsong) -> int:
         return sub.n_orders
@@ -433,7 +438,11 @@ class Song(ABC):
             if coerced is not None:
                 tr = sub.get_track(ch, track_idx)
                 existing = None if (tr is None or r >= tr.n_rows) else tr.peek_cell(r).get_effect(col)
-                if existing is not None and self._is_global_effect(existing) and existing.code != coerced.code:
+                if (
+                    existing is not None
+                    and self._is_global_effect(existing)
+                    and not self._same_global_effect_family(existing, coerced)
+                ):
                     raise ValueError(
                         f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
                         "clear it explicitly or use if_occupied='free_column'/'free_channel'."
@@ -512,7 +521,7 @@ class Song(ABC):
                     f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {self._format_effect(existing)!r}."
                 )
             if if_occupied == "replace" and existing is not None:
-                if self._is_global_effect(existing) and existing.code != coerced.code:
+                if self._is_global_effect(existing) and not self._same_global_effect_family(existing, coerced):
                     raise ValueError(
                         f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
                         "clear it explicitly or use if_occupied='free_column'/'free_channel'."

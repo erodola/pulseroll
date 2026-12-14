@@ -14,15 +14,23 @@ from ...types import OrderMatrix, Subsong, Track
 BTM_MAGIC = b"BambooTrackerMod"
 BTM_LATEST_VERSION_BCD = 0x010601  # v1.6.1
 
-BTM_SONG_STANDARD = 0       # 16 channels: 6 FM + 3 SSG + 6 Rhythm + 1 ADPCM
-BTM_SONG_FM3_EXPANDED = 1   # 19 channels: FM1-2 + 4xFM3-OP + FM4-6 + 3 SSG + 6 Rhythm + 1 ADPCM
+#: Standard 16-channel YM2608 song mode (6 FM + 3 SSG + 6 Rhythm + 1 ADPCM).
+BTM_SONG_STANDARD = 0
+#: FM3-expanded 19-channel YM2608 song mode (FM3 split into 4 independent operator channels).
+BTM_SONG_FM3_EXPANDED = 1
 
+#: Instrument type code for YM2608 4-operator FM instruments.
 BTM_INST_FM = 0
+#: Instrument type code for YM2608 SSG (PSG) instruments.
 BTM_INST_SSG = 1
+#: Instrument type code for YM2608 ADPCM sample instruments.
 BTM_INST_ADPCM = 2
+#: Instrument type code for YM2608 ADPCM drumkit instruments.
 BTM_INST_DRUMKIT = 3
 
+#: Mixer preset code indicating unspecified/default FM/SSG balance.
 BTM_MIXER_UNSPECIFIED = 0
+#: Mixer preset code indicating custom dB FM/SSG balance levels.
 BTM_MIXER_CUSTOM = 1
 BTM_MIXER_PC9821_PC9801_86 = 2
 BTM_MIXER_PC9821_SPEAK_BOARD = 3

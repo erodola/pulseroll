@@ -14,7 +14,7 @@ from ...types import Cell, OrderMatrix, Subsong, Track
 from .instruments import AHXInstrument, PListEntry
 
 if TYPE_CHECKING:
-    from .song import _AHXBaseSong
+    from .song import AHXSong, HVLSong, _AHXBaseSong
 
 __all__ = [
     "is_damaged_ahx",
@@ -217,7 +217,7 @@ def _ahx_fx_encode(code4: int) -> int:
     raise FormatError(f"PList effect code {code4} is not representable in AHX format (valid: 0..5, 12, 15).")
 
 
-def load_ahx_or_hvl(song: _AHXBaseSong, data: bytes, *, expect_hvl: bool) -> None:
+def load_ahx_or_hvl(song: AHXSong | HVLSong, data: bytes, *, expect_hvl: bool) -> None:
     """Parse an AHX or HivelyTracker binary module into ``song``."""
     if expect_hvl:
         problem = _hvl_header_problem(data)
@@ -727,9 +727,11 @@ def _serialize_common(song: _AHXBaseSong, *, is_hvl: bool) -> bytes:
     return bytes(raw_buf)
 
 
-def serialize_ahx(song: _AHXBaseSong) -> bytes:
+def serialize_ahx(song: AHXSong | HVLSong) -> bytes:
+    """Serialize an :class:`~pulseroll.AHXSong` to canonical AHX binary bytes."""
     return _serialize_common(song, is_hvl=False)
 
 
-def serialize_hvl(song: _AHXBaseSong) -> bytes:
+def serialize_hvl(song: AHXSong | HVLSong) -> bytes:
+    """Serialize an :class:`~pulseroll.HVLSong` to canonical HVL binary bytes."""
     return _serialize_common(song, is_hvl=True)

@@ -10,12 +10,18 @@ from ..._validation import validate_bool, validate_int
 A2M_MAGIC: bytes = b"_A2module_"
 A2M_MIN_VERSION: int = 1
 A2M_MAX_VERSION: int = 14
+#: Canonical AdLib Tracker II format version emitted by :func:`serialize_a2m` (v14).
 A2M_CANONICAL_VERSION: int = 14
 
+#: Maximum number of channels in an AdLib Tracker II module (20).
 A2M_MAX_CHANNELS: int = 20
+#: Maximum number of rows per pattern in an AdLib Tracker II module (256).
 A2M_MAX_ROWS: int = 256
+#: Maximum number of patterns in an AdLib Tracker II module (128).
 A2M_MAX_PATTERNS: int = 128
+#: Maximum number of order-list entries in an AdLib Tracker II module (128).
 A2M_MAX_ORDERS: int = 128
+#: Maximum number of instruments in an AdLib Tracker II module (255).
 A2M_MAX_INSTRUMENTS: int = 255
 A2M_MAX_MACRO_TABLES: int = 255
 A2M_MAX_MACRO_STEPS: int = 255
@@ -26,7 +32,9 @@ A2M_DEFAULT_SPEED: int = 6
 A2M_DEFAULT_PATT_LEN: int = 64
 A2M_DEFAULT_CHANNELS: int = 18
 
+#: Default melodic channel names (``"OPL 1"`` through ``"OPL 20"``).
 A2M_CHANNEL_NAMES: tuple[str, ...] = tuple(f"OPL {i}" for i in range(1, A2M_MAX_CHANNELS + 1))
+#: Channel names in OPL percussion mode (15 melodic channels plus ``BD``, ``SD``, ``TT``, ``TC``, ``HH``).
 A2M_PERCUSSION_CHANNEL_NAMES: tuple[str, ...] = (
     *(f"OPL {i}" for i in range(1, 16)),
     "BD",
@@ -206,7 +214,12 @@ class A2MFMRegEntry:
         return self.fm_data.is_zero() and self.freq_slide == 0 and self.panning == 0 and self.duration == 0
 
     def to_bytes(self) -> bytes:
-        return self.fm_data.to_bytes() + struct.pack("<hBB", self.freq_slide, self.panning, self.duration)
+        if not isinstance(self.fm_data, A2MFMOPLData):
+            raise TypeError(f"Expected A2MFMOPLData for fm_data, got {type(self.fm_data).__name__}.")
+        fslide = validate_int(self.freq_slide, min_value=-32768, max_value=32767, name="freq_slide")
+        pan = validate_int(self.panning, min_value=0, max_value=255, name="panning")
+        dur = validate_int(self.duration, min_value=0, max_value=255, name="duration")
+        return self.fm_data.to_bytes() + struct.pack("<hBB", fslide, pan, dur)
 
     @classmethod
     def from_bytes(cls, raw: bytes | memoryview) -> A2MFMRegEntry:

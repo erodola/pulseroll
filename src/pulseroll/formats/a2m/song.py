@@ -268,6 +268,18 @@ class A2MSong(Song):
             return True
         return False
 
+    def _same_global_effect_family(self, existing: Effect, replacement: Effect) -> bool:
+        e_code = existing.code.upper() if (existing.code.isascii() and existing.code.isalpha()) else existing.code
+        r_code = (
+            replacement.code.upper() if (replacement.code.isascii() and replacement.code.isalpha()) else replacement.code
+        )
+        if e_code != r_code:
+            return False
+        if e_code in ("Z", "&"):
+            # Only allow replacing global ZCx/ZDx with another ZCx/ZDx and global &0x/&1x with another &0x/&1x.
+            return self._is_global_effect(replacement)
+        return True
+
     def _discard_fixed_note(self, pat_idx: int, row: int, channel: int) -> None:
         s = self.fixed_note_cells.get(pat_idx)
         if s is not None:
@@ -345,7 +357,13 @@ class A2MSong(Song):
             self.orders.set(o, ch, p)
 
     def set_order_jump(self, order_idx: int, target_order: int) -> None:
-        """Mark ``order_idx`` as an A2M order-list jump marker (``0x80 | target_order``)."""
+        """Mark ``order_idx`` as an A2M order-list jump marker (``0x80 | target_order``).
+
+        Note: In the A2M binary format the 128-byte order table has no separate
+        length field and pads unused trailing slots with ``0x80`` (jump to order 0).
+        A trailing jump to ``target_order=0`` is therefore indistinguishable on the
+        wire from end-of-song padding and is trimmed on reload.
+        """
         o = validate_int(order_idx, min_value=0, max_value=self.n_orders - 1, name="order_idx")
         t = validate_int(target_order, min_value=0, max_value=A2M_MAX_ORDERS - 1, name="target_order")
         self.order_jumps[o] = t
@@ -361,7 +379,12 @@ class A2MSong(Song):
         return self.n_orders - 1
 
     def append_order_jump(self, target_order: int) -> int:
-        """Append a jump marker entry (``0x80 | target_order``) to the order list."""
+        """Append a jump marker entry (``0x80 | target_order``) to the order list.
+
+        Note: A trailing jump to ``target_order=0`` encodes identically to A2M's
+        ``0x80`` trailing order-table padding and is stripped on reload unless
+        followed by another order entry.
+        """
         if self.n_orders >= A2M_MAX_ORDERS:
             raise ValueError(f"A2M supports at most {A2M_MAX_ORDERS} order list entries.")
         t = validate_int(target_order, min_value=0, max_value=A2M_MAX_ORDERS - 1, name="target_order")
@@ -619,28 +642,24 @@ class A2MSong(Song):
         patt_len = sub.n_rows
         n_ch = sub.n_channels
 
-        def _resolve_order(start_o: int) -> tuple[int | None, bool]:
-            """Resolve 0x80|target jump chains (matching AT2 set_current_order)."""
-            looped_back = False
+        def _resolve_order(start_o: int) -> int | None:
+            """Resolve ``0x80 | target`` jump chains, returning ``None`` on song end or circular chains."""
             if start_o < 0 or start_o >= A2M_MAX_ORDERS:
-                looped_back = True
-                cur = 0
-            else:
-                cur = start_o
-            for _ in range(A2M_MAX_ORDERS):
+                return None
+            cur = start_o
+            seen_jumps: set[int] = set()
+            while True:
                 if cur >= n_orders:
-                    # Implicit trailing 0x80 padding jumps back to order 0
-                    looped_back = True
-                    cur = 0
+                    # Implicit trailing 0x80 padding marks end of song
+                    return None
                 if cur not in self.order_jumps:
-                    return cur, looped_back
-                nxt = self.order_jumps[cur]
-                if nxt <= cur:
-                    looped_back = True
-                cur = nxt
-            return None, True
+                    return cur
+                if cur in seen_jumps:
+                    return None
+                seen_jumps.add(cur)
+                cur = self.order_jumps[cur]
 
-        first_order_opt, _ = _resolve_order(0)
+        first_order_opt = _resolve_order(0)
         if first_order_opt is None:
             return
         first_order = first_order_opt
@@ -652,8 +671,8 @@ class A2MSong(Song):
         time_sec = 0.0
         visit_idx = 0
 
-        # Per-channel ZCx / ZDx pattern loop state (reset on order change)
-        loop_start: list[int | None] = [None] * n_ch
+        # Per-channel ZCx / ZDx pattern loop state (defaults to row 0 per pattern, reset on order change)
+        loop_start: list[int] = [0] * n_ch
         loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
         visited: set[tuple[int, int, tuple[tuple[int, int, int], ...]]] = set()
 
@@ -704,7 +723,7 @@ class A2MSong(Song):
             # Process effect column 0 across all channels first, then column 1 (matching AT2 play_line)
             pos_jump: int | None = None
             pat_break: int | None = None
-            loop_back_channels: list[int] = []
+            loop_back_ch: int | None = None
             delay_kind: str | None = None
             delay_val = 0
 
@@ -722,25 +741,23 @@ class A2MSong(Song):
                         if val > 0:
                             tempo = val
                     elif code == "B":
-                        if _no_loop(ch, row) and not loop_back_channels:
+                        if _no_loop(ch, row) and loop_back_ch is None:
                             pos_jump = val
-                            pat_break = None
                     elif code == "D":
-                        if _no_loop(ch, row) and not loop_back_channels:
-                            pat_break = min(val, patt_len - 1)
-                            pos_jump = None
+                        if _no_loop(ch, row) and loop_back_ch is None:
+                            pat_break = val if val < patt_len else 0
                     elif code == "Z":
                         hi = (val >> 4) & 0x0F
                         lo = val & 0x0F
                         if hi in (0xC, 0xD):
                             if lo == 0:
                                 loop_start[ch] = row
-                            elif loop_start[ch] is not None:
+                            elif _no_loop(ch, row):
                                 if row not in loop_rem[ch]:
                                     loop_rem[ch][row] = lo
                                 if loop_rem[ch][row] > 0:
-                                    if ch not in loop_back_channels:
-                                        loop_back_channels.append(ch)
+                                    if loop_back_ch is None or ch < loop_back_ch:
+                                        loop_back_ch = ch
                                     pos_jump = None
                                     pat_break = None
                                 elif hi == 0xD:
@@ -782,27 +799,26 @@ class A2MSong(Song):
             visit_idx += 1
 
             # Advance playback cursor
-            if loop_back_channels:
-                target_row = loop_start[loop_back_channels[-1]]
-                assert target_row is not None
-                for lch in loop_back_channels:
-                    if loop_rem[lch].get(row, 0) > 0:
-                        loop_rem[lch][row] -= 1
+            if loop_back_ch is not None:
+                target_row = loop_start[loop_back_ch]
+                if loop_rem[loop_back_ch].get(row, 0) > 0:
+                    loop_rem[loop_back_ch][row] -= 1
                 row = target_row
             elif pos_jump is not None:
-                loop_start = [None] * n_ch
-                loop_rem = [{} for _ in range(n_ch)]
-                nxt_opt, looped = _resolve_order(pos_jump)
-                if nxt_opt is None or looped or nxt_opt <= order:
-                    break
-                order = nxt_opt
-                row = 0
-            elif pat_break is not None or row + 1 >= patt_len:
-                loop_start = [None] * n_ch
+                loop_start = [0] * n_ch
                 loop_rem = [{} for _ in range(n_ch)]
                 nxt_row = pat_break if pat_break is not None else 0
-                nxt_opt, looped = _resolve_order(order + 1)
-                if nxt_opt is None or looped:
+                nxt_opt = _resolve_order(pos_jump)
+                if nxt_opt is None:
+                    break
+                order = nxt_opt
+                row = nxt_row
+            elif pat_break is not None or row + 1 >= patt_len:
+                loop_start = [0] * n_ch
+                loop_rem = [{} for _ in range(n_ch)]
+                nxt_row = pat_break if pat_break is not None else 0
+                nxt_opt = _resolve_order(order + 1)
+                if nxt_opt is None:
                     break
                 order = nxt_opt
                 row = nxt_row
