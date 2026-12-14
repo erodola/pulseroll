@@ -37,6 +37,7 @@ __all__ = [
 
 DEFAULT_VT2_CHIP_FREQ = 1_750_000
 DEFAULT_VT2_INT_FREQ = 50_000  # 50.000 Hz in millihertz
+DEFAULT_VT2_PAT_LEN = 64
 
 VT2_NOTE_TABLE_NAMES: dict[int, str] = {
     0: "ProTracker 3.3 / 3.4",
@@ -46,12 +47,11 @@ VT2_NOTE_TABLE_NAMES: dict[int, str] = {
     4: "Natural",
 }
 
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
 _HEX_DIGITS = frozenset("0123456789ABCDEF")
 _SAMPLE_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
-_SAMPLE_CHAR_MAP = {ch: idx for idx, ch in enumerate(_SAMPLE_CHARS)}
-_SAMPLE_CHAR_MAP["."] = 0
-
-_SECTION_RE = re.compile(r"^\[(Ornament|Sample|Pattern)(\d+)\]$", re.IGNORECASE)
+_SECTION_RE = re.compile(r"^\[(Ornament|Sample|Pattern)([0-9]+)\]$", re.IGNORECASE | re.ASCII)
 _NOTE_NAMES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _KNOWN_HEADER_KEYS = frozenset(
     {
@@ -70,28 +70,117 @@ _KNOWN_HEADER_KEYS = frozenset(
     }
 )
 
-# Standard AY-3-8910 / ProTracker 3.5+ note period table (C-1..B-8) for 48-char EnvelopeAsNote decoding.
-_PT3_BASE_PERIODS: tuple[int, ...] = (
-    0x0EF8, 0x0E10, 0x0D60, 0x0C80, 0x0BD8, 0x0B28, 0x0A88, 0x09F0, 0x0960, 0x08E0, 0x0858, 0x07E0,
+# All 5 official 96-entry Vortex Tracker II AY-3-8910 note period tables (C-1..B-8).
+_VT2_NOTE_TABLES: tuple[tuple[int, ...], ...] = (
+    # Table 0: ProTracker 3.4x - 3.5x (PT)
+    (
+        0x0C22, 0x0B73, 0x0ACF, 0x0A33, 0x09A1, 0x0917, 0x0894, 0x0819, 0x07A4, 0x0737, 0x06CF, 0x066D,
+        0x0611, 0x05BA, 0x0567, 0x051A, 0x04D0, 0x048B, 0x044A, 0x040C, 0x03D2, 0x039B, 0x0367, 0x0337,
+        0x0308, 0x02DD, 0x02B4, 0x028D, 0x0268, 0x0246, 0x0225, 0x0206, 0x01E9, 0x01CE, 0x01B4, 0x019B,
+        0x0184, 0x016E, 0x015A, 0x0146, 0x0134, 0x0123, 0x0112, 0x0103, 0x00F5, 0x00E7, 0x00DA, 0x00CE,
+        0x00C2, 0x00B7, 0x00AD, 0x00A3, 0x009A, 0x0091, 0x0089, 0x0082, 0x007A, 0x0073, 0x006D, 0x0067,
+        0x0061, 0x005C, 0x0056, 0x0052, 0x004D, 0x0049, 0x0045, 0x0041, 0x003D, 0x003A, 0x0036, 0x0033,
+        0x0031, 0x002E, 0x002B, 0x0029, 0x0027, 0x0024, 0x0022, 0x0020, 0x001F, 0x001D, 0x001B, 0x001A,
+        0x0018, 0x0017, 0x0016, 0x0014, 0x0013, 0x0012, 0x0011, 0x0010, 0x000F, 0x000E, 0x000D, 0x000C,
+    ),
+    # Table 1: Sound Tracker (ST)
+    (
+        0x0EF8, 0x0E10, 0x0D60, 0x0C80, 0x0BD8, 0x0B28, 0x0A88, 0x09F0, 0x0960, 0x08E0, 0x0858, 0x07E0,
+        0x077C, 0x0708, 0x06B0, 0x0640, 0x05EC, 0x0594, 0x0544, 0x04F8, 0x04B0, 0x0470, 0x042C, 0x03FD,
+        0x03BE, 0x0384, 0x0358, 0x0320, 0x02F6, 0x02CA, 0x02A2, 0x027C, 0x0258, 0x0238, 0x0216, 0x01F8,
+        0x01DF, 0x01C2, 0x01AC, 0x0190, 0x017B, 0x0165, 0x0151, 0x013E, 0x012C, 0x011C, 0x010A, 0x00FC,
+        0x00EF, 0x00E1, 0x00D6, 0x00C8, 0x00BD, 0x00B2, 0x00A8, 0x009F, 0x0096, 0x008E, 0x0085, 0x007E,
+        0x0077, 0x0070, 0x006B, 0x0064, 0x005E, 0x0059, 0x0054, 0x004F, 0x004B, 0x0047, 0x0042, 0x003F,
+        0x003B, 0x0038, 0x0035, 0x0032, 0x002F, 0x002C, 0x002A, 0x0027, 0x0025, 0x0023, 0x0021, 0x001F,
+        0x001D, 0x001C, 0x001A, 0x0019, 0x0017, 0x0016, 0x0015, 0x0013, 0x0012, 0x0011, 0x0010, 0x000F,
+    ),
+    # Table 2: ASM / PSC
+    (
+        0x0D10, 0x0C55, 0x0BA4, 0x0AFC, 0x0A5F, 0x09CA, 0x093D, 0x08B8, 0x083B, 0x07C5, 0x0755, 0x06EC,
+        0x0688, 0x062A, 0x05D2, 0x057E, 0x052F, 0x04E5, 0x049E, 0x045C, 0x041D, 0x03E2, 0x03AB, 0x0376,
+        0x0344, 0x0315, 0x02E9, 0x02BF, 0x0298, 0x0272, 0x024F, 0x022E, 0x020F, 0x01F1, 0x01D5, 0x01BB,
+        0x01A2, 0x018B, 0x0174, 0x0160, 0x014C, 0x0139, 0x0128, 0x0117, 0x0107, 0x00F9, 0x00EB, 0x00DD,
+        0x00D1, 0x00C5, 0x00BA, 0x00B0, 0x00A6, 0x009D, 0x0094, 0x008C, 0x0084, 0x007C, 0x0075, 0x006F,
+        0x0069, 0x0063, 0x005D, 0x0058, 0x0053, 0x004E, 0x004A, 0x0046, 0x0042, 0x003E, 0x003B, 0x0037,
+        0x0034, 0x0031, 0x002F, 0x002C, 0x0029, 0x0027, 0x0025, 0x0023, 0x0021, 0x001F, 0x001D, 0x001C,
+        0x001A, 0x0019, 0x0017, 0x0016, 0x0015, 0x0014, 0x0012, 0x0011, 0x0010, 0x000F, 0x000E, 0x000D,
+    ),
+    # Table 3: Real / ProTracker 3.4x - 3.5x (REAL)
+    (
+        0x0CDA, 0x0C22, 0x0B73, 0x0ACF, 0x0A33, 0x09A1, 0x0917, 0x0894, 0x0819, 0x07A4, 0x0737, 0x06CF,
+        0x066D, 0x0611, 0x05BA, 0x0567, 0x051A, 0x04D0, 0x048B, 0x044A, 0x040C, 0x03D2, 0x039B, 0x0367,
+        0x0337, 0x0308, 0x02DD, 0x02B4, 0x028D, 0x0268, 0x0246, 0x0225, 0x0206, 0x01E9, 0x01CE, 0x01B4,
+        0x019B, 0x0184, 0x016E, 0x015A, 0x0146, 0x0134, 0x0123, 0x0112, 0x0103, 0x00F5, 0x00E7, 0x00DA,
+        0x00CE, 0x00C2, 0x00B7, 0x00AD, 0x00A3, 0x009A, 0x0091, 0x0089, 0x0082, 0x007A, 0x0073, 0x006D,
+        0x0067, 0x0061, 0x005C, 0x0056, 0x0052, 0x004D, 0x0049, 0x0045, 0x0041, 0x003D, 0x003A, 0x0036,
+        0x0033, 0x0031, 0x002E, 0x002B, 0x0029, 0x0027, 0x0024, 0x0022, 0x0020, 0x001F, 0x001D, 0x001B,
+        0x001A, 0x0018, 0x0017, 0x0016, 0x0014, 0x0013, 0x0012, 0x0011, 0x0010, 0x000F, 0x000E, 0x000D,
+    ),
+    # Table 4: Natural Cmaj/Am
+    (
+        2880, 2700, 2560, 2400, 2304, 2160, 2025, 1920, 1800, 1728, 1620, 1536,
+        1440, 1350, 1280, 1200, 1152, 1080, 1013, 960, 900, 864, 810, 768,
+        720, 675, 640, 600, 576, 540, 506, 480, 450, 432, 405, 384,
+        360, 338, 320, 300, 288, 270, 253, 240, 225, 216, 203, 192,
+        180, 169, 160, 150, 144, 135, 127, 120, 113, 108, 101, 96,
+        90, 84, 80, 75, 72, 68, 63, 60, 56, 54, 51, 48,
+        45, 42, 40, 38, 36, 34, 32, 30, 28, 27, 25, 24,
+        23, 21, 20, 19, 18, 17, 16, 15, 14, 14, 13, 12,
+    ),
 )
 
 
-def _vt2_note_to_env_period(note_idx: int) -> int:
-    octave = note_idx // 12
-    tone = _PT3_BASE_PERIODS[note_idx % 12] >> octave
+def _vt2_note_to_env_period(note_idx: int, note_table: int = 1) -> int:
+    table = _VT2_NOTE_TABLES[note_table] if 0 <= note_table < len(_VT2_NOTE_TABLES) else _VT2_NOTE_TABLES[1]
+    tone = table[note_idx]
     return max(0, min(0xFFFF, round(tone / 16.0)))
 
 
-def _decode_vt2_text(data: bytes) -> str:
+def _parse_ascii_int(
+    token: str,
+    *,
+    min_value: int,
+    max_value: int,
+    name: str,
+    allow_sign: bool = False,
+    max_digits: int = 16,
+) -> int:
+    s = token.strip()
+    if not s:
+        raise FormatError(f"Empty integer value for {name}.")
+    digits = s[1:] if (allow_sign and s[0] in "+-") else s
+    if not digits or len(digits) > max_digits or not (digits.isascii() and digits.isdigit()):
+        raise FormatError(f"Invalid integer {token!r} for {name}.")
+    val = int(s, 10)
+    if val < min_value or val > max_value:
+        raise FormatError(f"VT2 {name} value {val} out of range {min_value}..{max_value}.")
+    return val
+
+
+def _decode_vt2_text(data: bytes, *, is_prefix: bool = False) -> str:
     if b"\x00" in data:
         raise FormatError("Vortex Tracker II (.vt2) text module must not contain NUL bytes.")
+    buf = data
+    if is_prefix and len(buf) > 0:
+        # Trim an incomplete trailing multi-byte UTF-8 sequence so prefix slicing
+        # does not force a spurious CP1251 fallback on valid UTF-8 files.
+        trim = 0
+        while trim < 3 and trim < len(buf) and (buf[len(buf) - 1 - trim] & 0xC0) == 0x80:
+            trim += 1
+        if trim < len(buf) and (buf[len(buf) - 1 - trim] & 0x80) != 0:
+            lead = buf[len(buf) - 1 - trim]
+            expected = 2 if (lead & 0xE0) == 0xC0 else (3 if (lead & 0xF0) == 0xE0 else (4 if (lead & 0xF8) == 0xF0 else 1))
+            if trim + 1 < expected:
+                buf = buf[: len(buf) - 1 - trim]
     try:
-        return data.decode("utf-8-sig")
+        return buf.decode("utf-8-sig")
     except UnicodeDecodeError:
+        if buf.startswith(b"\xef\xbb\xbf"):
+            buf = buf[3:]
         try:
-            return data.decode("cp1251")
+            return buf.decode("cp1251")
         except UnicodeDecodeError:
-            return data.decode("latin-1")
+            return buf.decode("latin-1")
 
 
 def _parse_play_order(raw: str) -> tuple[list[int], int]:
@@ -108,11 +197,7 @@ def _parse_play_order(raw: str) -> tuple[list[int], int]:
         if tok[0] in ("L", "l"):
             is_loop = True
             tok = tok[1:].strip()
-        if not tok or not tok.isdigit():
-            raise FormatError(f"Invalid pattern index {token!r} in VT2 PlayOrder.")
-        pat_idx = int(tok)
-        if pat_idx < 0 or pat_idx > 255:
-            raise FormatError(f"VT2 PlayOrder pattern index {pat_idx} out of range 0..255.")
+        pat_idx = _parse_ascii_int(tok, min_value=0, max_value=255, name="PlayOrder pattern index", max_digits=6)
         if is_loop:
             loop_pos = len(orders)
         orders.append(pat_idx)
@@ -127,10 +212,12 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
     Returns ``(metadata, has_vt2_signature, error_or_None)``.
     """
     metadata: dict[str, object] = {}
-    if not data or b"\x00" in data[:8192]:
+    if not data or b"\x00" in data:
         return metadata, False, "Not a plain-text Vortex Tracker II (.vt2) module."
+    # Scan up to 64 KiB so large [Module] headers with extra metadata still probe cleanly.
+    window = min(len(data), 65536)
     try:
-        text = _decode_vt2_text(data[:8192])
+        text = _decode_vt2_text(data[:window], is_prefix=(window < len(data)))
     except FormatError as exc:
         return metadata, False, str(exc)
 
@@ -164,44 +251,38 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
             return metadata, has_vt2_key, f"Malformed [Module] line (missing '='): {line!r}."
         key_raw, val_raw = line.split("=", 1)
         key = key_raw.strip().upper()
+        if not key:
+            return metadata, has_vt2_key, f"Empty key in [Module] line: {line!r}."
         val = val_raw.strip()
-        if key == "VORTEXTRACKERII":
-            if val not in ("0", "1"):
-                return metadata, True, f"Invalid VortexTrackerII header flag {val!r}."
-            has_vt2_key = True
-            metadata["vortex_header"] = val != "0"
-        elif key == "VERSION":
-            if not val:
-                return metadata, has_vt2_key, "Empty Version field in [Module]."
-            metadata["version"] = val
-        elif key == "TITLE":
-            metadata["title"] = val
-        elif key == "AUTHOR":
-            metadata["author"] = val
-        elif key == "NOTETABLE":
-            if not val.isdigit() or not (0 <= int(val) <= 4):
-                return metadata, has_vt2_key, f"Invalid VT2 NoteTable {val!r} (must be 0..4)."
-            metadata["note_table"] = int(val)
-        elif key == "CHIPFREQ":
-            if not val.isdigit() or int(val) < 1:
-                return metadata, has_vt2_key, f"Invalid VT2 ChipFreq {val!r}."
-            metadata["chip_freq"] = int(val)
-        elif key == "INTFREQ":
-            if not val.isdigit() or int(val) < 1:
-                return metadata, has_vt2_key, f"Invalid VT2 IntFreq {val!r}."
-            metadata["int_freq"] = int(val)
-        elif key == "SPEED":
-            if not val.isdigit() or not (1 <= int(val) <= 255):
-                return metadata, has_vt2_key, f"Invalid VT2 Speed {val!r} (must be 1..255)."
-            metadata["speed"] = int(val)
-        elif key == "PLAYORDER":
-            try:
+        try:
+            if key == "VORTEXTRACKERII":
+                if val not in ("0", "1"):
+                    return metadata, True, f"Invalid VortexTrackerII header flag {val!r}."
+                has_vt2_key = True
+                metadata["vortex_header"] = val != "0"
+            elif key == "VERSION":
+                if not val:
+                    return metadata, has_vt2_key, "Empty Version field in [Module]."
+                metadata["version"] = val
+            elif key == "TITLE":
+                metadata["title"] = val_raw.lstrip()
+            elif key == "AUTHOR":
+                metadata["author"] = val_raw.lstrip()
+            elif key == "NOTETABLE":
+                metadata["note_table"] = _parse_ascii_int(val, min_value=0, max_value=4, name="NoteTable")
+            elif key == "CHIPFREQ":
+                metadata["chip_freq"] = _parse_ascii_int(val, min_value=1, max_value=100_000_000, name="ChipFreq")
+            elif key == "INTFREQ":
+                metadata["int_freq"] = _parse_ascii_int(val, min_value=100, max_value=10_000_000, name="IntFreq")
+            elif key == "SPEED":
+                metadata["speed"] = _parse_ascii_int(val, min_value=1, max_value=255, name="Speed")
+            elif key == "PLAYORDER":
                 orders, loop_pos = _parse_play_order(val)
-            except FormatError as exc:
-                return metadata, has_vt2_key, str(exc)
-            has_play_order = True
-            metadata["n_orders"] = len(orders)
-            metadata["restart_order"] = loop_pos
+                has_play_order = True
+                metadata["n_orders"] = len(orders)
+                metadata["restart_order"] = loop_pos
+        except FormatError as exc:
+            return metadata, has_vt2_key, str(exc)
 
     if not has_vt2_key:
         return metadata, False, "Missing 'VortexTrackerII=' key in [Module] section."
@@ -222,6 +303,23 @@ def is_damaged_vt2(data: bytes) -> bool:
     return has_sig
 
 
+def _count_vt2_modules_in_text(text: str) -> int:
+    """Count top-level ``[Module]`` headers while ignoring lines inside ``[Info]...[/Info]``."""
+    count = 0
+    in_info = False
+    for raw_line in text.splitlines():
+        upper = raw_line.strip().upper()
+        if in_info:
+            if upper == "[/INFO]":
+                in_info = False
+            continue
+        if upper == "[INFO]":
+            in_info = True
+        elif upper == "[MODULE]":
+            count += 1
+    return count
+
+
 def probe_vt2(path: str, data: bytes) -> ProbeResult:
     """Lightweight probe for a Vortex Tracker II ``.vt2`` module."""
     warnings: list[str] = []
@@ -231,16 +329,15 @@ def probe_vt2(path: str, data: bytes) -> ProbeResult:
         errors.append(err)
         return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
 
-    # Best-effort TurboSound check if full file is in memory
-    if b"\x00" not in data:
-        lower = data.lower()
-        mod_count = lower.count(b"\n[module]") + (1 if lower.lstrip().startswith(b"[module]") else 0)
-        if mod_count >= 2:
-            meta["is_turbosound"] = True
-            meta["n_channels"] = 6
-        else:
-            meta["is_turbosound"] = False
-            meta["n_channels"] = 3
+    # Line-aware TurboSound detection skipping [Info]...[/Info] blocks
+    if len(data) <= DEFAULT_MAX_DECOMPRESSED_BYTES:
+        try:
+            full_text = _decode_vt2_text(data)
+            mod_count = _count_vt2_modules_in_text(full_text)
+        except FormatError:
+            mod_count = 1
+        meta["is_turbosound"] = mod_count >= 2
+        meta["n_channels"] = 6 if mod_count >= 2 else 3
 
     return ProbeResult(path, "vt2", True, "VT2Song", tuple(warnings), tuple(errors), meta)
 
@@ -312,12 +409,17 @@ def _parse_vt2_note_str(token: str) -> str:
     return semitone_to_note(idx + 12)  # VT2 C-1 (0) -> pulseroll C-1 (semitone 12)
 
 
-def _format_vt2_note(note: str) -> str:
+def _format_vt2_note(note: object) -> str:
+    if not isinstance(note, str):
+        raise FormatError(f"Expected str for VT2 note, got {type(note).__name__}.")
     if not note:
         return "---"
     if note == "off":
         return "R--"
-    semitone = note_to_semitone(note)
+    try:
+        semitone = note_to_semitone(note)
+    except ValueError as exc:
+        raise FormatError(str(exc)) from exc
     if semitone < 12 or semitone > 107:
         raise FormatError(f"VT2 note {note!r} out of valid range C-1..B-8.")
     return semitone_to_note(semitone)
@@ -337,12 +439,14 @@ def _parse_ornament_line(index: int, line: str) -> VT2Ornament:
         if tok[0] in ("L", "l"):
             is_loop = True
             tok = tok[1:].strip()
-        try:
-            val = int(tok, 10)
-        except ValueError as exc:
-            raise FormatError(f"Invalid integer {token!r} in [Ornament{index}].") from exc
-        if val < -96 or val > 96:
-            raise FormatError(f"Ornament {index} offset {val} out of range -96..96.")
+        val = _parse_ascii_int(
+            tok,
+            min_value=-128,
+            max_value=127,
+            name=f"[Ornament{index}] offset",
+            allow_sign=True,
+            max_digits=6,
+        )
         if is_loop:
             loop = len(values)
         values.append(val)
@@ -371,7 +475,11 @@ def _parse_sample_line(raw: str, *, dec_noise: bool) -> tuple[VT2SampleLine, boo
 
     def _read_signed_num(*, decimal: bool = False) -> int:
         nonlocal pos
-        while pos < n and s[pos] not in "+-0123456789ABCDEFabcdef":
+        digit_chars = "0123456789" if decimal else "0123456789ABCDEFabcdef"
+        start_chars = "+-" + digit_chars
+        while pos < n and s[pos] not in start_chars:
+            if decimal and s[pos] in "ABCDEFabcdef":
+                raise FormatError(f"Unexpected hex digit in decimal VT2 sample line: {raw!r}.")
             pos += 1
         if pos >= n:
             raise FormatError(f"Missing numeric field in VT2 sample line: {raw!r}.")
@@ -381,10 +489,14 @@ def _parse_sample_line(raw: str, *, dec_noise: bool) -> tuple[VT2SampleLine, boo
                 sign = -1
             pos += 1
         start = pos
-        while pos < n and s[pos] in ("0123456789" if decimal else "0123456789ABCDEFabcdef"):
+        while pos < n and s[pos] in digit_chars:
             pos += 1
         if pos == start:
             raise FormatError(f"Invalid numeric field in VT2 sample line: {raw!r}.")
+        if decimal and pos < n and s[pos] in "ABCDEFabcdef":
+            raise FormatError(f"Unexpected hex digit after decimal value in VT2 sample line: {raw!r}.")
+        if pos - start > 12:
+            raise FormatError(f"Overlong numeric field in VT2 sample line: {raw!r}.")
         return sign * int(s[start:pos], 10 if decimal else 16)
 
     def _read_char(allowed: str) -> str:
@@ -439,13 +551,18 @@ def _parse_pattern_row(
     line: str,
     *,
     dec_noise: bool,
+    note_table: int = 1,
 ) -> tuple[int, int, tuple[Cell, Cell, Cell], tuple[tuple[int, int], tuple[int, int], tuple[int, int]]]:
-    s = line.rstrip("\r\n")
+    s = line.strip()
     if len(s) == 48:
-        env_note = _parse_vt2_note_index(s[0:3])
-        if env_note < 0:
-            raise FormatError(f"Invalid 48-char VT2 envelope-as-note prefix in {line!r}.")
-        env_period = _vt2_note_to_env_period(env_note)
+        prefix = s[0:3]
+        if prefix in ("---", "..."):
+            env_period = 0
+        else:
+            env_note = _parse_vt2_note_index(prefix)
+            if env_note < 0:
+                raise FormatError(f"Invalid 48-char VT2 envelope-as-note prefix in {line!r}.")
+            env_period = _vt2_note_to_env_period(env_note, note_table)
         s = " " + s
     elif len(s) == 49:
         env_period = _parse_hex_dots(s[0:4], max_val=0xFFFF)
@@ -576,6 +693,8 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
             raise FormatError(f"Malformed [Module] header line: {stripped!r}.")
         key_raw, val_raw = stripped.split("=", 1)
         key = key_raw.strip()
+        if not key:
+            raise FormatError(f"Empty key in [Module] header line: {stripped!r}.")
         key_up = key.upper()
         val = val_raw.strip()
 
@@ -595,21 +714,13 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
         elif key_up == "SHOWINFO":
             show_info = val == "1"
         elif key_up == "NOTETABLE":
-            if not val.isdigit() or not (0 <= int(val) <= 4):
-                raise FormatError(f"Invalid VT2 NoteTable {val!r} (must be 0..4).")
-            note_table = int(val)
+            note_table = _parse_ascii_int(val, min_value=0, max_value=4, name="NoteTable")
         elif key_up == "CHIPFREQ":
-            if not val.isdigit() or int(val) < 1:
-                raise FormatError(f"Invalid VT2 ChipFreq {val!r}.")
-            chip_freq = int(val)
+            chip_freq = _parse_ascii_int(val, min_value=1, max_value=100_000_000, name="ChipFreq")
         elif key_up == "INTFREQ":
-            if not val.isdigit() or int(val) < 1:
-                raise FormatError(f"Invalid VT2 IntFreq {val!r}.")
-            int_freq = int(val)
+            int_freq = _parse_ascii_int(val, min_value=100, max_value=10_000_000, name="IntFreq")
         elif key_up == "SPEED":
-            if not val.isdigit() or not (1 <= int(val) <= 255):
-                raise FormatError(f"Invalid VT2 Speed {val!r} (must be 1..255).")
-            speed = int(val)
+            speed = _parse_ascii_int(val, min_value=1, max_value=255, name="Speed")
         elif key_up == "NOISE":
             if val.upper() == "DEC":
                 dec_noise = True
@@ -622,10 +733,11 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                     t = tok.strip()
                     if not t:
                         continue
-                    try:
-                        order_colors.append(int(t))
-                    except ValueError as exc:
-                        raise FormatError(f"Invalid color value {t!r} in VT2 Colors.") from exc
+                    order_colors.append(
+                        _parse_ascii_int(t, min_value=_I32_MIN, max_value=_I32_MAX, name="Colors", allow_sign=True)
+                    )
+                    if len(order_colors) > 256:
+                        raise FormatError("VT2 Colors exceeds maximum length of 256 entries.")
         else:
             extra_metadata[key] = val_raw
 
@@ -659,7 +771,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
         if m is None:
             raise FormatError(f"Unexpected section or line in VT2 module: {stripped!r}.")
         kind = m.group(1).upper()
-        sec_num = int(m.group(2))
+        sec_num = _parse_ascii_int(m.group(2), min_value=0, max_value=255, name=f"[{kind}] index", max_digits=6)
         idx += 1
 
         if kind == "ORNAMENT":
@@ -695,8 +807,12 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                 raise FormatError(f"Empty [Sample{sec_num}] section.")
             samples_by_idx[sec_num] = VT2Sample(index=sec_num, lines=smp_lines, loop=smp_loop)
         elif kind == "PATTERN":
-            if not (0 <= sec_num <= 255):
-                raise FormatError(f"VT2 pattern index {sec_num} out of range 0..255.")
+            # Clear any previous definition of this pattern before populating
+            pattern_env_noise.pop(sec_num, None)
+            stale_keys = [k for k in cell_env_orn if k[0] == sec_num]
+            for k in stale_keys:
+                del cell_env_orn[k]
+
             ch_cells: list[dict[int, Cell]] = [{}, {}, {}]
             env_noise_rows: dict[int, tuple[int, int]] = {}
             row_idx = 0
@@ -710,7 +826,11 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                     break
                 if row_idx >= 256:
                     raise FormatError(f"[Pattern{sec_num}] exceeds maximum 256 rows.")
-                env_p, noise_p, row_cells, row_env_orns = _parse_pattern_row(raw_p, dec_noise=dec_noise)
+                env_p, noise_p, row_cells, row_env_orns = _parse_pattern_row(
+                    raw_p,
+                    dec_noise=dec_noise,
+                    note_table=note_table,
+                )
                 if env_p != 0 or noise_p != 0:
                     env_noise_rows[row_idx] = (env_p, noise_p)
                 for ch in range(3):
@@ -737,7 +857,14 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     if restart_order >= len(play_order):
         restart_order = 0
 
-    default_rows = pattern_lengths.get(play_order[0], next(iter(pattern_lengths.values()), 64))
+    # Allocate empty 64-row (DefPatLen) tracks for any omitted pattern referenced by PlayOrder
+    for pat_idx in play_order:
+        if pat_idx not in pattern_lengths:
+            pattern_lengths[pat_idx] = DEFAULT_VT2_PAT_LEN
+            for ch in range(3):
+                tracks[ch][pat_idx] = Track._from_cells(DEFAULT_VT2_PAT_LEN, {})
+
+    default_rows = pattern_lengths.get(play_order[0], DEFAULT_VT2_PAT_LEN)
     orders = OrderMatrix(3, [[pat, pat, pat] for pat in play_order], max_track_idx=255)
     tick_hz = int_freq / 1000.0
 
@@ -796,7 +923,6 @@ def load_vt2_into(song: VT2Song, data: bytes) -> None:
         chip2 = VT2Song()
         _load_single_vt2_module(chip2, modules[1])
         song.second_chip = chip2
-        song.system = "TurboSound (2x AY-3-8910 / YM2149)"
     else:
         song.second_chip = None
 
@@ -853,13 +979,17 @@ def _validate_single_line_str(text: object, name: str) -> str:
     return text
 
 
-def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
+def _serialize_single_vt2_module(song: VT2Song) -> str:
     if not isinstance(song.subsongs, list) or len(song.subsongs) != 1 or not isinstance(song.subsongs[0], Subsong):
         raise FormatError("Vortex Tracker II (.vt2) requires exactly 1 Subsong in song.subsongs.")
     sub = song.subsongs[0]
+    if not isinstance(sub.orders, OrderMatrix):
+        raise FormatError(f"Expected OrderMatrix for subsong.orders, got {type(sub.orders).__name__}.")
+    if not isinstance(sub.tracks, list) or len(sub.tracks) != 3 or not all(isinstance(b, dict) for b in sub.tracks):
+        raise FormatError("Vortex Tracker II requires 3 channel track dicts in subsong.tracks.")
     if (
         sub.n_channels != 3
-        or len(sub.tracks) != 3
+        or not isinstance(sub.effect_columns, list)
         or len(sub.effect_columns) != 3
         or sub.orders.n_channels != 3
     ):
@@ -896,23 +1026,26 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
 
     play_order: list[int] = []
     for ord_idx in range(orders_len):
-        p0 = sub.orders.get(ord_idx, 0)
-        p1 = sub.orders.get(ord_idx, 1)
-        p2 = sub.orders.get(ord_idx, 2)
+        try:
+            p0 = validate_int(sub.orders.get(ord_idx, 0), min_value=0, max_value=255, name=f"orders[{ord_idx}, 0]")
+            p1 = validate_int(sub.orders.get(ord_idx, 1), min_value=0, max_value=255, name=f"orders[{ord_idx}, 1]")
+            p2 = validate_int(sub.orders.get(ord_idx, 2), min_value=0, max_value=255, name=f"orders[{ord_idx}, 2]")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
         if not (p0 == p1 == p2):
             raise FormatError(
                 f"VT2 order {ord_idx} must reference the same pattern across all 3 channels, got ({p0}, {p1}, {p2})."
             )
-        if not (0 <= p0 <= 255):
-            raise FormatError(f"VT2 pattern index {p0} at order {ord_idx} out of range 0..255.")
         play_order.append(p0)
 
-    if not isinstance(song.order_colors, list):
-        raise FormatError(f"Expected list for order_colors, got {type(song.order_colors).__name__}.")
+    if not isinstance(song.order_colors, list) or len(song.order_colors) > 256:
+        raise FormatError("VT2 order_colors must be a list of at most 256 integers.")
     validated_colors: list[int] = []
     for c_idx, c_val in enumerate(song.order_colors):
         try:
-            validated_colors.append(validate_int(c_val, min_value=0, max_value=255, name=f"order_colors[{c_idx}]"))
+            validated_colors.append(
+                validate_int(c_val, min_value=_I32_MIN, max_value=_I32_MAX, name=f"order_colors[{c_idx}]")
+            )
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
 
@@ -920,7 +1053,14 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
         raise FormatError(f"Expected dict for extra_metadata, got {type(song.extra_metadata).__name__}.")
     for k, v in song.extra_metadata.items():
         k_s = _validate_single_line_str(k, "extra_metadata key")
-        if not k_s or "=" in k_s or k_s.upper() in _KNOWN_HEADER_KEYS:
+        k_stripped = k_s.strip()
+        if (
+            not k_stripped
+            or k_s != k_stripped
+            or "=" in k_s
+            or k_s.startswith("[")
+            or k_stripped.upper() in _KNOWN_HEADER_KEYS
+        ):
             raise FormatError(f"Invalid VT2 extra_metadata key {k!r}.")
         _validate_single_line_str(v, f"extra_metadata[{k!r}]")
 
@@ -959,18 +1099,57 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
     if not isinstance(song.cell_env_orn, dict):
         raise FormatError("Expected dict for cell_env_orn.")
 
-    # Gather all pattern indices referenced by tracks or orders
+    # Gather and validate all pattern indices & metadata dicts up front
     pat_indices: set[int] = set(play_order)
     for ch in range(3):
-        for pat_idx in sub.tracks[ch]:
+        for pat_idx, tr in sub.tracks[ch].items():
             try:
                 pi = validate_int(pat_idx, min_value=0, max_value=255, name="pattern index")
             except (TypeError, ValueError) as exc:
                 raise FormatError(str(exc)) from exc
+            if not isinstance(tr, Track):
+                raise FormatError(f"Expected Track at tracks[{ch}][{pi}], got {type(tr).__name__}.")
+            try:
+                validate_int(tr.n_rows, min_value=1, max_value=256, name=f"tracks[{ch}][{pi}].n_rows")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
             pat_indices.add(pi)
-    for pat_idx in song.pattern_env_noise:
+
+    for pat_idx, row_map in song.pattern_env_noise.items():
         try:
             pi = validate_int(pat_idx, min_value=0, max_value=255, name="pattern_env_noise key")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
+        if not isinstance(row_map, dict):
+            raise FormatError(f"Expected dict for pattern_env_noise[{pi}].")
+        for r_key, en_pair in row_map.items():
+            try:
+                validate_int(r_key, min_value=0, max_value=255, name=f"pattern_env_noise[{pi}] row")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
+            if not isinstance(en_pair, tuple) or len(en_pair) != 2:
+                raise FormatError(f"Invalid pattern_env_noise entry at ({pi}, {r_key}): {en_pair!r}.")
+            try:
+                validate_int(en_pair[0], min_value=0, max_value=0xFFFF, name="envelope_period")
+                validate_int(en_pair[1], min_value=0, max_value=31, name="noise_period")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
+        pat_indices.add(pi)
+
+    for key, eo_pair in song.cell_env_orn.items():
+        if not isinstance(key, tuple) or len(key) != 3:
+            raise FormatError(f"Invalid cell_env_orn key {key!r} (expected (pat_idx, row, channel)).")
+        try:
+            pi = validate_int(key[0], min_value=0, max_value=255, name="cell_env_orn pattern")
+            validate_int(key[1], min_value=0, max_value=255, name="cell_env_orn row")
+            validate_int(key[2], min_value=0, max_value=2, name="cell_env_orn channel")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
+        if not isinstance(eo_pair, tuple) or len(eo_pair) != 2:
+            raise FormatError(f"Invalid cell_env_orn entry at {key!r}: {eo_pair!r}.")
+        try:
+            validate_int(eo_pair[0], min_value=0, max_value=15, name="envelope_type")
+            validate_int(eo_pair[1], min_value=0, max_value=15, name="ornament")
         except (TypeError, ValueError) as exc:
             raise FormatError(str(exc)) from exc
         pat_indices.add(pi)
@@ -980,7 +1159,7 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
     out.append(f"Version={version}")
     out.append(f"Title={title}")
     out.append(f"Author={author}")
-    if show_info and not is_second_chip:
+    if show_info:
         out.append("ShowInfo=1")
     out.append(f"NoteTable={note_table}")
     out.append(f"ChipFreq={chip_freq}")
@@ -1017,28 +1196,26 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
         if len(lengths) > 1:
             raise FormatError(f"VT2 pattern {pat_idx} has mismatched channel track lengths: {sorted(lengths)}.")
         pat_len = next(iter(lengths)) if lengths else default_n_rows
-        if not (1 <= pat_len <= 256):
-            raise FormatError(f"VT2 pattern {pat_idx} length {pat_len} out of range 1..256.")
 
         env_noise_map = song.pattern_env_noise.get(pat_idx, {})
-        if not isinstance(env_noise_map, dict):
-            raise FormatError(f"Expected dict for pattern_env_noise[{pat_idx}].")
+        for r_key in env_noise_map:
+            if r_key >= pat_len:
+                raise FormatError(f"pattern_env_noise[{pat_idx}] row {r_key} exceeds pattern length {pat_len}.")
+        for key in song.cell_env_orn:
+            if key[0] == pat_idx and key[1] >= pat_len:
+                raise FormatError(f"cell_env_orn key {key} row exceeds pattern length {pat_len}.")
 
         out.append(f"[Pattern{pat_idx}]")
         for row_idx in range(pat_len):
-            en_pair = env_noise_map.get(row_idx, (0, 0))
-            if not isinstance(en_pair, tuple) or len(en_pair) != 2:
-                raise FormatError(f"Invalid pattern_env_noise entry at ({pat_idx}, {row_idx}): {en_pair!r}.")
-            try:
-                env_p = validate_int(en_pair[0], min_value=0, max_value=0xFFFF, name="envelope_period")
-                noise_p = validate_int(en_pair[1], min_value=0, max_value=31, name="noise_period")
-            except (TypeError, ValueError) as exc:
-                raise FormatError(str(exc)) from exc
-
+            env_p, noise_p = env_noise_map.get(row_idx, (0, 0))
             parts = [_fmt_hex4(env_p), _fmt_hex2(noise_p)]
             for ch in range(3):
-                tr = pat_tracks[ch]
-                cell = tr.peek_cell(row_idx) if tr is not None else Cell()
+                pat_tr = pat_tracks[ch]
+                cell = pat_tr.peek_cell(row_idx) if pat_tr is not None else Cell()
+                if not isinstance(cell, Cell):
+                    raise FormatError(
+                        f"Expected Cell at ({pat_idx}, {row_idx}, {ch}), got {type(cell).__name__}."
+                    )
                 note_s = _format_vt2_note(cell.note)
                 if cell.instrument is not None:
                     try:
@@ -1055,14 +1232,7 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
                 else:
                     vol_val = 0
 
-                eo_pair = song.cell_env_orn.get((pat_idx, row_idx, ch), (0, 0))
-                if not isinstance(eo_pair, tuple) or len(eo_pair) != 2:
-                    raise FormatError(f"Invalid cell_env_orn entry at ({pat_idx}, {row_idx}, {ch}): {eo_pair!r}.")
-                try:
-                    env_t = validate_int(eo_pair[0], min_value=0, max_value=15, name="envelope_type")
-                    orn_v = validate_int(eo_pair[1], min_value=0, max_value=15, name="ornament")
-                except (TypeError, ValueError) as exc:
-                    raise FormatError(str(exc)) from exc
+                env_t, orn_v = song.cell_env_orn.get((pat_idx, row_idx, ch), (0, 0))
 
                 if not isinstance(cell.effects, (tuple, list)):
                     raise FormatError(f"Expected tuple or list for cell.effects at ({pat_idx}, {row_idx}, {ch}).")
@@ -1094,7 +1264,7 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
             out.append("|".join(parts))
         out.append("")
 
-    if song.info and not is_second_chip:
+    if song.info:
         out.append("[Info]")
         out.append(song.info)
         out.append("[/Info]")
@@ -1105,13 +1275,13 @@ def _serialize_single_vt2_module(song: VT2Song, *, is_second_chip: bool) -> str:
 
 def serialize_vt2(song: VT2Song) -> bytes:
     """Serialize ``song`` (and optional TurboSound ``second_chip``) to UTF-8 ``.vt2`` bytes."""
-    text = _serialize_single_vt2_module(song, is_second_chip=False)
-    if song.second_chip is not None:
+    text = _serialize_single_vt2_module(song)
+    if song._second_chip is not None:
         from .song import VT2Song
 
-        if not isinstance(song.second_chip, VT2Song):
-            raise FormatError(f"Expected VT2Song or None for second_chip, got {type(song.second_chip).__name__}.")
-        if song.second_chip.second_chip is not None:
+        if not isinstance(song._second_chip, VT2Song):
+            raise FormatError(f"Expected VT2Song or None for second_chip, got {type(song._second_chip).__name__}.")
+        if song._second_chip._second_chip is not None:
             raise FormatError("Nested TurboSound second_chip beyond 2 chips is not supported.")
-        text += "\r\n" + _serialize_single_vt2_module(song.second_chip, is_second_chip=True)
+        text += "\r\n" + _serialize_single_vt2_module(song._second_chip)
     return text.encode("utf-8")

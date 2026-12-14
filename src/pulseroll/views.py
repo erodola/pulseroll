@@ -134,7 +134,7 @@ class SongDifference:
             "wavetable": ("wavetable",),
             "sample": ("sample",),
         }
-        names = label_map.get(self.section, ())
+        names = label_map.get(self.section.rsplit(".", 1)[-1], ())
         where = ", ".join(f"{name} {value}" for name, value in zip(names, self.index))
         place = f"{self.section} ({where})" if where else self.section
         return f"{place} {self.field}: {self.a!r} != {self.b!r}"
