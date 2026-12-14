@@ -232,6 +232,12 @@ class Song(ABC):
     def _is_global_effect(self, effect: Effect) -> bool:
         return effect.code in self.GLOBAL_EFFECT_CODES
 
+    def _effective_n_orders(self, sub: Subsong) -> int:
+        return sub.n_orders
+
+    def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
+        return sub.orders.get(order_idx, channel)
+
     def _track_n_rows(self, sub: Subsong, channel: int, track_idx: int) -> int:
         track = sub.get_track(channel, track_idx)
         return track.n_rows if track is not None else sub.n_rows
@@ -252,9 +258,14 @@ class Song(ABC):
         row: int,
         channel: int,
     ) -> tuple[int, int, int, int]:
-        o = validate_int(order_idx, min_value=0, max_value=sub.n_orders - 1, name="order_idx")
+        n_orders = self._effective_n_orders(sub)
+        if n_orders <= 0:
+            raise ValueError("Subsong has no order entries.")
+        o = validate_int(order_idx, min_value=0, max_value=n_orders - 1, name="order_idx")
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
-        track_idx = sub.orders.get(o, ch)
+        track_idx = self._channel_order_track(sub, o, ch)
+        if track_idx is None:
+            raise ValueError(f"Channel {ch} has no order entry at order_idx={o}.")
         max_rows = self._track_n_rows(sub, ch, track_idx)
         r = validate_int(row, min_value=0, max_value=max_rows - 1, name="row")
         return o, r, ch, track_idx
@@ -466,7 +477,9 @@ class Song(ABC):
             return ch, col
 
         def _existing_at(target_ch: int, target_col: int) -> Effect | None:
-            t_idx = sub.orders.get(o, target_ch)
+            t_idx = self._channel_order_track(sub, o, target_ch)
+            if t_idx is None:
+                return None
             tr = sub.get_track(target_ch, t_idx)
             if tr is None or r >= tr.n_rows:
                 return None
@@ -501,8 +514,8 @@ class Song(ABC):
                 # Search starting from the requested channel, wrapping around
                 for offset in range(sub.n_channels):
                     cand_ch = (ch + offset) % sub.n_channels
-                    t_idx = sub.orders.get(o, cand_ch)
-                    if self._is_immutable_track(sub, t_idx):
+                    t_idx = self._channel_order_track(sub, o, cand_ch)
+                    if t_idx is None or self._is_immutable_track(sub, t_idx):
                         continue
                     cand_rows = self._track_n_rows(sub, cand_ch, t_idx)
                     if r >= cand_rows:
@@ -517,7 +530,8 @@ class Song(ABC):
                     raise ValueError(f"No free effect slot across any channel at (order={o}, row={r}).")
                 target_ch, target_col = found_pair
 
-        target_track_idx = sub.orders.get(o, target_ch)
+        target_track_idx = self._channel_order_track(sub, o, target_ch)
+        assert target_track_idx is not None
         self._guard_mutable_track(sub, target_track_idx)
         target_track = self._ensure_track(sub, target_ch, target_track_idx)
         cell = target_track.peek_cell(r).copy()
@@ -585,8 +599,9 @@ class Song(ABC):
         _, sub = self._resolve_subsong(subsong)
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
         seen: set[int] = set()
-        for track_idx in sub.orders.channel_order(ch):
-            if track_idx in seen:
+        for o in range(self._effective_n_orders(sub)):
+            track_idx = self._channel_order_track(sub, o, ch)
+            if track_idx is None or track_idx in seen:
                 continue
             seen.add(track_idx)
             if self._is_immutable_track(sub, track_idx):
@@ -641,10 +656,11 @@ class Song(ABC):
             if instruments is None
             else {validate_int(i, min_value=0, name="instrument") for i in instruments}
         )
+        eff_orders = self._effective_n_orders(sub)
         order_set = (
-            range(sub.n_orders)
+            range(eff_orders)
             if orders is None
-            else [validate_int(o, min_value=0, max_value=sub.n_orders - 1, name="order_idx") for o in orders]
+            else [validate_int(o, min_value=0, max_value=max(0, eff_orders - 1), name="order_idx") for o in orders]
         )
         if delta == 0:
             return
@@ -654,8 +670,8 @@ class Song(ABC):
         seen_ids: set[int] = set()
         for o in order_set:
             for ch in ch_set:
-                t_idx = sub.orders.get(o, ch)
-                if self._is_immutable_track(sub, t_idx):
+                t_idx = self._channel_order_track(sub, o, ch)
+                if t_idx is None or self._is_immutable_track(sub, t_idx):
                     continue
                 track = sub.get_track(ch, t_idx)
                 if track is not None and id(track) not in seen_ids:
@@ -843,11 +859,12 @@ class Song(ABC):
                 for _, cell in track.iter_nonempty():
                     _record(cell.instrument)
         elif scope == "order":
-            for o in range(sub.start_order, sub.n_orders):
+            for o in range(sub.start_order, self._effective_n_orders(sub)):
                 if order == "first_use":
                     order_hits: list[tuple[int, int, int]] = []
                     for ch in range(sub.n_channels):
-                        ord_track = sub.get_track_at(o, ch)
+                        t_idx = self._channel_order_track(sub, o, ch)
+                        ord_track = None if t_idx is None else sub.get_track(ch, t_idx)
                         if ord_track is None:
                             continue
                         for r, cell in ord_track.iter_nonempty():
@@ -858,7 +875,8 @@ class Song(ABC):
                         _record(inst)
                 else:
                     for ch in range(sub.n_channels):
-                        ord_track = sub.get_track_at(o, ch)
+                        t_idx = self._channel_order_track(sub, o, ch)
+                        ord_track = None if t_idx is None else sub.get_track(ch, t_idx)
                         if ord_track is None:
                             continue
                         for _, cell in ord_track.iter_nonempty():
@@ -996,22 +1014,26 @@ class Song(ABC):
         include_empty_flag = validate_bool(include_empty, name="include_empty")
         _, sub = self._resolve_subsong(subsong)
         if order_only_flag:
-            for o in range(sub.n_orders):
-                row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
-                row_tids = [sub.orders.get(o, ch) for ch in range(sub.n_channels)]
+            for o in range(self._effective_n_orders(sub)):
+                row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+                row_tracks = [
+                    None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
+                    for ch in range(sub.n_channels)
+                ]
                 n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
                 for r in range(n_rows):
                     for ch in range(sub.n_channels):
+                        tid = row_tids[ch]
+                        if tid is None:
+                            continue
                         tr = row_tracks[ch]
                         if tr is None or r >= tr.n_rows:
                             if include_empty_flag:
-                                yield CellView(o, r, ch, row_tids[ch], "", None, None, ())
+                                yield CellView(o, r, ch, tid, "", None, None, ())
                             continue
                         cell = tr.peek_cell(r)
                         if include_empty_flag or not cell.is_empty():
-                            yield CellView(
-                                o, r, ch, row_tids[ch], cell.note, cell.instrument, cell.volume, cell.effects
-                            )
+                            yield CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
             return
 
         for ch_u, tid, tr_u in sub.iter_unique_tracks():
@@ -1040,20 +1062,24 @@ class Song(ABC):
         if not order_only_flag:
             raise ValueError("iter_rows requires order_only=True because per-channel tracks are independent.")
         _, sub = self._resolve_subsong(subsong)
-        for o in range(sub.n_orders):
-            row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
-            row_tids = [sub.orders.get(o, ch) for ch in range(sub.n_channels)]
+        for o in range(self._effective_n_orders(sub)):
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+            row_tracks = [
+                None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
+                for ch in range(sub.n_channels)
+            ]
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
             for r in range(n_rows):
                 cells: list[CellView] = []
                 for ch in range(sub.n_channels):
+                    tid = row_tids[ch]
                     tr = row_tracks[ch]
-                    if tr is None or r >= tr.n_rows:
-                        cells.append(CellView(o, r, ch, row_tids[ch], "", None, None, ()))
+                    if tid is None or tr is None or r >= tr.n_rows:
+                        cells.append(CellView(o, r, ch, -1 if tid is None else tid, "", None, None, ()))
                     else:
                         cell = tr.peek_cell(r)
                         cells.append(
-                            CellView(o, r, ch, row_tids[ch], cell.note, cell.instrument, cell.volume, cell.effects)
+                            CellView(o, r, ch, tid, cell.note, cell.instrument, cell.volume, cell.effects)
                         )
                 yield RowView(o, r, tuple(cells))
 
@@ -1142,10 +1168,14 @@ class Song(ABC):
                     lines.append(f"{r:02X} | {tr_u.peek_cell(r)!r}")
             return "\n".join(lines) + "\n"
 
-        for o in range(sub.n_orders):
-            tracks_spec = " ".join(f"{sub.orders.get(o, ch):02X}" for ch in range(sub.n_channels))
+        for o in range(self._effective_n_orders(sub)):
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(sub.n_channels)]
+            tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
-            row_tracks = [sub.get_track_at(o, ch) for ch in range(sub.n_channels)]
+            row_tracks = [
+                None if row_tids[ch] is None else sub.get_track(ch, row_tids[ch])  # type: ignore[arg-type]
+                for ch in range(sub.n_channels)
+            ]
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
             rendered_rows: list[list[str]] = []
             col_widths = [0] * sub.n_channels

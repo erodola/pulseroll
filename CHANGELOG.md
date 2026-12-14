@@ -4,6 +4,24 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-14
+
+Post-release audit hardening release addressing GoatTracker 2 codec, timing, order-list/`Song` integration, and bulk-editing fixes (`#50`, `#51`).
+
+### Fixed
+- **GoatTracker 2 codec, serializer & timing (`#50`)**:
+  - Accepted any order-list restart offset `>= len(body)` (such as `RST FF`) as a halt marker in `_decode_order_list()`, matching GoatTracker 2's playroutine.
+  - Validated `Subsong` and `OrderMatrix` instances before inspecting `subsongs[0].n_channels` in `serialize_goattracker()` so corrupted structures always raise `FormatError`.
+  - Reset `wavetables` and `samples` when reusing a `GoatTrackerSong` instance via `.load()`.
+  - Fixed `iter_playback_rows()` to span `target_end - tick` when all channels halt asymmetrically, stop immediately when any channel has an empty order list, use `sub.n_rows` consistently for unallocated patterns, and reflect instrument 63 initial-tempo overrides in `sub.speeds`.
+  - Clarified `E00` funktempo behavior in `docs/timing.md`.
+- **`GoatTrackerSong` `Song`-contract, order-list & bulk editing (`#51`)**:
+  - Overrode `remove_unused_instruments()` to read referenced patterns from `order_lists` and preserve GoatTracker 2's instrument 63 (slot 62) initial-tempo override in place when active.
+  - Copied passed `GoatOrderList` instances in `set_order_list()` and deduplicated shared `GoatOrderStep` objects by `id()` in `remove_unused_tracks()`.
+  - Aligned `remove_subsong(self, idx: int)` with `Song.remove_subsong()` (including shifting `current_subsong` when `idx < current_subsong`) and rejected non-empty subsong names in `add_subsong()`.
+  - Added `_effective_n_orders()` / `_channel_order_track()` hooks on `Song` so empty channels and shorter per-channel order lists in `GoatTrackerSong` never leak or mutate phantom padded patterns across editing and inspection methods.
+  - Synced `sub.n_rows` in `sync_orders_from_order_lists()` and aligned shared-pool empty-track diffing in `_diff.py`.
+
 ## [0.6.0] - 2026-12-14
 
 Adds full GoatTracker 2 (`.sng`) Commodore 64 SID format support (`#34`).

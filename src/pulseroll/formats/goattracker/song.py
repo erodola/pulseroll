@@ -152,10 +152,27 @@ class GoatTrackerSong(Song):
     def _sync_subsong_timing(self) -> None:
         base_hz = DEFAULT_GT_PAL_HZ if self._pal else DEFAULT_GT_NTSC_HZ
         tick_hz = base_hz * self._speed_multiplier
-        default_speed = DEFAULT_GT_TEMPO * self._speed_multiplier
+        default_speed = self._initial_tempo_register() + 1
         for sub in self.subsongs:
             sub.tick_hz = tick_hz
             sub.speeds = [default_speed]
+
+    def _subsong_index(self, sub: Subsong) -> int:
+        for i, candidate in enumerate(self.subsongs):
+            if candidate is sub:
+                return i
+        raise ValueError("Subsong does not belong to this GoatTrackerSong.")
+
+    def _effective_n_orders(self, sub: Subsong) -> int:
+        sub_idx = self._subsong_index(sub)
+        return max((len(ol.steps) for ol in self.order_lists[sub_idx]), default=0)
+
+    def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
+        sub_idx = self._subsong_index(sub)
+        ol = self.order_lists[sub_idx][channel]
+        if 0 <= order_idx < len(ol.steps):
+            return ol.steps[order_idx].pattern
+        return None
 
     def _shared_pool(self) -> dict[int, Track]:
         return self.subsongs[0].tracks[0]
@@ -178,20 +195,27 @@ class GoatTrackerSong(Song):
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
         if not isinstance(order_list, GoatOrderList):
             raise TypeError(f"Expected GoatOrderList, got {type(order_list).__name__}.")
-        self.order_lists[idx][ch] = order_list
+        self.order_lists[idx][ch] = order_list.copy()
         self.sync_orders_from_order_lists(subsong=idx)
 
     def sync_orders_from_order_lists(self, *, subsong: int | None = None) -> None:
-        """Rebuild ``subsong.orders`` and ``subsong.restart_order`` from :attr:`order_lists`."""
+        """Rebuild ``subsong.orders``, ``restart_order``, and ``n_rows`` from :attr:`order_lists`."""
         idx, sub = self._resolve_subsong(subsong)
-        matrix, restart = build_subsong_orders(self.order_lists[idx], n_channels=sub.n_channels)
+        ch_orders = self.order_lists[idx]
+        matrix, restart = build_subsong_orders(ch_orders, n_channels=sub.n_channels)
         sub.orders = matrix
         sub.restart_order = restart
+        pool = self._shared_pool()
+        first_pat = ch_orders[0].steps[0].pattern if ch_orders[0].steps else 0
+        if first_pat in pool:
+            sub.n_rows = pool[first_pat].n_rows
 
     def add_subsong(self, name: str = "") -> int:
         """Append a new GoatTracker 2 subtune (up to 32) sharing the global pattern pool."""
         if not isinstance(name, str):
             raise TypeError(f"Expected str for name, got {type(name).__name__}.")
+        if name:
+            raise ValueError("GoatTracker 2 (.sng) does not support per-subsong names.")
         if len(self.subsongs) >= MAX_GT_SONGS:
             raise ValueError(f"GoatTracker 2 supports at most {MAX_GT_SONGS} subsongs.")
         base = self.subsongs[0]
@@ -220,14 +244,16 @@ class GoatTrackerSong(Song):
         self.subsongs.append(new_sub)
         return len(self.subsongs) - 1
 
-    def remove_subsong(self, index: int) -> None:
-        """Remove subsong ``index`` and its corresponding :attr:`order_lists` entry."""
+    def remove_subsong(self, idx: int) -> None:
+        """Remove subsong ``idx`` and its corresponding :attr:`order_lists` entry."""
         if len(self.subsongs) <= 1:
             raise ValueError("Cannot remove the last remaining subsong.")
-        idx = validate_int(index, min_value=0, max_value=len(self.subsongs) - 1, name="index")
-        self.subsongs.pop(idx)
-        self.order_lists.pop(idx)
-        if self.current_subsong >= len(self.subsongs):
+        target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="idx")
+        self.subsongs.pop(target)
+        self.order_lists.pop(target)
+        if target < self.current_subsong:
+            self.current_subsong -= 1
+        elif self.current_subsong >= len(self.subsongs):
             self.current_subsong = len(self.subsongs) - 1
 
     def copy_track_from(
@@ -286,13 +312,54 @@ class GoatTrackerSong(Song):
         pool.clear()
         pool.update(new_pool)
 
+        seen_steps: set[int] = set()
         for s_idx, sub_ols in enumerate(self.order_lists):
             for ol in sub_ols:
                 for step in ol.steps:
-                    step.pattern = remap[step.pattern]
+                    sid = id(step)
+                    if sid not in seen_steps:
+                        seen_steps.add(sid)
+                        step.pattern = remap[step.pattern]
             self.sync_orders_from_order_lists(subsong=s_idx)
 
         return {(None, old): new for old, new in remap.items()}
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Remove unreferenced instruments across all subtunes, preserving instrument 63 initial-tempo overrides."""
+        used: set[int] = set()
+        for s_idx in range(len(self.subsongs)):
+            used.update(self.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+
+        tempo_slot = MAX_GT_INSTRUMENTS - 1
+        preserve_tempo_slot = (
+            len(self.instruments) == MAX_GT_INSTRUMENTS
+            and self.instruments[tempo_slot].ad >= 2
+            and self.instruments[tempo_slot].wave_ptr == 0
+        )
+
+        if preserve_tempo_slot:
+            used_regular = sorted(i for i in used if 0 <= i < tempo_slot)
+            remap: dict[int, int] = {old: new for new, old in enumerate(used_regular)}
+            if tempo_slot in used:
+                remap[tempo_slot] = tempo_slot
+            new_instruments = [self.instruments[old] for old in used_regular]
+            while len(new_instruments) < tempo_slot:
+                new_instruments.append(GoatInstrument())
+            new_instruments.append(self.instruments[tempo_slot])
+            self.instruments = new_instruments
+        else:
+            used_valid = sorted(i for i in used if 0 <= i < len(self.instruments))
+            remap = {old: new for new, old in enumerate(used_valid)}
+            self.instruments = [self.instruments[old] for old in used_valid]
+
+        pool = self._shared_pool()
+        for track in pool.values():
+            for r, cell in list(track.iter_nonempty()):
+                if cell.instrument is not None:
+                    updated = cell.copy()
+                    updated.instrument = remap.get(cell.instrument)
+                    track.set_cell(r, updated)
+        return remap
 
     def _is_global_effect(self, effect: Effect) -> bool:
         code = effect.code.upper()
@@ -378,10 +445,10 @@ class GoatTrackerSong(Song):
         active = [bool(ol.steps) for ol in ch_orders]
         pass1_done_at: list[int | None] = [None if ol.steps else 0 for ol in ch_orders]
 
-        if not any(active):
+        if not all(active):
             return
 
-        primary_ch = next(ch for ch in range(n_ch) if active[ch])
+        primary_ch = 0
         tick = 0
         visit_idx = 0
 
@@ -447,7 +514,7 @@ class GoatTrackerSong(Song):
                 tick_rem[ch] = r_ticks
 
                 tr = pool.get(snap_pat[ch])
-                pat_rows = tr.n_rows if tr is not None else DEFAULT_GT_PATTERN_ROWS
+                pat_rows = tr.n_rows if tr is not None else sub.n_rows
                 row_pos[ch] += 1
                 if row_pos[ch] >= pat_rows:
                     row_pos[ch] = 0
@@ -472,7 +539,8 @@ class GoatTrackerSong(Song):
             if active_rems:
                 dt = min(active_rems)
             else:
-                dt = max(due_row_ticks.values())
+                target_end = max(done for done in pass1_done_at if done is not None)
+                dt = target_end - tick
 
             if all(done is not None for done in pass1_done_at):
                 target_end = max(done for done in pass1_done_at if done is not None)

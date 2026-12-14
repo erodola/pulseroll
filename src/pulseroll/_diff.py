@@ -270,6 +270,10 @@ def diff_songs(
                     pa, pb = sa.tracks[0], sb.tracks[0]
                     for tid in sorted(set(pa) | set(pb)):
                         if tid not in pa or tid not in pb:
+                            tr = pb[tid] if tid in pb else pa[tid]
+                            expected_rows = sb.n_rows if tid in pb else sa.n_rows
+                            if tr.is_empty() and not tr.name and tr.n_rows == expected_rows:
+                                continue
                             found.add("track", (tid,), "present", tid in pa, tid in pb)
                         else:
                             found.compare_tracks((tid,), pa[tid], pb[tid])

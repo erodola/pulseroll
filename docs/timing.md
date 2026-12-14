@@ -96,4 +96,4 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 - **Effects**:
   - `F00`–`F7F`: Global tempo across all channels (`F03`–`F7F` set `val` ticks/row; `F02` sets 3 ticks/row; `F00`/`F01` enable funktempo).
   - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
-  - `Exx`: Funktempo selecting alternating `(left, right)` tick counts from `speed_table[xx - 1]` (or default `(9, 6) * speed_multiplier` when `xx == 0`) across all channels.
+  - `Exx`: Funktempo selecting alternating `(left, right)` tick counts from `speed_table[xx - 1]` (or reusing the current funktempo speeds, initially `(9, 6) * speed_multiplier`, when `xx == 0`) across all channels.
