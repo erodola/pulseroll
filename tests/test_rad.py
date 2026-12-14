@@ -309,3 +309,180 @@ def test_rad_save_time_validation_parity_and_instance_reuse() -> None:
     # Helper properties on RADOPLOperator
     op = RADOPLOperator(reg_20=0x23, reg_40=0x55, reg_60=0xF2, reg_80=0x34, reg_e0=0x05)
     assert (op.mult, op.tl, op.ar, op.dr, op.sl, op.rr, op.waveform) == (3, 0x15, 15, 2, 3, 4, 5)
+
+
+def test_rad_v081_codec_probe_riff_and_serializer_fixes() -> None:
+    # 1. 17-byte unsupported-version header reports UnsupportedFormatError + version_byte metadata
+    bad17 = b"RAD by REALiTY!!\x20"
+    res17 = probe_bytes(bad17, filename="bad17.rad")
+    assert res17.detected_format == "rad" and not res17.supported and res17.metadata["version_byte"] == 0x20
+    with pytest.raises(UnsupportedFormatError):
+        load_song_from_bytes(bad17, filename="bad17.rad")
+
+    # 2. Empty-cell v2.1 instrument & channel riffs (0x80 0x80) and fx_cmd=0 with non-zero param load and re-save cleanly
+    raw_empty_riffs = bytearray(b"RAD by REALiTY!!\x21\x06\x00")
+    # Instrument 1 with riff flag (0x80) whose riff has only fx_cmd=0, param=42
+    raw_empty_riffs += b"\x01\x01A\x80" + bytes(23) + b"\x04\x00\x80\x90\x00\x2a"
+    raw_empty_riffs += b"\x00"  # end instruments
+    raw_empty_riffs += b"\x01\x00"  # 1 order -> pat 0
+    # Pattern 0: row 0 ch 0 has note C#4 WITH retrig bit (0x80) AND explicit inst 1 -> retrig must NOT be recorded;
+    # row 1 ch 0 has fx_cmd=0 param=55 -> ignored (8-byte payload)
+    raw_empty_riffs += b"\x00\x08\x00\x00\xe0\xc1\x01\x81\x90\x00\x37"
+    raw_empty_riffs += b"\xff"  # end patterns
+    # Channel riff 0x01 with empty cell (0x80 0x80)
+    raw_empty_riffs += b"\x01\x02\x00\x80\x80\xff"
+    loaded_er = load_song_from_bytes(bytes(raw_empty_riffs), filename="empty_riffs.rad")
+    assert isinstance(loaded_er, RADSong)
+    assert loaded_er.instruments[0].riff is None
+    assert loaded_er.riffs == {}
+    assert loaded_er.retrigger_cells == {}
+    assert loaded_er.get_cell(0, 0, 0).note == "C#4" and loaded_er.get_cell(0, 0, 0).instrument == 0
+    c1 = loaded_er.get_cell(0, 1, 0)
+    assert c1.note == "" and c1.instrument is None and c1.effects == ()
+    assert load_song_from_bytes(loaded_er.to_bytes(), filename="resaved.rad").diff(loaded_er) == []
+
+    # 3. Legacy v1.0 effect parameter > 99 is clamped to 99 instead of raising FormatError
+    raw_v1 = bytearray(b"RAD by REALiTY!!\x10\x06")  # v1.0, speed=6, no desc
+    raw_v1 += b"\x00"  # no instruments
+    raw_v1 += b"\x01\x00"  # 1 order -> pat 0
+    pat_off = len(raw_v1) + 64
+    raw_v1 += pat_off.to_bytes(2, "little") + bytes(62)
+    raw_v1 += bytes([0x80, 0x80, 0x00, 0x0F, 120])  # row 0, ch 0, fx F (15), param 120 -> clamped to 99
+    loaded_v1 = load_song_from_bytes(bytes(raw_v1), filename="v1_clamp.rad")
+    assert isinstance(loaded_v1, RADSong)
+    assert loaded_v1.get_cell(0, 0, 0).effects == (Effect("F", 99),)
+
+    # 4. Channel riff multi-cell-per-row rejection on serialize
+    s_multi = RADSong()
+    s_multi.riffs[(0, 1)] = RADRiff(cells={(0, 0): Cell(note="C-4"), (0, 1): Cell(note="D-4")})
+    with pytest.raises(FormatError):
+        s_multi.to_bytes()
+
+    # 5. Serializer validation parity for mutated OrderMatrix, Track, Cell, Effect, and retrigger_cells
+    def _expect_format_err(mutator: Any) -> None:
+        s = RADSong()
+        s.set_note(0, 0, 0, "C-4")
+        mutator(s)
+        with pytest.raises(FormatError):
+            s.to_bytes()
+
+    _expect_format_err(lambda s: s.orders._rows[0].__setitem__(0, True))
+    _expect_format_err(lambda s: s.orders._rows[0].__setitem__(1, True))
+    _expect_format_err(lambda s: s.retrigger_cells.__setitem__(True, {(0, 0)}))
+    _expect_format_err(lambda s: s.retrigger_cells.__setitem__(5, {(0, 0)} if False else "not_a_set"))
+    _expect_format_err(lambda s: s.retrigger_cells.__setitem__(5, {(True, 0)}))
+    _expect_format_err(lambda s: s.retrigger_cells.__setitem__(5, {(64, 0)}))
+    _expect_format_err(lambda s: setattr(s.subsong.tracks[0][0], "_n_rows", "bad"))
+    _expect_format_err(lambda s: setattr(s.subsong.tracks[0][0].get_cell(0), "note", None))
+    _expect_format_err(lambda s: setattr(s.subsong.tracks[0][0].get_cell(0), "effects", 123))
+
+    # Effectively empty cell (effects=(None,)) is skipped cleanly without emitting a bogus chandef
+    s_none_fx = RADSong()
+    s_none_fx.subsong.tracks[0][0] = Track._from_cells(64, {0: Cell(effects=(None,))})
+    reloaded_empty = load_song_from_bytes(s_none_fx.to_bytes(), filename="none_fx.rad")
+    c0 = reloaded_empty.get_cell(0, 0, 0)
+    assert c0.note == "" and c0.instrument is None and c0.effects == ()
+
+    # 6. diff(..., buffers=False) still compares RADInstrument.midi_data
+    sm1 = RADSong()
+    sm2 = RADSong()
+    sm1.instruments.append(RADInstrument(index=1, algorithm=7, midi_data=b"\x01\x00\x00\x00\x00\x00"))
+    sm2.instruments.append(RADInstrument(index=1, algorithm=7, midi_data=b"\x02\x00\x00\x00\x00\x00"))
+    assert len(sm1.diff(sm2, buffers=False)) == 1
+
+
+def test_rad_v081_song_contract_decimal_effects_and_bulk_ops() -> None:
+    from pulseroll.formats.rad.effects import decode_rad_effect
+
+    s = RADSong(speed=6)
+    s.set_note(0, 0, 0, "C-4")
+    s.set_effect(0, 0, 0, "D12")
+    s.set_effect(0, 1, 0, "R23")
+
+    # 1. iter_playback_rows default include_cells=False (D12 on row 0 jumps to row 12 -> 1 + 52 = 53 rows)
+    default_rows = list(s.iter_playback_rows())
+    assert len(default_rows) == 53 and all(r.cells == () for r in default_rows)
+
+    # 2. add_subsong raises NotImplementedError
+    with pytest.raises(NotImplementedError):
+        s.add_subsong("second")
+
+    # 3. Decimal effect display in iter_effects(decoded=False), to_ascii(), and global-effect overwrite error
+    fx_views = list(s.iter_effects(decoded=False))
+    assert [(v.raw, v.x, v.y) for v in fx_views] == [("D12", 1, 2), ("R23", 2, 3)]
+    ascii_out = s.to_ascii()
+    assert "D12" in ascii_out and "R23" in ascii_out
+    assert "D0C" not in ascii_out and "R17" not in ascii_out
+    with pytest.raises(ValueError, match="D12"):
+        s.set_effect(0, 0, 0, "F04")
+
+    # 4. order_jumps respected by get_track_at(), iter_rows(), to_ascii(), and remove_unused_tracks()
+    s.append_order_pattern(5)
+    s.set_note(1, 0, 0, "E-4")
+    s.set_retrigger(5, 0, 0, True)
+    s.append_order_jump(1)
+    assert s.get_track_at(2, 0) is None
+    assert all(rv.order_idx != 2 for rv in s.iter_rows())
+    assert "=== Order 02 [-- -- -- -- -- -- -- -- --] ===" in s.to_ascii()
+    # Replace order 0 with jump to order 1 so pattern 0 becomes unused
+    s.set_order_jump(0, 1)
+    remap_tr = s.remove_unused_tracks()
+    assert remap_tr[(0, 5)] == 0
+    assert s.orders.get(1, 0) == 0 and s.orders.get(0, 0) == 0 and s.order_jumps == {0: 1, 2: 1}
+    assert s.is_retrigger(0, 0, 0) and not s.is_retrigger(5, 0, 0)
+
+    # 5. get_used_instruments includes global riffs and transitive instrument riffs
+    si = RADSong()
+    iriff = RADRiff()
+    iriff.set_cell(0, 0, Cell(note="C-4", instrument=2))
+    griff = RADRiff()
+    griff.set_cell(0, 0, Cell(note="D-4", instrument=1))
+    si.instruments.extend(
+        [
+            RADInstrument(index=1, name="Main", riff=iriff),
+            RADInstrument(index=2, name="GlobalRiffInst"),
+            RADInstrument(index=3, name="TransitiveInst"),
+            RADInstrument(index=4, name="Unused"),
+        ]
+    )
+    si.set_note(0, 0, 0, "C-4", instrument=0)
+    si.set_effect(0, 0, 0, "R01")
+    si.set_riff(0, 1, griff)
+    assert si.get_used_instruments(scope="order") == [0, 1, 2]
+    assert si.get_used_instruments(scope="reachable") == [0, 1, 2]
+    assert si.view().n_used_instruments == 3
+
+    # 6. copy_track_from pads short tracks to 64 rows, propagates retrigger_cells, and clears stale retriggers
+    src = RADSong()
+    src.set_note(0, 2, 0, "C-4")
+    src.set_retrigger(0, 2, 0, True)
+    dst = RADSong()
+    dst.set_note(0, 5, 1, "D-4")
+    dst.set_retrigger(0, 5, 1, True)
+    dst.copy_track_from(src, 0, 0, 1, 0)
+    assert dst.get_track(1, 0) is not None and dst.get_track(1, 0).n_rows == 64
+    assert dst.is_retrigger(0, 2, 1) and not dst.is_retrigger(0, 5, 1)
+    # Short track from non-RAD song is padded to 64 rows
+    other_rad = RADSong()
+    other_rad.subsong.tracks[0][0] = Track._from_cells(16, {0: Cell(note="E-4")})
+    dst.copy_track_from(other_rad, 0, 0, 2, 0)
+    assert dst.get_track(2, 0) is not None and dst.get_track(2, 0).n_rows == 64
+
+    # 7. Strict retrigger & decimal validation
+    sr = RADSong()
+    with pytest.raises(ValueError):
+        sr.set_retrigger(0, 0, 0, True)  # empty cell
+    sr.set_note(0, 0, 0, "C-4", instrument=0)
+    with pytest.raises(ValueError):
+        sr.set_retrigger(0, 0, 0, True)  # explicit instrument
+    rr = RADRiff()
+    with pytest.raises(ValueError):
+        rr.set_cell(0, 0, Cell(note="C-4", instrument=0), retrigger=True)
+    with pytest.raises(ValueError):
+        rr.set_cell(0, 0, Cell(effects=(Effect("F", 6),)), retrigger=True)
+    with pytest.raises(ValueError):
+        sr.set_effect(0, 0, 0, "F٠٦")  # non-ASCII Arabic-Indic digits
+    with pytest.raises(ValueError):
+        decode_rad_effect(Effect("F", 100))
+    with pytest.raises(TypeError):
+        decode_rad_effect(Effect("F", True))  # type: ignore[arg-type]

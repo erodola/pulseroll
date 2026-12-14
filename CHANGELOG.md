@@ -4,6 +4,26 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-14
+
+Post-release audit hardening release addressing Reality AdLib Tracker (`.rad`) codec, riff framing, probe ordering, serializer validation parity, `Song` contract parity, and decimal effect display (`#58`, `#59`).
+
+### Fixed
+- **Reality AdLib Tracker `.rad` codec, riff framing, probe, serializer & `diff()` (`#58`)**:
+  - Normalized parsed v2.1 instrument and channel riffs with zero non-empty cells (`0x80 0x80` or `fx_cmd=0`) to `None` / omitted on load so valid v2.1 modules always round-trip cleanly through `to_bytes()`.
+  - Aligned `_parse_v2_pattern()` and `_parse_v1_pattern()` with `RADValidate` / `UnpackNote`: ignore `fx_cmd == 0` for any parameter `0..99`, record retrigger flags only when `instrument is None`, and clamp legacy v1.0 effect parameters `> 99` to `99`.
+  - Checked RAD magic and version byte before `len(data) < 18` in `_parse_rad_raw()` so 17-byte unsupported-version headers report `UnsupportedFormatError` with `version_byte` metadata in `probe_rad()`.
+  - Enforced single-cell-per-row framing for global channel riffs in `serialize_rad()`.
+  - Hardened `serialize_rad()` and `_serialize_v2_pattern_cells()` against mutated `OrderMatrix` entries (rejecting `bool` across all 9 channels), mutated `Track`/`Cell`/`Effect` fields, effectively empty cells (`effects=(None,)`), and invalid `retrigger_cells` keys/coordinates (including `bool` key collisions), raising only `FormatError`.
+  - Narrowed `_diff.py` `buffers=False` filtering so `RADInstrument.midi_data` is diffed rather than skipped as an audio buffer.
+- **`RADSong` `Song`-contract parity, decimal effect formatting, bulk operations & invariants (`#59`)**:
+  - Changed `RADSong.iter_playback_rows()` default from `include_cells=True` to `include_cells=False` to match `Song.iter_playback_rows()`.
+  - Overrode `RADSong.add_subsong()` to raise `NotImplementedError`.
+  - Added `_format_effect()`, `_effect_xy()`, and `_format_cell_ascii()` hooks on `Song` and overrode them on `RADSong` so `iter_effects(decoded=False)`, `to_ascii()`, and global-effect overwrite errors display RAD effects in decimal (`D12`, `R23`, `C64`) instead of hex.
+  - Overrode `RADSong.remove_unused_tracks()` (skipping `order_jumps` placeholders and remapping/pruning `retrigger_cells`), `RADSong.get_used_instruments()` (including global riffs and transitively kept instrument riffs), and `RADSong.copy_track_from()` (padding copied tracks to 64 rows, propagating source retrigger flags, and clearing stale destination flags).
+  - Respected `_channel_order_track()` in `Song.get_track_at()` and skipped all-`None` order-jump rows in `Song.iter_rows()` and `Song.to_ascii()`.
+  - Enforced that `RADSong.set_retrigger(..., True)` and `RADRiff.set_cell(..., retrigger=True)` require a non-empty note and `instrument is None`, restricted `_coerce_effect()` to ASCII digits `0..9`, and validated `0..99` in `decode_rad_effect()`.
+
 ## [0.8.0] - 2026-12-14
 
 Adds full Reality AdLib Tracker (`.rad` v1.0 & v2.1) DOS OPL2/OPL3 format support (`#36`).

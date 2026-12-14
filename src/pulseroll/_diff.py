@@ -143,7 +143,8 @@ class _DiffCollector:
                 self._compare_buffer(section, index, f"{field}.data", a._decoded_view(), b._decoded_view())
             return
         if isinstance(a, (array.array, bytes, bytearray, memoryview)) and isinstance(b, type(a)):
-            if self.buffers or not field.endswith(("data", "waveform", "pcm")):
+            is_audio_buf = field in ("data", "waveform", "pcm") or field.endswith((".data", ".waveform", ".pcm"))
+            if self.buffers or not is_audio_buf:
                 self._compare_buffer(section, index, field, a, b)
             return
         if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
