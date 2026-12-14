@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import BinaryIO
 
-from ..._validation import validate_int, validate_optional_int
+from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_optional_int
 from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -21,8 +21,8 @@ from .instruments import VT2Ornament, VT2Sample
 
 __all__ = ["VT2Song"]
 
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
-_HEX_OR_DOT = frozenset("0123456789ABCDEF.")
+_HEX_DIGITS = HEX_DIGITS_UPPER
+_HEX_OR_DOT = HEX_DIGITS_UPPER | {"."}
 
 
 class VT2Song(Song):
@@ -328,13 +328,18 @@ class VT2Song(Song):
             copied[r] = Cell(note, inst, vol, fx_list)
         dst_sub.set_track(dst_ch, dst_idx, Track._from_cells(src_track.n_rows, copied, name=src_track.name))
 
-        # Clear stale cell_env_orn at destination and copy from source VT2Song if applicable
+        # Snapshot source cell_env_orn BEFORE clearing destination (handles self-copy in place)
+        src_eo: list[tuple[int, tuple[int, int | None]]] = []
+        if isinstance(other, VT2Song):
+            src_eo = [
+                (r, val)
+                for (p, r, ch), val in other.cell_env_orn.items()
+                if p == src_idx and ch == src_ch and r < src_track.n_rows
+            ]
         for key in [k for k in self.cell_env_orn if k[0] == dst_idx and k[2] == dst_ch]:
             del self.cell_env_orn[key]
-        if isinstance(other, VT2Song):
-            for (p, r, ch), val in other.cell_env_orn.items():
-                if p == src_idx and ch == src_ch and r < src_track.n_rows:
-                    self.cell_env_orn[(dst_idx, r, dst_ch)] = val
+        for r, val in src_eo:
+            self.cell_env_orn[(dst_idx, r, dst_ch)] = val
 
     def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
         """Compact unreferenced VT2 patterns while remapping ``pattern_env_noise`` and ``cell_env_orn``."""

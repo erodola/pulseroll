@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ...effects import Effect, EffectInfo
 
 __all__ = [
@@ -29,6 +31,7 @@ GOATTRACKER_EFFECT_NAMES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_goattracker_effect(effect: Effect) -> EffectInfo:
     """Decode a GoatTracker 2 pattern effect (single hex digit ``0``–``F`` + byte parameter)."""
     code = effect.code.upper()

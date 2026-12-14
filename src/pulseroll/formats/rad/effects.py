@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 
@@ -53,6 +55,7 @@ def rad_effect_int_from_code(code: str) -> int:
     raise ValueError(f"Unsupported RAD effect code {code!r} (expected '1'..'9' or 'A'..'V').")
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_rad_effect(effect: Effect) -> EffectInfo:
     """Decode a RAD effect command and decimal parameter (``00..99``)."""
     code = effect.code.upper()

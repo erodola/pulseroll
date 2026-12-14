@@ -20,6 +20,7 @@ from ..._binary import (
     peek_zlib_prefix,
 )
 from ..._validation import (
+    HEX_DIGITS_UPPER,
     I32_MAX,
     I32_MIN,
     note_to_semitone,
@@ -466,7 +467,7 @@ def _encode_patn(subsong_idx: int, channel: int, pat_idx: int, track: Track) -> 
             if fx is None:
                 continue
             if fx.code != "..":
-                if len(fx.code) != 2 or not all(ch in "0123456789ABCDEF" for ch in fx.code):
+                if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
                     raise FormatError(f"Invalid Furnace effect code {fx.code!r}; expected 2 hex digits.")
                 fx_mask |= 1 << (col * 2)
                 fx_bytes.append(int(fx.code, 16))

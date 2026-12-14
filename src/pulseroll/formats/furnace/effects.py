@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -99,6 +101,7 @@ FURNACE_EFFECT_NAMES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_furnace_effect(fx: Effect) -> EffectInfo:
     """Decode one Furnace 2-hex-digit effect command into an :class:`EffectInfo`."""
     name = FURNACE_EFFECT_NAMES.get(fx.code)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import copy as _copy
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -360,6 +361,56 @@ class SampleBuffer:
             return True
         return self._decoded_view() == other._decoded_view()
 
+    def _clone_base_into(self, clone: SampleBuffer) -> None:
+        clone.name = self.name
+        clone.sample_rate = self.sample_rate
+        clone.depth = self.depth
+        clone.loop_start = self.loop_start
+        clone.loop_end = self.loop_end
+        clone.loop_mode = self.loop_mode
+        clone._pending = self._pending
+        clone._data = None if self._data is None else array.array(self._data.typecode, self._data)
+        clone._decoded_snapshot = self._decoded_snapshot
+
+    def __copy__(self) -> SampleBuffer:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        self._clone_base_into(clone)
+        for base in cls.__mro__:
+            if base is SampleBuffer:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    setattr(clone, slot, getattr(self, slot))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __deepcopy__(self, memo: dict[int, object]) -> SampleBuffer:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        self._clone_base_into(clone)
+        for base in cls.__mro__:
+            if base is SampleBuffer:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    val = getattr(self, slot)
+                    if isinstance(val, (int, float, str, bytes, bool, type(None))):
+                        setattr(clone, slot, val)
+                    else:
+                        setattr(clone, slot, _copy.deepcopy(val, memo))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
+        return clone
+
 
 class Wavetable:
     """Lazy-decoding chip wavetable container supporting raw pass-through via ``_pending``."""
@@ -492,3 +543,48 @@ class Wavetable:
         ):
             return True
         return self._decoded_view() == other._decoded_view()
+
+    def _clone_base_into(self, clone: Wavetable) -> None:
+        clone._width = self._width
+        clone.max_val = self.max_val
+        clone._pending = self._pending
+        clone._data = None if self._data is None else self._data[:]
+
+    def __copy__(self) -> Wavetable:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        self._clone_base_into(clone)
+        for base in cls.__mro__:
+            if base is Wavetable:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    setattr(clone, slot, getattr(self, slot))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Wavetable:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        self._clone_base_into(clone)
+        for base in cls.__mro__:
+            if base is Wavetable:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    val = getattr(self, slot)
+                    if isinstance(val, (int, float, str, bytes, bool, type(None))):
+                        setattr(clone, slot, val)
+                    else:
+                        setattr(clone, slot, _copy.deepcopy(val, memo))
+        if hasattr(self, "__dict__"):
+            clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
+        return clone

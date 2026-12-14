@@ -6,10 +6,10 @@ import os
 from collections.abc import Iterator
 from typing import BinaryIO
 
-from ..._validation import validate_bool, validate_int
+from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
-from ...timing import TimingSetup, check_step_limit, validate_playback_options
+from ...timing import TimingSetup, _check_step_limit, _validate_playback_options
 from ...types import Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import build_subsong_orders, load_goattracker_into, serialize_goattracker
@@ -30,8 +30,6 @@ from .instruments import (
 )
 
 __all__ = ["GoatTrackerSong"]
-
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
 
 
 class GoatTrackerSong(Song):
@@ -353,13 +351,7 @@ class GoatTrackerSong(Song):
             remap = {old: new for new, old in enumerate(used_valid)}
             self.instruments = [self.instruments[old] for old in used_valid]
 
-        pool = self._shared_pool()
-        for track in pool.values():
-            for r, cell in list(track.iter_nonempty()):
-                if cell.instrument is not None:
-                    updated = cell.copy()
-                    updated.instrument = remap.get(cell.instrument)
-                    track.set_cell(r, updated)
+        self._remap_track_instruments(lambda ins: remap.get(ins))
         return remap
 
     def _is_global_effect(self, effect: Effect) -> bool:
@@ -375,7 +367,7 @@ class GoatTrackerSong(Song):
         if fx is None:
             return None
         code = fx.code.upper()
-        if len(code) != 1 or code not in _HEX_DIGITS:
+        if len(code) != 1 or code not in HEX_DIGITS_UPPER:
             raise ValueError(f"GoatTracker 2 effect code must be a single hex digit 0..F, got {fx.code!r}.")
         if code == "0" and (fx.param is None or fx.param == 0):
             return None
@@ -425,7 +417,7 @@ class GoatTrackerSong(Song):
         reload rules.
         """
         idx, sub = self._resolve_subsong(subsong)
-        want_cells, limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
+        want_cells, limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
 
         ch_orders = self.order_lists[idx]
         n_ch = sub.n_channels
@@ -455,7 +447,7 @@ class GoatTrackerSong(Song):
                 target_end = max(done for done in pass1_done_at if done is not None)
                 if tick >= target_end:
                     break
-            check_step_limit(visit_idx, limit)
+            _check_step_limit(visit_idx, limit)
             due = [ch for ch in range(n_ch) if active[ch] and tick_rem[ch] == 0]
             if not due:
                 break

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
@@ -29,6 +31,7 @@ VT2_EFFECT_NAMES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def decode_vt2_effect(fx: Effect) -> EffectInfo:
     """Decode one Vortex Tracker II ``ND`` + ``PP`` effect command into an :class:`EffectInfo`."""
     cmd_nibble = fx.code[0] if fx.code else ""

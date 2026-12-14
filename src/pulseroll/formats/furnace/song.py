@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import BinaryIO
 
 from ..._binary import RawBlock
-from ..._validation import validate_int, validate_note
+from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
@@ -167,7 +167,7 @@ class FurnaceSong(Song):
             if fx.param is None:
                 raise ValueError("Furnace effect '....' is empty; pass None to clear.")
             return fx
-        if len(fx.code) != 2 or not all(ch in "0123456789ABCDEF" for ch in fx.code):
+        if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
             raise ValueError(f"Furnace effect code must be 2 hex digits or '..', got {fx.code!r}.")
         return fx
 

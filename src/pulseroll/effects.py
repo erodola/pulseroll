@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
-from ._validation import validate_int, validate_optional_int
+from ._validation import HEX_DIGITS_UPPER, validate_int, validate_optional_int
 
 __all__ = [
     "Effect",
@@ -70,6 +71,12 @@ class Effect:
     def __str__(self) -> str:
         return self.raw()
 
+    def __copy__(self) -> Effect:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Effect:
+        return self
+
 
 @dataclass(frozen=True, slots=True)
 class EffectInfo:
@@ -84,6 +91,24 @@ class EffectInfo:
     value: int | None = None
 
 
+@functools.lru_cache(maxsize=2048)
+def _parse_effect_text_cached(cleaned: str, width: int, allow_missing_param: bool) -> Effect:
+    if len(cleaned) < width:
+        raise ValueError(f"Effect text {cleaned!r} is too short for code width {width}.")
+    code = cleaned[:width]
+    if any(ch.isspace() for ch in code):
+        raise ValueError(f"Effect code in {cleaned!r} must not contain whitespace.")
+    rest = cleaned[width:]
+    if rest in ("", "..", "--"):
+        if not allow_missing_param:
+            raise ValueError(f"Effect text {cleaned!r} is missing its 2-digit hex parameter.")
+        return Effect(code, None)
+    if len(rest) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in rest):
+        raise ValueError(f"Invalid effect parameter in {cleaned!r}; expected 2 hex digits.")
+    param = int(rest, 16)
+    return Effect(code, param)
+
+
 def parse_effect_text(text: str, *, code_width: int = 1, allow_missing_param: bool = False) -> Effect:
     """Parse compact tracker effect text into an :class:`Effect`.
 
@@ -94,18 +119,4 @@ def parse_effect_text(text: str, *, code_width: int = 1, allow_missing_param: bo
     if not isinstance(text, str):
         raise TypeError(f"Expected str for effect text, got {type(text).__name__}.")
     width = validate_int(code_width, min_value=1, max_value=4, name="code_width")
-    cleaned = text.strip().upper()
-    if len(cleaned) < width:
-        raise ValueError(f"Effect text {text!r} is too short for code width {width}.")
-    code = cleaned[:width]
-    if any(ch.isspace() for ch in code):
-        raise ValueError(f"Effect code in {text!r} must not contain whitespace.")
-    rest = cleaned[width:]
-    if rest in ("", "..", "--"):
-        if not allow_missing_param:
-            raise ValueError(f"Effect text {text!r} is missing its 2-digit hex parameter.")
-        return Effect(code, None)
-    if len(rest) != 2 or not all(ch in "0123456789ABCDEF" for ch in rest):
-        raise ValueError(f"Invalid effect parameter in {text!r}; expected 2 hex digits.")
-    param = int(rest, 16)
-    return Effect(code, param)
+    return _parse_effect_text_cached(text.strip().upper(), width, bool(allow_missing_param))

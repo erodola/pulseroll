@@ -46,25 +46,50 @@ class _MissingSentinel:
 _MISSING: Any = _MissingSentinel()
 
 
-def _public_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Extract public non-underscore attributes from both __dict__ and __slots__ objects."""
-    fields: dict[str, Any] = {}
-    if hasattr(obj, "__dict__"):
-        for name, val in vars(obj).items():
-            if not name.startswith("_") and name not in skip:
-                fields[name] = val
-    for cls in type(obj).__mro__:
-        slots = getattr(cls, "__slots__", ())
+_CLASS_FIELD_CACHE: dict[type[object], tuple[tuple[str, ...], tuple[str, ...]]] = {}
+
+
+def _class_slot_and_prop_names(cls: type[object]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    cached = _CLASS_FIELD_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    slot_names: list[str] = []
+    seen_slots: set[str] = set()
+    prop_names: list[str] = []
+    seen_props: set[str] = set()
+    for base in cls.__mro__:
+        slots = getattr(base, "__slots__", ())
         if isinstance(slots, str):
             slots = (slots,)
         for name in slots:
-            if not name.startswith("_") and name not in skip and name not in fields:
-                if hasattr(obj, name):
-                    fields[name] = getattr(obj, name)
-    for cls in type(obj).__mro__:
-        for prop_name in getattr(cls, "_DIFF_PROPERTIES", ()):
-            if prop_name not in skip and prop_name not in fields and hasattr(obj, prop_name):
-                fields[prop_name] = getattr(obj, prop_name)
+            if not name.startswith("_") and name not in seen_slots:
+                seen_slots.add(name)
+                slot_names.append(name)
+        for prop_name in getattr(base, "_DIFF_PROPERTIES", ()):
+            if prop_name not in seen_props:
+                seen_props.add(prop_name)
+                prop_names.append(prop_name)
+    result = (tuple(slot_names), tuple(prop_names))
+    if len(_CLASS_FIELD_CACHE) < 256:
+        _CLASS_FIELD_CACHE[cls] = result
+    return result
+
+
+def _public_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Extract public non-underscore attributes from both __dict__ and __slots__ objects."""
+    fields: dict[str, Any] = {}
+    obj_dict = getattr(obj, "__dict__", None)
+    if obj_dict is not None:
+        for name, val in obj_dict.items():
+            if not name.startswith("_") and name not in skip:
+                fields[name] = val
+    slot_names, prop_names = _class_slot_and_prop_names(type(obj))
+    for name in slot_names:
+        if name not in skip and name not in fields and hasattr(obj, name):
+            fields[name] = getattr(obj, name)
+    for prop_name in prop_names:
+        if prop_name not in skip and prop_name not in fields and hasattr(obj, prop_name):
+            fields[prop_name] = getattr(obj, prop_name)
     return fields
 
 
@@ -181,6 +206,16 @@ class _DiffCollector:
             self.add(section, index, field, a, b)
 
     def compare_tracks(self, track_index: tuple[int, ...], ta: Track, tb: Track) -> None:
+        if ta is tb:
+            return
+        if (
+            ta._cells is None
+            and tb._cells is None
+            and ta._n_rows == tb._n_rows
+            and ta.name == tb.name
+            and ta._sparse == tb._sparse
+        ):
+            return
         if ta.n_rows != tb.n_rows:
             self.add("track", track_index, "n_rows", ta.n_rows, tb.n_rows)
         if ta.name != tb.name:
@@ -210,10 +245,17 @@ class _DiffCollector:
                 self.add(section, (idx,), "present", idx < len(list_a), idx < len(list_b))
             else:
                 ia, ib = list_a[idx], list_b[idx]
+                if ia is ib:
+                    continue
                 if isinstance(ia, (SampleBuffer, Wavetable)) and type(ia) is type(ib):
                     self.compare_value(section, (idx,), section, ia, ib)
-                elif type(ia) is type(ib) and (_public_fields(ia) or _public_fields(ib)):
-                    self.compare_fields(section, (idx,), _public_fields(ia), _public_fields(ib))
+                elif type(ia) is type(ib):
+                    fa = _public_fields(ia)
+                    fb = _public_fields(ib)
+                    if fa or fb:
+                        self.compare_fields(section, (idx,), fa, fb)
+                    elif ia != ib:
+                        self.add(section, (idx,), "value", ia, ib)
                 elif ia != ib:
                     self.add(section, (idx,), "value", ia, ib)
 
@@ -249,19 +291,30 @@ def diff_songs(
             )
             # Order matrices
             oa, ob = sa.orders, sb.orders
-            if oa.n_channels != ob.n_channels:
-                found.add("subsong", (s_idx,), "n_channels", oa.n_channels, ob.n_channels)
-            elif oa.n_orders != ob.n_orders:
-                found.add("subsong", (s_idx,), "n_orders", oa.n_orders, ob.n_orders)
-            else:
-                for o in range(oa.n_orders):
-                    for ch in range(oa.n_channels):
-                        va, vb = oa.get(o, ch), ob.get(o, ch)
-                        if va != vb:
-                            found.add("order", (s_idx, o, ch), "track_idx", va, vb)
-                        ta_tr, tb_tr = oa.get_transpose(o, ch), ob.get_transpose(o, ch)
-                        if ta_tr != tb_tr:
-                            found.add("order", (s_idx, o, ch), "transpose", ta_tr, tb_tr)
+            if oa is not ob:
+                if oa._n_channels != ob._n_channels:
+                    found.add("subsong", (s_idx,), "n_channels", oa._n_channels, ob._n_channels)
+                elif len(oa._rows) != len(ob._rows):
+                    found.add("subsong", (s_idx,), "n_orders", len(oa._rows), len(ob._rows))
+                elif oa._rows != ob._rows or oa._transposes != ob._transposes:
+                    n_ch = oa._n_channels
+                    rows_a = oa._rows
+                    rows_b = ob._rows
+                    tr_a = oa._transposes
+                    tr_b = ob._transposes
+                    for o in range(len(rows_a)):
+                        ra = rows_a[o]
+                        rb = rows_b[o]
+                        tra = None if tr_a is None else tr_a[o]
+                        trb = None if tr_b is None else tr_b[o]
+                        for ch in range(n_ch):
+                            va, vb = ra[ch], rb[ch]
+                            if va != vb:
+                                found.add("order", (s_idx, o, ch), "track_idx", va, vb)
+                            ta_tr = 0 if tra is None else tra[ch]
+                            tb_tr = 0 if trb is None else trb[ch]
+                            if ta_tr != tb_tr:
+                                found.add("order", (s_idx, o, ch), "transpose", ta_tr, tb_tr)
 
             # Tracks (avoiding duplicate visits for shared pools)
             if sa.shared_track_pool and sb.shared_track_pool:

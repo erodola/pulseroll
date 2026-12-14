@@ -68,5 +68,6 @@ def register() -> None:
             check_damaged=is_damaged_fur,
             probe=probe_fur,
             factory=FurnaceSong,
+            header_bounded=True,
         )
     )

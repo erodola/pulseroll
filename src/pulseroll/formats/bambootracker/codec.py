@@ -6,7 +6,7 @@ import struct
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
-from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
+from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_format_int, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -1478,10 +1478,12 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
             raise FormatError(f"Unsupported BambooTracker INSTPROP sequence property ID 0x{pid:02X}.")
         if not isinstance(seq, BTMSequence):
             raise FormatError(f"Expected BTMSequence at sequences[{key!r}].")
-        if seq.prop_id != pid or seq.index != sidx:
+        seq_pid = validate_format_int(seq.prop_id, min_value=0, max_value=255, name="sequence.prop_id")
+        seq_idx = validate_format_int(seq.index, min_value=0, max_value=127, name="sequence.index")
+        if seq_pid != pid or seq_idx != sidx:
             raise FormatError(
                 f"BTMSequence key (0x{pid:02X}, {sidx}) mismatches sequence fields "
-                f"(prop_id=0x{seq.prop_id:02X}, index={seq.index})."
+                f"(prop_id=0x{seq_pid:02X}, index={seq_idx})."
             )
         seqs_by_prop.setdefault(pid, []).append((sidx, seq))
 

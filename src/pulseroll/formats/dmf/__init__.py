@@ -111,5 +111,6 @@ def register() -> None:
             check_damaged=is_damaged_dmf,
             probe=probe_dmf,
             factory=DMFSong,
+            header_bounded=True,
         )
     )

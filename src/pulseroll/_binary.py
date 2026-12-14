@@ -435,6 +435,12 @@ def peek_zlib_prefix(
         view = memoryview(view.tobytes())
     if view.format != "B" or view.ndim != 1:
         view = view.cast("B")
+    if wbits == zlib.MAX_WBITS:
+        if len(view) < 2:
+            return None
+        b0 = view[0]
+        if (b0 & 0x0F) != 8 or (b0 >> 4) > 7 or (((b0 << 8) | view[1]) % 31) != 0:
+            return None
     chunk = view[: min(len(view), _MAX_ZLIB_PEEK_INPUT_BYTES)]
     decompressor = zlib.decompressobj(wbits)
     try:
@@ -588,3 +594,11 @@ class RawBlock:
         """Drop cached raw bytes after a decoded field has been mutated."""
         self.payload = None
         self.exact = False
+
+    def __copy__(self) -> RawBlock:
+        return RawBlock(self.tag, self.payload, self.exact)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> RawBlock:
+        clone = RawBlock(self.tag, self.payload, self.exact)
+        memo[id(self)] = clone
+        return clone

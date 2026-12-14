@@ -67,6 +67,10 @@ _NEW_SONGDATA_V14_SIZE = 1_138_338
 
 _FMREG_TABLE_SIZE = 6 + 255 * 15  # 3831
 _ARPVIB_TABLE_SIZE = 260 + 261  # 521
+_ZERO_FMREG_TABLE = b"\x00" * _FMREG_TABLE_SIZE
+_ZERO_FMREG_STEPS = b"\x00" * (255 * 15)
+_ZERO_ARPVIB_TABLE = b"\x00" * _ARPVIB_TABLE_SIZE
+_ZERO_PAT_CHAN = b"\x00" * (256 * 6)
 _V1_4_PAT_BLOCK_SIZE = 16 * 64 * 9 * 4  # 36864
 _V5_8_PAT_BLOCK_SIZE = 8 * 18 * 64 * 4  # 36864
 _V9_14_PAT_BLOCK_SIZE = 8 * 20 * 256 * 6  # 245760
@@ -422,31 +426,32 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
         pvoice = mv[ioff + 13]
 
         moff = 14621 + i * _FMREG_TABLE_SIZE
-        mlen, mlbeg, mllen, mkoff, marp, mvib = mv[moff : moff + 6]
-        # Determine how many non-zero FM register macro entries exist
-        step_base = moff + 6
-        last_nz = mlen
-        # Check if any entries past mlen are non-zero (wire tables may retain non-zero data beyond length)
-        if mv[step_base : step_base + 255 * 15].tobytes().rstrip(b"\x00"):
-            raw_steps = mv[step_base : step_base + 255 * 15]
-            nz_end = len(raw_steps.tobytes().rstrip(b"\x00"))
-            inferred = (nz_end + 14) // 15
-            if inferred > last_nz:
-                last_nz = inferred
-        entries = [
-            A2MFMRegEntry.from_bytes(mv[step_base + s * 15 : step_base + (s + 1) * 15])
-            for s in range(last_nz)
-        ]
-        fmreg_obj = A2MFMRegTable(
-            length=mlen,
-            loop_begin=mlbeg,
-            loop_length=mllen,
-            keyoff_pos=mkoff,
-            arpeggio_table=marp,
-            vibrato_table=mvib,
-            entries=entries,
-        )
-        fmreg: A2MFMRegTable | None = None if fmreg_obj.is_empty() else fmreg_obj
+        if padded[moff : moff + _FMREG_TABLE_SIZE] == _ZERO_FMREG_TABLE:
+            fmreg: A2MFMRegTable | None = None
+        else:
+            mlen, mlbeg, mllen, mkoff, marp, mvib = mv[moff : moff + 6]
+            step_base = moff + 6
+            last_nz = mlen
+            raw_steps = padded[step_base : step_base + 255 * 15]
+            if raw_steps != _ZERO_FMREG_STEPS:
+                nz_end = len(raw_steps.rstrip(b"\x00"))
+                inferred = (nz_end + 14) // 15
+                if inferred > last_nz:
+                    last_nz = inferred
+            entries = [
+                A2MFMRegEntry.from_bytes(mv[step_base + s * 15 : step_base + (s + 1) * 15])
+                for s in range(last_nz)
+            ]
+            fmreg_obj = A2MFMRegTable(
+                length=mlen,
+                loop_begin=mlbeg,
+                loop_length=mllen,
+                keyoff_pos=mkoff,
+                arpeggio_table=marp,
+                vibrato_table=mvib,
+                entries=entries,
+            )
+            fmreg = None if fmreg_obj.is_empty() else fmreg_obj
 
         dis_cols = [False] * A2M_DIS_FMREG_COLS
         if ffver >= 11:
@@ -480,9 +485,11 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
     vibrato_tables: dict[int, A2MVibratoTable] = {}
     for i in range(A2M_MAX_MACRO_TABLES):
         aoff = 991526 + i * _ARPVIB_TABLE_SIZE
+        if padded[aoff : aoff + _ARPVIB_TABLE_SIZE] == _ZERO_ARPVIB_TABLE:
+            continue
         # Arpeggio: 5 header bytes + 255 uint8
         al, aspd, albeg, allen, akoff = mv[aoff : aoff + 5]
-        adata_raw = bytes(mv[aoff + 5 : aoff + 260]).rstrip(b"\x00")
+        adata_raw = padded[aoff + 5 : aoff + 260].rstrip(b"\x00")
         a_take = max(al, len(adata_raw))
         if al or aspd or albeg or allen or akoff or a_take:
             arpeggio_tables[i + 1] = A2MArpeggioTable(
@@ -496,7 +503,7 @@ def _parse_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
         # Vibrato: 6 header bytes + 255 int8
         voff = aoff + 260
         vl, vspd, vdel, vlbeg, vllen, vkoff = mv[voff : voff + 6]
-        vdata_raw = bytes(mv[voff + 6 : voff + 261]).rstrip(b"\x00")
+        vdata_raw = padded[voff + 6 : voff + 261].rstrip(b"\x00")
         v_take = max(vl, len(vdata_raw))
         if vl or vspd or vdel or vlbeg or vllen or vkoff or v_take:
             vvals = list(struct.unpack_from(f"<{v_take}b", mv, voff + 6)) if v_take else []
@@ -717,7 +724,7 @@ def _parse_a2m_patterns(
             for ch in range(n_channels):
                 ch_base = pat_base + ch * 256 * 6
                 # Fast skip if entire channel track is zero
-                if not any(mv[ch_base : ch_base + patt_len * 6]):
+                if raw[ch_base : ch_base + patt_len * 6] == _ZERO_PAT_CHAN[: patt_len * 6]:
                     continue
                 cells = {}
                 for r in range(patt_len):

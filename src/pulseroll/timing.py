@@ -93,7 +93,7 @@ class PlayedRow(NamedTuple):
     jumped: bool
 
 
-def validate_playback_options(*, include_cells: object, max_steps: object) -> tuple[bool, int]:
+def _validate_playback_options(*, include_cells: object, max_steps: object) -> tuple[bool, int]:
     """Validate common ``iter_playback_rows`` arguments ``(include_cells, max_steps)``."""
     return (
         validate_bool(include_cells, name="include_cells"),
@@ -101,7 +101,7 @@ def validate_playback_options(*, include_cells: object, max_steps: object) -> tu
     )
 
 
-def check_step_limit(visit_idx: int, max_steps: int) -> None:
+def _check_step_limit(visit_idx: int, max_steps: int) -> None:
     """Raise ``RuntimeError`` when playback simulation reaches ``max_steps`` visited rows."""
     if visit_idx >= max_steps:
         raise RuntimeError(f"Playback exceeded max_steps={max_steps}; possible runaway loop.")
@@ -185,7 +185,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             return
         visited.add(state_key)
 
-        check_step_limit(visit_idx, step_limit)
+        _check_step_limit(visit_idx, step_limit)
 
         events = setup.row_events(order_idx, row)
 
