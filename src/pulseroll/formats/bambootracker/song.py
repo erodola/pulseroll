@@ -11,7 +11,7 @@ from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import OrderMatrix
 from .codec import load_btm_into, serialize_btm
-from .effects import BTM_GLOBAL_EFFECTS, decode_btm_effect, extract_btm_timing_events
+from .effects import BTM_GLOBAL_EFFECTS, _btm_tempo_tick_hz, decode_btm_effect, extract_btm_timing_events
 from .instruments import (
     BTM_FM3_EXPANDED_CHANNEL_NAMES,
     BTM_MIXER_UNSPECIFIED,
@@ -58,7 +58,7 @@ class BambooTrackerSong(Song):
     GLOBAL_EFFECT_CODES = BTM_GLOBAL_EFFECTS
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 4
-    _DIFF_PROPERTIES = ("tick_frequency",)
+    _DIFF_PROPERTIES = ("tick_frequency", "highlight_a", "highlight_b")
 
     def __init__(
         self,
@@ -90,8 +90,8 @@ class BambooTrackerSong(Song):
         self.tracker = "BambooTracker"
         self._source_version: str = "1.6.1"
         self._tick_frequency: int = tfreq
-        self.highlight_a: int = 4
-        self.highlight_b: int = 16
+        self._highlight_a: int = 4
+        self._highlight_b: int = 16
         self.mixer_type: int = BTM_MIXER_UNSPECIFIED
         self.custom_fm_level: float = 0.0
         self.custom_ssg_level: float = 0.0
@@ -127,16 +127,11 @@ class BambooTrackerSong(Song):
             n_rows=n_rows,
             name=name,
             orders=orders,
-            shared_track_pool=False,
             effect_columns=[1] * n_ch,
-            tick_hz=tempo / 2.5,
-            speeds=[speed],
-            highlight_a=min(255, self.highlight_a),
-            highlight_b=min(255, self.highlight_b),
+            highlight_a=min(255, self._highlight_a),
+            highlight_b=min(255, self._highlight_b),
             channel_names=ch_names,
-            supports_transposes=False,
             restart_order=0,
-            max_track_idx=MAX_BTM_PATTERNS - 1,
         )
 
     @property
@@ -152,11 +147,32 @@ class BambooTrackerSong(Song):
     @tick_frequency.setter
     def tick_frequency(self, value: int) -> None:
         self._tick_frequency = validate_int(value, min_value=1, max_value=10000, name="tick_frequency")
+
+    @property
+    def highlight_a(self) -> int:
+        """Primary pattern row highlight interval (synchronized with subsong highlights)."""
+        return self._highlight_a
+
+    @highlight_a.setter
+    def highlight_a(self, value: int) -> None:
+        v = validate_int(value, min_value=0, max_value=0xFFFFFFFF, name="highlight_a")
+        self._highlight_a = v
+        clamped = min(255, v)
         for sub in self.subsongs:
-            if isinstance(sub, BTMSubsong) and not sub.use_tempo:
-                sub.tick_hz = float(self._tick_frequency)
-                if 0 <= sub.groove_idx < len(self.grooves) and self.grooves[sub.groove_idx]:
-                    sub.speeds = list(self.grooves[sub.groove_idx])
+            sub.highlight_a = clamped
+
+    @property
+    def highlight_b(self) -> int:
+        """Secondary pattern row highlight interval (synchronized with subsong highlights)."""
+        return self._highlight_b
+
+    @highlight_b.setter
+    def highlight_b(self, value: int) -> None:
+        v = validate_int(value, min_value=0, max_value=0xFFFFFFFF, name="highlight_b")
+        self._highlight_b = v
+        clamped = min(255, v)
+        for sub in self.subsongs:
+            sub.highlight_b = clamped
 
     def add_subsong(
         self,
@@ -235,7 +251,11 @@ class BambooTrackerSong(Song):
         grooves_tuple = tuple(tuple(g) for g in self.grooves)
         use_groove = (not sub.use_tempo) and (0 <= sub.groove_idx < len(grooves_tuple)) and bool(grooves_tuple[sub.groove_idx])
         init_speeds = grooves_tuple[sub.groove_idx] if use_groove else (sub.speed,)
-        init_hz = float(self._tick_frequency) if use_groove else (sub.tempo / 2.5)
+        init_hz = (
+            float(self._tick_frequency)
+            if use_groove
+            else _btm_tempo_tick_hz(sub.tempo, sub.speed, self._tick_frequency)
+        )
         state = {"tempo": sub.tempo, "speed": sub.speed, "in_groove": 1 if use_groove else 0}
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
@@ -253,7 +273,7 @@ class BambooTrackerSong(Song):
             return extract_btm_timing_events(
                 fxs,
                 tick_frequency=self._tick_frequency,
-                n_grooves=len(grooves_tuple),
+                grooves=grooves_tuple,
                 state=state,
             )
 

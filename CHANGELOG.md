@@ -4,6 +4,25 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-14
+
+Post-release audit hardening release addressing BambooTracker (`.btm`) codec, migration, probe, serializer parity, timing, and `BTMSubsong`/`BTMADPCMSample` invariants (`#54`, `#55`).
+
+### Fixed
+- **BambooTracker `.btm` codec, migrations, probe, serializer & timing (`#54`)**:
+  - Corrected `MAX_BTM_SONGS` from `256` to `255` to match the `.btm` `uint8` subsong count.
+  - Validated 2-byte ASCII effect IDs strictly on load (raising `FormatError` instead of leaking `ValueError` on whitespace or accepting unserializable non-ASCII bytes).
+  - Capped ADPCM sample size at 2 MiB (`_MAX_SAMPLE_BYTES`) on both load and save so pre-v1.6.1 `repeat_end` never overflows `uint16`.
+  - Migrated pre-v1.2.0 `PROP_SSG_WAVEFORM` (`0x30`) `subdata` to YM2608 SSG tone periods for SQM waveforms (and `-1` for non-SQM) and extended pre-v1.0.2 FM octave migration to FM4–FM6 (`trk_idx < 9`) in FM3-expanded mode.
+  - Overwrote duplicate `INSTRMNT`/`PROP_ADPCM_SAMPLE` slot indices on load, rejected drumkit `k_cnt > 96`, enforced trailing `seq_type` via `_need(1)`, refreshed highlights after all sections (handling `SONG` before `MODULE`), and accepted `tr.n_rows <= n_rows` on save (matching `Song.copy_track_from()`).
+  - Hardened `_write_utf8_len_str`, `_serialize_sequence_entry`, and `serialize_btm` to reject invalid `release_type` on non-envelope sequences, oversized sequence/loop counts (`> 65535`), mixed dict keys before `sorted()`, lone UTF-8 surrogates, and oversized strings/samples with `FormatError`.
+  - Tightened `probe_btm()` header validation on `MODULE`, `INSTRMNT`, and `SONG` sections to match `load_btm_into()`.
+  - Applied BambooTracker's 1-interrupt-tick minimum row floor in tempo mode and guarded `0Oxx` against mutated empty grooves.
+- **`BTMSubsong`, `BambooTrackerSong`, and `BTMADPCMSample` invariants & `diff()` synchronization (`#55`)**:
+  - Enforced `n_channels` / `song_type` matching, `bookmarks`/`key_signatures` type validation, and explicit typed `Subsong` kwargs in `BTMSubsong.__init__`, with bidirectional `tempo` <-> `tick_hz` and `speed` <-> `speeds` synchronization.
+  - Synchronized `BambooTrackerSong.highlight_a` / `highlight_b` with subsong highlights via properties.
+  - Normalized 8-bit PCM inputs to signed 16-bit in `BTMADPCMSample` and `encode_ym2608_adpcm()`, validated integer/sample_rate inputs, defaulted loaded sample `name=""`, and synchronized `root_delta_n` <-> `sample_rate` and `repeat*` <-> `loop_*` via properties.
+
 ## [0.7.0] - 2026-12-14
 
 Adds full BambooTracker (`.btm`) NEC PC-98 YM2608 (OPNA) format support (`#35`).

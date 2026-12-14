@@ -14,10 +14,13 @@ from pulseroll import (
     BTMADPCMSample,
     BTMBookmark,
     BTMDrumkitEntry,
+    BTMFMEnvelope,
+    BTMFMLFO,
     BTMInstrument,
     BTMKeySignature,
     BTMRawSection,
     BTMSequence,
+    BTMSequenceLoop,
     BTMSubsong,
     BambooTrackerSong,
     Cell,
@@ -41,8 +44,10 @@ from pulseroll.formats.bambootracker import (
     BTM_MIXER_CUSTOM,
     BTM_SONG_FM3_EXPANDED,
     BTM_SONG_STANDARD,
+    MAX_BTM_SONGS,
     PROP_FM_ARPEGGIO,
     PROP_FM_PAN,
+    PROP_SSG_ENVELOPE,
     PROP_SSG_TONE_NOISE,
     PROP_SSG_WAVEFORM,
     decode_ym2608_adpcm,
@@ -308,12 +313,12 @@ def test_btm_song_editing_subsongs_effects_and_sparse_cleanup() -> None:
     assert song.get_cell(0, 0, 0).instrument == 0
     assert song.get_cell(0, 0, 6, subsong=1).instrument == 1
 
-    # tick_frequency updates groove-mode subsongs
+    # tick_frequency updates groove-mode duration without breaking diff invariance
     sub0 = song.subsongs[0]
     assert isinstance(sub0, BTMSubsong)
     sub0.use_tempo = False
     song.tick_frequency = 50
-    assert sub0.tick_hz == 50.0
+    assert song.get_duration(subsong=0) == pytest.approx(16 * 6 / 50.0)
 
     # Stream round-trip
     buf = io.BytesIO()
@@ -356,7 +361,7 @@ def test_btm_save_time_validation_parity() -> None:
     _check_bad(lambda s: s.grooves.__setitem__(0, [True]))
     _check_bad(lambda s: setattr(s, "mixer_type", 99))
     _check_bad(lambda s: setattr(s, "mixer_type", True))
-    _check_bad(lambda s: setattr(s, "highlight_a", True))
+    _check_bad(lambda s: setattr(s, "_highlight_a", True))
     _check_bad(lambda s: s.instruments.extend([BTMInstrument(index=0), BTMInstrument(index=0)]))
     _check_bad(lambda s: s.samples.extend([BTMADPCMSample(index=1), BTMADPCMSample(index=1)]))
     _check_bad(lambda s: s.properties.sequences.__setitem__((0x99, 0), BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[1])))
@@ -364,7 +369,7 @@ def test_btm_save_time_validation_parity() -> None:
     _check_bad(lambda s: s.properties.sequences.__setitem__((PROP_FM_ARPEGGIO, 0), "bad"))
     _check_bad(lambda s: s.extra_sections.append(BTMRawSection(tag=b"MODULE  ", payload=b"")))
     _check_bad(lambda s: setattr(s.subsongs[0], "use_tempo", False) or setattr(s.subsongs[0], "groove_idx", 5))
-    _check_bad(lambda s: s.subsongs[0].tracks[0].__setitem__(0, Track(4)))  # mismatched n_rows
+    _check_bad(lambda s: s.subsongs[0].tracks[0].__setitem__(0, Track(16)))  # exceeds n_rows
     _check_bad(lambda s: setattr(s.subsongs[0], "channel_enabled", [True]))
     _check_bad(lambda s: setattr(s.subsongs[0], "effect_columns", [1]))
     _check_bad(lambda s: s.subsongs[0].tracks[0].__setitem__(0, Track._from_cells(8, {0: Cell(note="C-9")})))
@@ -374,3 +379,198 @@ def test_btm_save_time_validation_parity() -> None:
     raw = (FIXTURES_DIR / "btm_v161_standard.btm").read_bytes()
     with pytest.raises((TruncatedDataError, PulserollError)):
         load_song_from_bytes(raw[:-5], filename="trunc.btm")
+
+
+def test_btm_v071_codec_migrations_probe_and_serializer_parity() -> None:
+    # 1. MAX_BTM_SONGS == 255 fits uint8 cleanly; adding a 256th fails at edit time
+    assert MAX_BTM_SONGS == 255
+    s_max = BambooTrackerSong(n_rows=4)
+    for _ in range(254):
+        s_max.add_subsong(n_rows=4)
+    assert len(s_max.subsongs) == 255
+    with pytest.raises(ValueError):
+        s_max.add_subsong(n_rows=4)
+    rt_max = load_song_from_bytes(s_max.to_bytes(), filename="max.btm")
+    assert len(rt_max.subsongs) == 255
+
+    # 2. Invalid/whitespace/non-ASCII 2-byte effect IDs raise FormatError (never raw ValueError)
+    base_song = BambooTrackerSong(n_rows=4)
+    base_song.set_effect(0, 0, 0, "0F06")
+    base_raw = base_song.to_bytes()
+    pos = base_raw.index(b"0F")
+    for bad_fx in (b"  ", b" 0", b"\x80\x81"):
+        patched = base_raw[:pos] + bad_fx + base_raw[pos + 2 :]
+        with pytest.raises(FormatError):
+            load_song_from_bytes(patched, filename="badfx.btm")
+
+    # 3. Pre-v1.6.1 ADPCM > 2 MiB raises TruncatedDataError/FormatError (not raw ValueError)
+    s_adp = BambooTrackerSong(n_rows=4)
+    s_adp.samples = [BTMADPCMSample(index=0, raw_adpcm=b"\x00" * 16)]
+    raw_adp = bytearray(s_adp.to_bytes())
+    raw_adp[20:24] = struct.pack("<I", 0x010600)
+    # Patch smp_len u32le inside INSTPROP right before the 16 zero bytes to > 2 MiB
+    ip_pos = raw_adp.index(b"INSTPROP")
+    smp_pos = raw_adp.index(struct.pack("<I", 16), ip_pos)
+    raw_adp[smp_pos : smp_pos + 4] = struct.pack("<I", 2 * 1024 * 1024 + 32)
+    with pytest.raises(FormatError):
+        load_song_from_bytes(bytes(raw_adp), filename="bigadpcm.btm")
+
+    # 4. Pre-v1.2.0 PROP_SSG_WAVEFORM subdata migration (SQM -> YM2608 TP, non-SQM -> -1)
+    def _sec(tag: bytes, payload: bytes) -> bytes:
+        return tag + struct.pack("<I", len(payload) + 4) + payload
+
+    def _u32s(t: str) -> bytes:
+        b = t.encode("utf-8")
+        return struct.pack("<I", len(b)) + b
+
+    mod = _u32s("v101") + _u32s("") + _u32s("") + _u32s("") + struct.pack("<II", 60, 4)
+    # SSG waveform with Square (0, sub=100 -> -1) and legacy SQM_TRIANGLE (3 -> 4, sub=0 -> C-0 TP 3816)
+    w_body = struct.pack("<H", 2) + struct.pack("<HHHH", 0, 100, 3, 0) + struct.pack("<HBB", 0, 0, 0)
+    prop = bytes([0x30, 1, 0]) + struct.pack("<H", len(w_body) + 2) + w_body
+    # FM3-expanded v1.0.1 song with note C-3 (36) on track 0 (FM1) and track 6 (FM4) -> both shift +12 to C-4
+    sw = _u32s("FM3") + struct.pack("<IBIBB", 150, 0x80, 6, 3, 1)
+    for ch in range(18):
+        tw = bytearray([0, 0])
+        if ch in (0, 6):
+            pw = struct.pack("<BHb", 0, 0x0001, 36)
+            tw += struct.pack("<BI", 0, len(pw) + 4) + pw
+        sw += struct.pack("<BI", ch, len(tw) + 4) + tw
+    body = (
+        _sec(b"SONG    ", bytes([1, 0]) + struct.pack("<I", len(sw) + 4) + sw)
+        + _sec(b"MODULE  ", mod)
+        + _sec(b"INSTRMNT", bytes([0]))
+        + _sec(b"INSTPROP", prop)
+        + _sec(b"GROOVE  ", bytes([0, 0, 2, 6, 6]))
+    )
+    v101_raw = b"BambooTrackerMod" + struct.pack("<II", 8 + len(body), 0x010001) + body
+    s_v101 = load_song_from_bytes(v101_raw, filename="v101.btm")
+    assert isinstance(s_v101, BambooTrackerSong)
+    wf = s_v101.properties.sequences[(PROP_SSG_WAVEFORM, 0)]
+    assert wf.data == [0, 4]
+    assert wf.subdata == [-1, 3816]
+    # Pre-v1.0.2 FM octave migration applied to BOTH FM1 (ch 0) and FM4 (ch 6) in FM3-expanded mode!
+    assert s_v101.get_cell(0, 0, 0).note == "C-4"
+    assert s_v101.get_cell(0, 0, 6).note == "C-4"
+    # SONG before MODULE still synced highlight_a/highlight_b cleanly
+    assert s_v101.subsongs[0].highlight_a == 4 and s_v101.subsongs[0].highlight_b == 16
+
+    # 5. Truncated seq_type byte raises TruncatedDataError
+    trunc_seq = struct.pack("<H", 1) + struct.pack("<HH", 48, 0) + struct.pack("<HB", 0, 0)  # missing seq_type
+    bad_prop = bytes([0x28, 1, 0]) + struct.pack("<H", len(trunc_seq) + 2) + trunc_seq
+    body_ts = (
+        _sec(b"MODULE  ", mod)
+        + _sec(b"INSTRMNT", bytes([0]))
+        + _sec(b"INSTPROP", bad_prop)
+        + _sec(b"SONG    ", bytes([1, 0]) + struct.pack("<I", len(sw) + 4) + sw)
+    )
+    with pytest.raises(TruncatedDataError):
+        load_song_from_bytes(
+            b"BambooTrackerMod" + struct.pack("<II", 8 + len(body_ts), 0x010001) + body_ts,
+            filename="truncseq.btm",
+        )
+
+    # 6. release_type 2/3 rejected on non-envelope sequences (edit time & save time)
+    with pytest.raises(ValueError):
+        BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[0, 12], release_type=2, release_pos=1)
+    valid_env = BTMSequence(prop_id=PROP_SSG_ENVELOPE, index=0, data=[15, 0], subdata=[-1, -1], release_type=2, release_pos=1)
+    assert valid_env.release_type == 2
+    mut_seq = BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[0, 12])
+    mut_seq.release_type = 2
+    s_bad = BambooTrackerSong(n_rows=4)
+    s_bad.properties.sequences[(PROP_FM_ARPEGGIO, 0)] = mut_seq
+    with pytest.raises(FormatError):
+        s_bad.to_bytes()
+
+    # 7. Oversized seq.data/loops, mixed dict keys, and lone surrogates raise FormatError
+    for mut in (
+        lambda s: s.properties.sequences.__setitem__(
+            (PROP_FM_ARPEGGIO, 0), BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[0] * 65536)
+        ),
+        lambda s: s.properties.sequences.__setitem__(
+            (PROP_FM_ARPEGGIO, 0),
+            BTMSequence(prop_id=PROP_FM_ARPEGGIO, index=0, data=[0], loops=[BTMSequenceLoop()] * 65536),
+        ),
+        lambda s: setattr(s.properties, "fm_envelopes", {0: BTMFMEnvelope(index=0), "bad": BTMFMEnvelope(index=1)}),
+        lambda s: setattr(s.properties, "fm_lfos", {0: BTMFMLFO(index=0), "bad": BTMFMLFO(index=1)}),
+        lambda s: s.subsongs[0].tracks[0].__setitem__("bad", Track(4)),
+        lambda s: setattr(s, "title", "bad\ud800surrogate"),
+    ):
+        s_err = BambooTrackerSong(n_rows=4)
+        mut(s_err)
+        with pytest.raises(FormatError):
+            s_err.to_bytes()
+
+    # 8. copy_track_from with shorter track saves cleanly
+    src = BambooTrackerSong(n_rows=4)
+    src.set_note(0, 0, 0, "C-4")
+    dst = BambooTrackerSong(n_rows=8)
+    dst.copy_track_from(src, 0, 0, 0, 0)
+    rt_dst = load_song_from_bytes(dst.to_bytes(), filename="copy.btm")
+    assert rt_dst.get_cell(0, 0, 0).note == "C-4"
+
+    # 9. probe_btm rejects invalid MODULE/INSTRMNT/SONG headers
+    bad_probe_body = (
+        _sec(b"MODULE  ", _u32s("T") + _u32s("") + _u32s("") + _u32s("") + struct.pack("<IIIB", 0, 4, 16, 0))
+        + _sec(b"SONG    ", bytes([0]))
+    )
+    bad_probe = b"BambooTrackerMod" + struct.pack("<II", 8 + len(bad_probe_body), 0x010601) + bad_probe_body
+    pr_bad = probe_bytes(bad_probe, filename="bad.btm")
+    assert not pr_bad.supported
+
+    # 10. Tempo-mode 1-interrupt-tick floor (tempo=255, speed=1 @ 60 Hz -> 1/60 s/row) + empty groove guard
+    s_fast = BambooTrackerSong(n_rows=4, tick_frequency=60, tempo=255, speed=1)
+    assert s_fast.get_duration() == pytest.approx(4.0 / 60.0)
+    s_grv = BambooTrackerSong(n_rows=4, tick_frequency=50, tempo=150, speed=6)
+    s_grv.grooves = [[6, 6], []]  # mutated empty groove 1
+    s_grv.set_effect(0, 0, 0, "0O01")
+    assert s_grv.get_duration() == pytest.approx(4 * 6 / 60.0)  # empty groove ignored, stayed in tempo mode
+
+
+def test_btm_v071_subsong_highlights_and_adpcm_invariants() -> None:
+    # 1. BTMSubsong constructor invariants
+    sub_fm3 = BTMSubsong(song_type=BTM_SONG_FM3_EXPANDED, tempo=125, speed=4)
+    assert sub_fm3.n_channels == 19
+    assert sub_fm3.tick_hz == pytest.approx(50.0)
+    assert sub_fm3.speeds == [4]
+    with pytest.raises(ValueError):
+        BTMSubsong(16, song_type=BTM_SONG_FM3_EXPANDED)
+    with pytest.raises(TypeError):
+        BTMSubsong(bookmarks="bad")  # type: ignore[arg-type]
+
+    # 2. Bidirectional tempo <-> tick_hz, speed <-> speeds, highlight_a/b sync and diff invariance
+    s = BambooTrackerSong(n_rows=4)
+    sub = s.subsongs[0]
+    assert isinstance(sub, BTMSubsong)
+    sub.tempo = 120
+    sub.speed = 4
+    s.highlight_a = 8
+    s.highlight_b = 32
+    assert sub.tick_hz == pytest.approx(48.0)
+    assert sub.speeds == [4]
+    assert sub.highlight_a == 8 and sub.highlight_b == 32
+    rt = load_song_from_bytes(s.to_bytes(), filename="sync.btm")
+    assert s.diff(rt) == []
+
+    sub.tick_hz = 60.0
+    sub.speeds = [6]
+    assert sub.tempo == 150 and sub.speed == 6
+    assert s.diff(load_song_from_bytes(s.to_bytes(), filename="sync2.btm")) == []
+
+    # 3. BTMADPCMSample 8-bit PCM normalization, bool rejection, name/rate/loop sync & diff invariance
+    smp8 = BTMADPCMSample(index=0, data=array.array("b", [127, -128, 127, -128]))
+    assert smp8.data.typecode == "h"
+    assert max(abs(x) for x in smp8.data) >= 32512
+    smp8.data = array.array("B", [255, 0, 255, 0])
+    assert smp8.data.typecode == "h" and smp8.data[0] == 127 << 8
+    with pytest.raises(TypeError):
+        BTMADPCMSample(index=0, data=[True, False])  # type: ignore[list-item]
+
+    s_smp = BambooTrackerSong(n_rows=4)
+    smp = BTMADPCMSample(index=0, raw_adpcm=b"\x12\x34\x56\x78")
+    smp.sample_rate = 22050
+    smp.loop_start = 64
+    smp.loop_end = 128
+    assert smp.repeat is True and smp.repeat_begin == 1 and smp.repeat_end == 1
+    s_smp.samples = [smp]
+    rt_smp = load_song_from_bytes(s_smp.to_bytes(), filename="smp.btm")
+    assert s_smp.diff(rt_smp) == []

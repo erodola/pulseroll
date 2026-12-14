@@ -72,7 +72,7 @@ _KNOWN_SECTIONS: frozenset[bytes] = frozenset(
 )
 
 _MAX_STR_BYTES = 1 * 1024 * 1024  # 1 MiB sanity cap per UTF-8 string
-_MAX_SAMPLE_BYTES = 16 * 1024 * 1024  # 16 MiB sanity cap per ADPCM sample
+_MAX_SAMPLE_BYTES = 2 * 1024 * 1024  # 2 MiB cap (maximum 16-bit 32-byte ADPCM repeat_end span)
 
 _SPECIAL_INT_TO_STR: dict[int, str] = {
     -1: "",
@@ -244,30 +244,67 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                 meta["author"] = _read_utf8_len_str(r, end, label="author")
                 meta["copyright"] = _read_utf8_len_str(r, end, label="copyright")
                 _read_utf8_len_str(r, end, label="comment")
-                if r.tell() + 4 <= end:
-                    meta["tick_frequency"] = r.read_u32le()
+                if r.tell() + 8 > end:
+                    raise TruncatedDataError("Truncated MODULE section timing/highlight fields.")
+                tfreq = r.read_u32le()
+                if not (1 <= tfreq <= 10000):
+                    raise FormatError(f"Invalid BambooTracker tick frequency {tfreq}.")
+                meta["tick_frequency"] = tfreq
+                r.skip(4)  # highlight_a
+                if version >= 0x010003:
+                    if r.tell() + 4 > end:
+                        raise TruncatedDataError("Truncated MODULE section highlight_b.")
+                    r.skip(4)
+                if version >= 0x010300:
+                    if r.tell() + 1 > end:
+                        raise TruncatedDataError("Truncated MODULE section mixer_type.")
+                    mix_t = r.read_u8()
+                    if mix_t > 5:
+                        raise FormatError(f"Invalid BambooTracker mixer_type {mix_t}.")
+                    if mix_t == BTM_MIXER_CUSTOM and r.tell() + 2 > end:
+                        raise TruncatedDataError("Truncated MODULE section custom mixer levels.")
             elif tag == b"INSTRMNT":
-                if r.tell() + 1 <= end:
-                    meta["n_instruments"] = r.read_u8()
+                if r.tell() + 1 > end:
+                    raise TruncatedDataError("Truncated INSTRMNT section count.")
+                inst_cnt = r.read_u8()
+                if inst_cnt > MAX_BTM_INSTRUMENTS:
+                    raise FormatError(f"BambooTracker instrument count {inst_cnt} exceeds {MAX_BTM_INSTRUMENTS}.")
+                meta["n_instruments"] = inst_cnt
             elif tag == b"SONG    ":
-                if r.tell() + 1 <= end:
-                    n_songs = r.read_u8()
-                    meta["n_subsongs"] = n_songs
-                    if n_songs >= 1 and r.tell() + 5 <= end:
-                        r.skip(1)  # song idx
-                        s_ofs = r.read_u32le()
-                        s_end = r.tell() - 4 + s_ofs
-                        if s_ofs >= 4 and s_end <= end:
-                            _read_utf8_len_str(r, s_end, label="subsong title")
-                            if r.tell() + 11 <= s_end:
-                                r.skip(10)  # tempo(4) + groove(1) + speed(4) + ptn_size(1)
-                                stype = r.read_u8()
-                                if stype == BTM_SONG_STANDARD:
-                                    meta["n_channels"] = 16
-                                    meta["song_type"] = "standard"
-                                elif stype == BTM_SONG_FM3_EXPANDED:
-                                    meta["n_channels"] = 19
-                                    meta["song_type"] = "fm3_expanded"
+                if r.tell() + 1 > end:
+                    raise TruncatedDataError("Truncated SONG section count.")
+                n_songs = r.read_u8()
+                if n_songs < 1:
+                    raise FormatError("BambooTracker SONG section must contain at least 1 subsong.")
+                meta["n_subsongs"] = n_songs
+                if r.tell() + 5 > end:
+                    raise TruncatedDataError("Truncated subsong header in SONG section.")
+                r.skip(1)  # song idx
+                s_ofs_pos = r.tell()
+                s_ofs = r.read_u32le()
+                s_end = s_ofs_pos + s_ofs
+                if s_ofs < 4 or s_end > end:
+                    raise TruncatedDataError("Subsong block offset out of bounds.")
+                _read_utf8_len_str(r, s_end, label="subsong title")
+                if r.tell() + 11 > s_end:
+                    raise TruncatedDataError("Truncated subsong header fields.")
+                tempo_val = r.read_u32le()
+                if not (1 <= tempo_val <= 65535):
+                    raise FormatError(f"Invalid BambooTracker tempo {tempo_val}.")
+                r.skip(1)  # groove byte
+                speed_val = r.read_u32le()
+                if not (1 <= speed_val <= 65535):
+                    raise FormatError(f"Invalid BambooTracker speed {speed_val}.")
+                r.skip(1)  # pattern size
+                stype = r.read_u8()
+                if stype == BTM_SONG_STANDARD:
+                    meta["n_channels"] = 16
+                    meta["song_type"] = "standard"
+                elif stype == BTM_SONG_FM3_EXPANDED:
+                    meta["n_channels"] = 19
+                    meta["song_type"] = "fm3_expanded"
+                else:
+                    raise FormatError(f"Unknown BambooTracker song type 0x{stype:02X}.")
     except FormatError as exc:
         return ProbeResult(
             path=path,
@@ -322,7 +359,14 @@ def _read_sequence_entry(
             else:
                 _need(2)
                 raw_sub = r.read_u16le()
-                sub = -1 if raw_sub == 0xFFFF else raw_sub
+                if val in (4, 5, 6):  # SQM_TRIANGLE, SQM_SAW, SQM_INVSAW
+                    if raw_sub < 3072:
+                        freq = 440.0 * (2.0 ** ((raw_sub / 32.0 - 57.0) / 12.0))
+                        sub = round(62400.0 / freq)
+                    else:
+                        sub = -1
+                else:
+                    sub = -1
             data.append(val)
             subdata.append(sub)
     elif prop_id == PROP_SSG_ENVELOPE:
@@ -416,7 +460,8 @@ def _read_sequence_entry(
     has_seq_type = prop_id not in (PROP_FM_PAN, PROP_ADPCM_PAN) and (
         version >= 0x010001 or prop_id in (PROP_ADPCM_ENVELOPE, PROP_ADPCM_ARPEGGIO, PROP_ADPCM_PITCH)
     )
-    if has_seq_type and r.tell() < entry_end:
+    if has_seq_type:
+        _need(1)
         raw_st = r.read_u8()
         if prop_id in (PROP_FM_ARPEGGIO, PROP_SSG_ARPEGGIO, PROP_ADPCM_ARPEGGIO):
             if raw_st in (0, 1, 2):
@@ -470,9 +515,9 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
     custom_fm_level = 0.0
     custom_ssg_level = 0.0
 
-    instruments: list[BTMInstrument] = []
+    instruments_map: dict[int, BTMInstrument] = {}
     properties = BTMProperties()
-    samples: list[BTMADPCMSample] = []
+    samples_map: dict[int, BTMADPCMSample] = {}
     grooves: list[list[int]] = [[6, 6]]
     subsongs: list[BTMSubsong] = []
     extra_sections: list[BTMRawSection] = []
@@ -573,45 +618,41 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                         b = r.read_u8()
                         pan_en = (b & 0x80) == 0
                         pan_idx = b & 0x7F
-                    instruments.append(
-                        BTMInstrument(
-                            index=idx,
-                            name=inst_name,
-                            inst_type=BTM_INST_FM,
-                            env_idx=env_idx,
-                            lfo_enabled=lfo_en,
-                            lfo_idx=lfo_idx,
-                            opseq_enabled=opseq_en,
-                            opseq_idx=opseq_idx,
-                            arp_enabled=arp_en,
-                            arp_idx=arp_idx,
-                            pitch_enabled=pt_en,
-                            pitch_idx=pt_idx,
-                            env_reset=env_rst,
-                            pan_enabled=pan_en,
-                            pan_idx=pan_idx,
-                        )
+                    instruments_map[idx] = BTMInstrument(
+                        index=idx,
+                        name=inst_name,
+                        inst_type=BTM_INST_FM,
+                        env_idx=env_idx,
+                        lfo_enabled=lfo_en,
+                        lfo_idx=lfo_idx,
+                        opseq_enabled=opseq_en,
+                        opseq_idx=opseq_idx,
+                        arp_enabled=arp_en,
+                        arp_idx=arp_idx,
+                        pitch_enabled=pt_en,
+                        pitch_idx=pt_idx,
+                        env_reset=env_rst,
+                        pan_enabled=pan_en,
+                        pan_idx=pan_idx,
                     )
                 elif inst_type == BTM_INST_SSG:
                     if r.tell() + 5 > i_end:
                         raise TruncatedDataError(f"Truncated SSG instrument {idx} body.")
                     b_w, b_tn, b_e, b_a, b_p = r.read_bytes(5)
-                    instruments.append(
-                        BTMInstrument(
-                            index=idx,
-                            name=inst_name,
-                            inst_type=BTM_INST_SSG,
-                            ssg_wave_enabled=(b_w & 0x80) == 0,
-                            ssg_wave_idx=b_w & 0x7F,
-                            ssg_tn_enabled=(b_tn & 0x80) == 0,
-                            ssg_tn_idx=b_tn & 0x7F,
-                            ssg_env_enabled=(b_e & 0x80) == 0,
-                            ssg_env_idx=b_e & 0x7F,
-                            ssg_arp_enabled=(b_a & 0x80) == 0,
-                            ssg_arp_idx=b_a & 0x7F,
-                            ssg_pitch_enabled=(b_p & 0x80) == 0,
-                            ssg_pitch_idx=b_p & 0x7F,
-                        )
+                    instruments_map[idx] = BTMInstrument(
+                        index=idx,
+                        name=inst_name,
+                        inst_type=BTM_INST_SSG,
+                        ssg_wave_enabled=(b_w & 0x80) == 0,
+                        ssg_wave_idx=b_w & 0x7F,
+                        ssg_tn_enabled=(b_tn & 0x80) == 0,
+                        ssg_tn_idx=b_tn & 0x7F,
+                        ssg_env_enabled=(b_e & 0x80) == 0,
+                        ssg_env_idx=b_e & 0x7F,
+                        ssg_arp_enabled=(b_a & 0x80) == 0,
+                        ssg_arp_idx=b_a & 0x7F,
+                        ssg_pitch_enabled=(b_p & 0x80) == 0,
+                        ssg_pitch_idx=b_p & 0x7F,
                     )
                 elif inst_type == BTM_INST_ADPCM:
                     min_adp = 4 + (1 if version >= 0x010600 else 0)
@@ -627,26 +668,26 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                         b_pan = r.read_u8()
                         pan_en = (b_pan & 0x80) == 0
                         pan_idx = b_pan & 0x7F
-                    instruments.append(
-                        BTMInstrument(
-                            index=idx,
-                            name=inst_name,
-                            inst_type=BTM_INST_ADPCM,
-                            adpcm_sample_idx=smp_idx,
-                            adpcm_env_enabled=(b_e & 0x80) == 0,
-                            adpcm_env_idx=b_e & 0x7F,
-                            adpcm_arp_enabled=(b_a & 0x80) == 0,
-                            adpcm_arp_idx=b_a & 0x7F,
-                            adpcm_pitch_enabled=(b_p & 0x80) == 0,
-                            adpcm_pitch_idx=b_p & 0x7F,
-                            adpcm_pan_enabled=pan_en,
-                            adpcm_pan_idx=pan_idx,
-                        )
+                    instruments_map[idx] = BTMInstrument(
+                        index=idx,
+                        name=inst_name,
+                        inst_type=BTM_INST_ADPCM,
+                        adpcm_sample_idx=smp_idx,
+                        adpcm_env_enabled=(b_e & 0x80) == 0,
+                        adpcm_env_idx=b_e & 0x7F,
+                        adpcm_arp_enabled=(b_a & 0x80) == 0,
+                        adpcm_arp_idx=b_a & 0x7F,
+                        adpcm_pitch_enabled=(b_p & 0x80) == 0,
+                        adpcm_pitch_idx=b_p & 0x7F,
+                        adpcm_pan_enabled=pan_en,
+                        adpcm_pan_idx=pan_idx,
                     )
                 elif inst_type == BTM_INST_DRUMKIT:
                     if r.tell() + 1 > i_end:
                         raise TruncatedDataError(f"Truncated Drumkit instrument {idx} key count.")
                     k_cnt = r.read_u8()
+                    if k_cnt > 96:
+                        raise FormatError(f"Drumkit instrument {idx} key count {k_cnt} exceeds 96.")
                     per_key = 4 if version >= 0x010600 else 3
                     if r.tell() + k_cnt * per_key > i_end:
                         raise TruncatedDataError(f"Truncated Drumkit instrument {idx} key entries.")
@@ -659,8 +700,8 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                         if key > 95 or s_idx >= 128 or pan > 3:
                             raise FormatError(f"Invalid drumkit entry (key={key}, sample={s_idx}, pan={pan}).")
                         entries.append(BTMDrumkitEntry(key=key, sample_idx=s_idx, pitch=pitch, pan=pan))
-                    instruments.append(
-                        BTMInstrument(index=idx, name=inst_name, inst_type=BTM_INST_DRUMKIT, drumkit=entries)
+                    instruments_map[idx] = BTMInstrument(
+                        index=idx, name=inst_name, inst_type=BTM_INST_DRUMKIT, drumkit=entries
                     )
                 else:
                     raise FormatError(f"Unknown BambooTracker instrument type 0x{inst_type:02X}.")
@@ -753,17 +794,15 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                         else:
                             rep_begin = 0
                             rep_end = ((smp_len - 1) >> 5) if smp_len > 0 else 0
-                        samples.append(
-                            BTMADPCMSample(
-                                index=idx,
-                                name=f"ADPCM {idx:02X}",
-                                root_key=root_key,
-                                root_delta_n=root_delta_n,
-                                repeat=repeat,
-                                repeat_begin=rep_begin,
-                                repeat_end=rep_end,
-                                raw_adpcm=raw_adpcm,
-                            )
+                        samples_map[idx] = BTMADPCMSample(
+                            index=idx,
+                            name="",
+                            root_key=root_key,
+                            root_delta_n=root_delta_n,
+                            repeat=repeat,
+                            repeat_begin=rep_begin,
+                            repeat_end=rep_end,
+                            raw_adpcm=raw_adpcm,
                         )
                         r.seek(e_end)
                 elif (
@@ -913,8 +952,8 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                     else:
                         effect_cols[trk_idx] = 1
 
-                    # Determine whether track is SSG (for v < 1.3.1 0Wxx inversion)
-                    is_fm_v101 = version < 0x010002 and trk_idx < 6
+                    # Determine FM (for v < 1.0.2 octave shift) and SSG (for v < 1.3.1 0Wxx inversion)
+                    is_fm_v101 = version < 0x010002 and trk_idx < (6 if song_type == BTM_SONG_STANDARD else 9)
                     is_ssg_v130 = version < 0x010301 and (
                         (6 <= trk_idx <= 8) if song_type == BTM_SONG_STANDARD else (9 <= trk_idx <= 11)
                     )
@@ -966,7 +1005,10 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                                 if ev_flag & id_bit:
                                     if r.tell() + 2 > p_end:
                                         raise TruncatedDataError("Truncated step effect ID.")
-                                    fx_id = r.read_bytes(2).decode("ascii", errors="replace").upper()
+                                    raw_fx = r.read_bytes(2)
+                                    if not (0x21 <= raw_fx[0] <= 0x7E and 0x21 <= raw_fx[1] <= 0x7E):
+                                        raise FormatError(f"Invalid BambooTracker effect ID bytes {raw_fx!r}.")
+                                    fx_id = raw_fx.decode("ascii").upper()
                                 if ev_flag & val_bit:
                                     if r.tell() + 1 > p_end:
                                         raise TruncatedDataError("Truncated step effect value.")
@@ -1000,15 +1042,6 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                     order_rows.append(row_pats)
 
                 orders = OrderMatrix(n_channels, order_rows, max_track_idx=MAX_BTM_PATTERNS - 1)
-                eff_speeds: list[int]
-                eff_hz: float
-                if not use_tempo and 0 <= groove_idx < len(grooves) and grooves[groove_idx]:
-                    eff_speeds = list(grooves[groove_idx])
-                    eff_hz = float(tick_frequency)
-                else:
-                    eff_speeds = [speed]
-                    eff_hz = tempo / 2.5
-
                 subsongs.append(
                     BTMSubsong(
                         n_channels,
@@ -1023,17 +1056,12 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                         name=s_title,
                         orders=orders,
                         tracks=tracks,
-                        shared_track_pool=False,
                         effect_columns=effect_cols,
-                        tick_hz=eff_hz,
-                        speeds=eff_speeds,
                         highlight_a=min(255, highlight_a),
                         highlight_b=min(255, highlight_b),
                         channel_names=ch_names,
                         channel_enabled=ch_enabled,
-                        supports_transposes=False,
                         restart_order=0,
-                        max_track_idx=MAX_BTM_PATTERNS - 1,
                     )
                 )
                 r.seek(s_end)
@@ -1043,11 +1071,15 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
 
     if not subsongs:
         raise FormatError("BambooTracker module contains no subsongs.")
+    hl_a_clamped = min(255, highlight_a)
+    hl_b_clamped = min(255, highlight_b)
     for s_idx, sub in enumerate(subsongs):
         if not sub.use_tempo and sub.groove_idx >= len(grooves):
             raise FormatError(
                 f"Subsong {s_idx} references out-of-range groove {sub.groove_idx} (only {len(grooves)} groove(s))."
             )
+        sub.highlight_a = hl_a_clamped
+        sub.highlight_b = hl_b_clamped
 
     song.title = title
     song.author = author
@@ -1055,16 +1087,16 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
     song.comment = comment
     song._source_version = format_bcd_version(version)
     song._tick_frequency = tick_frequency
-    song.highlight_a = highlight_a
-    song.highlight_b = highlight_b
+    song._highlight_a = highlight_a
+    song._highlight_b = highlight_b
     song.mixer_type = mixer_type
     song.custom_fm_level = custom_fm_level
     song.custom_ssg_level = custom_ssg_level
     song.system = "NEC PC-98 YM2608 (OPNA)"
     song.tracker = "BambooTracker"
-    song.instruments = sorted(instruments, key=lambda ins: ins.index)
+    song.instruments = [instruments_map[k] for k in sorted(instruments_map)]
     song.properties = properties
-    song.samples = sorted(samples, key=lambda smp: smp.index)
+    song.samples = [samples_map[k] for k in sorted(samples_map)]
     song.wavetables = []
     song.grooves = grooves
     song.extra_sections = extra_sections
@@ -1076,7 +1108,12 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
 def _write_utf8_len_str(w: BinaryWriter, text: object, label: str) -> None:
     if not isinstance(text, str):
         raise FormatError(f"Expected str for {label}, got {type(text).__name__}.")
-    raw = text.encode("utf-8")
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FormatError(f"Invalid UTF-8 string in {label}: {exc}") from exc
+    if len(raw) > _MAX_STR_BYTES:
+        raise FormatError(f"String {label} ({len(raw)} bytes) exceeds {_MAX_STR_BYTES}-byte limit.")
     w.write_u32le(len(raw))
     if raw:
         w.write_bytes(raw)
@@ -1087,6 +1124,8 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
         raise FormatError(f"Expected BTMSequence for INSTPROP 0x{prop_id:02X}, got {type(seq).__name__}.")
     if not isinstance(seq.data, list):
         raise FormatError(f"Expected list for BTMSequence.data in INSTPROP 0x{prop_id:02X}.")
+    if len(seq.data) > 0xFFFF:
+        raise FormatError(f"INSTPROP 0x{prop_id:02X} sequence length {len(seq.data)} exceeds 65535.")
     if prop_id == PROP_FM_PAN and len(seq.data) == 0:
         raise FormatError("FM pan sequence cannot be empty.")
 
@@ -1117,6 +1156,8 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
 
     if not isinstance(seq.loops, list):
         raise FormatError(f"Expected list for BTMSequence.loops in INSTPROP 0x{prop_id:02X}.")
+    if len(seq.loops) > 0xFFFF:
+        raise FormatError(f"INSTPROP 0x{prop_id:02X} loop count {len(seq.loops)} exceeds 65535.")
     body.write_u16le(len(seq.loops))
     for lp in seq.loops:
         if not isinstance(lp, BTMSequenceLoop):
@@ -1137,6 +1178,8 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
         seq_type = validate_int(seq.seq_type, min_value=0, max_value=2, name="seq_type")
     except (TypeError, ValueError) as exc:
         raise FormatError(str(exc)) from exc
+    if rel_type in (2, 3) and prop_id not in (PROP_SSG_ENVELOPE, PROP_ADPCM_ENVELOPE):
+        raise FormatError(f"Unsupported release type {rel_type} for INSTPROP 0x{prop_id:02X}.")
     body.write_u8(rel_type)
     if rel_type != 0:
         body.write_u16le(rel_pos)
@@ -1320,14 +1363,20 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
     if len(song.properties.fm_envelopes) > 128:
         raise FormatError("BambooTracker supports at most 128 FM envelopes.")
     if song.properties.fm_envelopes:
-        prop_w.write_u8(PROP_FM_ENVELOPE)
-        prop_w.write_u8(len(song.properties.fm_envelopes))
-        for idx in sorted(song.properties.fm_envelopes):
-            env = song.properties.fm_envelopes[idx]
-            if not isinstance(env, BTMFMEnvelope):
-                raise FormatError(f"Expected BTMFMEnvelope at fm_envelopes[{idx}].")
+        env_items: list[tuple[int, BTMFMEnvelope]] = []
+        for idx, env in song.properties.fm_envelopes.items():
             try:
                 e_idx = validate_int(idx, min_value=0, max_value=127, name="fm_envelope.index")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
+            if not isinstance(env, BTMFMEnvelope):
+                raise FormatError(f"Expected BTMFMEnvelope at fm_envelopes[{e_idx}].")
+            env_items.append((e_idx, env))
+        env_items.sort(key=lambda pair: pair[0])
+        prop_w.write_u8(PROP_FM_ENVELOPE)
+        prop_w.write_u8(len(env_items))
+        for e_idx, env in env_items:
+            try:
                 al = validate_int(env.al, min_value=0, max_value=7, name="al")
                 fb = validate_int(env.fb, min_value=0, max_value=7, name="fb")
                 if not isinstance(env.operators, list) or len(env.operators) != 4:
@@ -1361,14 +1410,20 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
     if len(song.properties.fm_lfos) > 128:
         raise FormatError("BambooTracker supports at most 128 FM LFOs.")
     if song.properties.fm_lfos:
-        prop_w.write_u8(PROP_FM_LFO)
-        prop_w.write_u8(len(song.properties.fm_lfos))
-        for idx in sorted(song.properties.fm_lfos):
-            lfo = song.properties.fm_lfos[idx]
-            if not isinstance(lfo, BTMFMLFO):
-                raise FormatError(f"Expected BTMFMLFO at fm_lfos[{idx}].")
+        lfo_items: list[tuple[int, BTMFMLFO]] = []
+        for idx, lfo in song.properties.fm_lfos.items():
             try:
                 l_idx = validate_int(idx, min_value=0, max_value=127, name="fm_lfo.index")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
+            if not isinstance(lfo, BTMFMLFO):
+                raise FormatError(f"Expected BTMFMLFO at fm_lfos[{l_idx}].")
+            lfo_items.append((l_idx, lfo))
+        lfo_items.sort(key=lambda pair: pair[0])
+        prop_w.write_u8(PROP_FM_LFO)
+        prop_w.write_u8(len(lfo_items))
+        for l_idx, lfo in lfo_items:
+            try:
                 freq = validate_int(lfo.freq, min_value=0, max_value=7, name="freq")
                 pms = validate_int(lfo.pms, min_value=0, max_value=7, name="pms")
                 ams = validate_int(lfo.ams, min_value=0, max_value=3, name="ams")
@@ -1438,6 +1493,10 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
                     except (TypeError, ValueError) as exc:
                         raise FormatError(str(exc)) from exc
                     raw_s = smp.raw_adpcm_bytes()
+                    if len(raw_s) > _MAX_SAMPLE_BYTES:
+                        raise FormatError(
+                            f"ADPCM sample {smp.index} ({len(raw_s)} bytes) exceeds {_MAX_SAMPLE_BYTES}-byte limit."
+                        )
                     sw = BinaryWriter()
                     sw.write_u8(rk)
                     sw.write_u16le(rdn)
@@ -1594,18 +1653,21 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
             bank = sub.tracks[ch]
             if not isinstance(bank, dict):
                 raise FormatError(f"Expected dict for subsongs[{s_idx}].tracks[{ch}].")
-            for ptn_idx in sorted(bank):
+            bank_items: list[tuple[int, Track]] = []
+            for ptn_idx, tr in bank.items():
                 try:
                     pid_v = validate_int(ptn_idx, min_value=0, max_value=255, name="pattern_idx")
                 except (TypeError, ValueError) as exc:
                     raise FormatError(str(exc)) from exc
-                tr = bank[ptn_idx]
                 if not isinstance(tr, Track):
                     raise FormatError(f"Expected Track at pattern {pid_v}, got {type(tr).__name__}.")
-                if tr.n_rows != n_rows:
+                if tr.n_rows > n_rows:
                     raise FormatError(
-                        f"Subsong {s_idx} ch {ch} pattern {pid_v} has {tr.n_rows} rows (expected {n_rows})."
+                        f"Subsong {s_idx} ch {ch} pattern {pid_v} has {tr.n_rows} rows (exceeds {n_rows})."
                     )
+                bank_items.append((pid_v, tr))
+            bank_items.sort(key=lambda pair: pair[0])
+            for pid_v, tr in bank_items:
                 pw = BinaryWriter()
                 for row_idx, cell in tr.iter_nonempty():
                     if not isinstance(cell, Cell):

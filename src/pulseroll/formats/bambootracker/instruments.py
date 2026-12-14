@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import array
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..._validation import validate_bool, validate_float, validate_int
+from ..._validation import validate_bool, validate_float, validate_int, validate_optional_int
 from ...pcm import SampleBuffer, numpy_to_pcm
-from ...types import Subsong
+from ...types import OrderMatrix, Subsong, Track
 
 BTM_MAGIC = b"BambooTrackerMod"
 BTM_LATEST_VERSION_BCD = 0x010601  # v1.6.1
@@ -38,7 +39,7 @@ MAX_BTM_PATTERNS = 256
 MAX_BTM_ORDERS = 256
 MAX_BTM_PATTERN_ROWS = 256
 MAX_BTM_GROOVES = 256
-MAX_BTM_SONGS = 256
+MAX_BTM_SONGS = 255
 
 FM_OPSEQ_PARAM_NAMES: tuple[str, ...] = (
     "AL", "FB",
@@ -132,16 +133,37 @@ def decode_ym2608_adpcm(raw: bytes) -> array.array[int]:
     return out
 
 
-def encode_ym2608_adpcm(samples: array.array[int] | list[int] | tuple[int, ...]) -> bytes:
-    """Encode signed 16-bit PCM samples into YM2608 (OPNA) 4-bit Delta-T ADPCM bytes."""
+def _coerce_adpcm_pcm(
+    data: array.array[int] | Sequence[int],
+) -> array.array[int]:
+    """Normalize signed/unsigned 8-bit or signed 16-bit PCM to signed 16-bit ``array('h')``."""
+    if isinstance(data, array.array):
+        if data.typecode == "h":
+            return data
+        if data.typecode == "b":
+            return array.array("h", (v << 8 for v in data))
+        if data.typecode == "B":
+            return array.array("h", ((v - 128) << 8 for v in data))
+        raise ValueError(f"Unsupported PCM array typecode {data.typecode!r} (expected 'b', 'B', or 'h').")
+    if isinstance(data, (list, tuple)):
+        return array.array(
+            "h",
+            (validate_int(v, min_value=-32768, max_value=32767, name="sample") for v in data),
+        )
+    raise TypeError(f"Expected array.array, list, or tuple for ADPCM PCM data, got {type(data).__name__}.")
+
+
+def encode_ym2608_adpcm(samples: array.array[int] | Sequence[int]) -> bytes:
+    """Encode signed/unsigned 8-bit or signed 16-bit PCM samples into YM2608 (OPNA) 4-bit Delta-T ADPCM bytes."""
+    pcm16 = _coerce_adpcm_pcm(samples)
     buf = bytearray()
     x = 0
     step = 127
-    n = len(samples)
+    n = len(pcm16)
     for i in range(0, n, 2):
         byte_val = 0
         for j in range(2):
-            target = int(samples[i + j]) if (i + j) < n else x
+            target = int(pcm16[i + j]) if (i + j) < n else x
             diff = target - x
             sign = 0
             if diff < 0:
@@ -293,6 +315,11 @@ class BTMSequence:
             if not isinstance(lp, BTMSequenceLoop):
                 raise TypeError(f"Expected BTMSequenceLoop at loops[{i}], got {type(lp).__name__}.")
         self.release_type = validate_int(self.release_type, min_value=0, max_value=3, name="release_type")
+        if self.release_type in (2, 3) and self.prop_id not in (PROP_SSG_ENVELOPE, PROP_ADPCM_ENVELOPE):
+            raise ValueError(
+                f"release_type {self.release_type} is only supported for SSG/ADPCM envelopes, "
+                f"not INSTPROP 0x{self.prop_id:02X}."
+            )
         self.release_pos = validate_int(self.release_pos, min_value=0, max_value=0xFFFF, name="release_pos")
         self.seq_type = validate_int(self.seq_type, min_value=0, max_value=2, name="seq_type")
 
@@ -308,11 +335,20 @@ class BTMADPCMSample(SampleBuffer):
     __slots__ = (
         "index",
         "root_key",
+        "_root_delta_n",
+        "_repeat",
+        "_repeat_begin",
+        "_repeat_end",
+        "_raw_adpcm",
+    )
+    _DIFF_PROPERTIES = (
         "root_delta_n",
+        "sample_rate",
         "repeat",
         "repeat_begin",
         "repeat_end",
-        "_raw_adpcm",
+        "loop_start",
+        "loop_end",
     )
 
     def __init__(
@@ -330,12 +366,16 @@ class BTMADPCMSample(SampleBuffer):
     ) -> None:
         self.index = validate_int(index, min_value=0, max_value=127, name="index")
         self.root_key = validate_int(root_key, min_value=0, max_value=95, name="root_key")
-        self.root_delta_n = validate_int(root_delta_n, min_value=0, max_value=0xFFFF, name="root_delta_n")
-        self.repeat = validate_bool(repeat, name="repeat")
-        self.repeat_begin = validate_int(repeat_begin, min_value=0, max_value=0xFFFF, name="repeat_begin")
-        self.repeat_end = validate_int(repeat_end, min_value=0, max_value=0xFFFF, name="repeat_end")
+        dn = validate_int(root_delta_n, min_value=0, max_value=0xFFFF, name="root_delta_n")
+        rep = validate_bool(repeat, name="repeat")
+        rep_b = validate_int(repeat_begin, min_value=0, max_value=0xFFFF, name="repeat_begin")
+        rep_e = validate_int(repeat_end, min_value=0, max_value=0xFFFF, name="repeat_end")
+        self._root_delta_n = dn
+        self._repeat = rep
+        self._repeat_begin = rep_b
+        self._repeat_end = rep_e
 
-        sample_rate = max(1, round(55466.0 * self.root_delta_n / 65536.0))
+        sample_rate = max(1, round(55466.0 * dn / 65536.0))
         if raw_adpcm is not None and data is not None:
             raise ValueError("Provide either raw_adpcm or data, not both.")
         self._raw_adpcm: bytes | None = None
@@ -348,20 +388,112 @@ class BTMADPCMSample(SampleBuffer):
                 name=name,
                 sample_rate=sample_rate,
                 depth=16,
-                loop_start=self.repeat_begin * 64 if self.repeat else None,
-                loop_end=(self.repeat_end + 1) * 64 if self.repeat else None,
+                loop_start=rep_b * 64 if rep else None,
+                loop_end=(rep_e + 1) * 64 if rep else None,
                 pending=(payload, decode_ym2608_adpcm),
             )
         else:
-            pcm_arr = None if data is None else (data if isinstance(data, array.array) else array.array("h", data))
+            pcm_arr = None if data is None else _coerce_adpcm_pcm(data)
             super().__init__(
                 name=name,
                 sample_rate=sample_rate,
                 depth=16,
-                loop_start=self.repeat_begin * 64 if self.repeat else None,
-                loop_end=(self.repeat_end + 1) * 64 if self.repeat else None,
+                loop_start=rep_b * 64 if rep else None,
+                loop_end=(rep_e + 1) * 64 if rep else None,
                 data=pcm_arr,
             )
+        # Restore exact wire values after SampleBuffer.__init__ runs property setters
+        self._root_delta_n = dn
+        self._repeat = rep
+        self._repeat_begin = rep_b
+        self._repeat_end = rep_e
+
+    @property
+    def root_delta_n(self) -> int:
+        """YM2608 Delta-N pitch multiplier at :attr:`root_key` (synchronized with :attr:`sample_rate`)."""
+        return self._root_delta_n
+
+    @root_delta_n.setter
+    def root_delta_n(self, value: int) -> None:
+        self._root_delta_n = validate_int(value, min_value=0, max_value=0xFFFF, name="root_delta_n")
+
+    @property
+    def sample_rate(self) -> int:
+        """Derived playback sample rate in Hz (synchronized with :attr:`root_delta_n`)."""
+        return max(1, round(55466.0 * self._root_delta_n / 65536.0))
+
+    @sample_rate.setter
+    def sample_rate(self, value: int) -> None:
+        hz = validate_int(value, min_value=1, name="sample_rate")
+        self._root_delta_n = max(1, min(0xFFFF, round(hz * 65536.0 / 55466.0)))
+
+    @property
+    def repeat(self) -> bool:
+        """Whether ADPCM sample looping is enabled (synchronized with :attr:`loop_start`/:attr:`loop_end`)."""
+        return self._repeat
+
+    @repeat.setter
+    def repeat(self, value: bool) -> None:
+        self._repeat = validate_bool(value, name="repeat")
+
+    @property
+    def repeat_begin(self) -> int:
+        """ADPCM loop start address in 32-byte / 64-sample units."""
+        return self._repeat_begin
+
+    @repeat_begin.setter
+    def repeat_begin(self, value: int) -> None:
+        self._repeat_begin = validate_int(value, min_value=0, max_value=0xFFFF, name="repeat_begin")
+
+    @property
+    def repeat_end(self) -> int:
+        """ADPCM loop end address in 32-byte / 64-sample units (inclusive)."""
+        return self._repeat_end
+
+    @repeat_end.setter
+    def repeat_end(self, value: int) -> None:
+        self._repeat_end = validate_int(value, min_value=0, max_value=0xFFFF, name="repeat_end")
+
+    @property
+    def loop_start(self) -> int | None:
+        """Loop start sample index (``repeat_begin * 64`` when looping, else ``None``)."""
+        return self._repeat_begin * 64 if self._repeat else None
+
+    @loop_start.setter
+    def loop_start(self, value: int | None) -> None:
+        v = validate_optional_int(value, min_value=0, name="loop_start")
+        if v is None:
+            self._repeat = False
+        else:
+            self._repeat = True
+            self._repeat_begin = min(0xFFFF, v // 64)
+
+    @property
+    def loop_end(self) -> int | None:
+        """Loop end sample index (``(repeat_end + 1) * 64`` when looping, else ``None``)."""
+        return (self._repeat_end + 1) * 64 if self._repeat else None
+
+    @loop_end.setter
+    def loop_end(self, value: int | None) -> None:
+        v = validate_optional_int(value, min_value=0, name="loop_end")
+        if v is None:
+            self._repeat = False
+        else:
+            self._repeat = True
+            self._repeat_end = min(0xFFFF, max(0, (v - 1) // 64))
+
+    @property
+    def data(self) -> array.array[int]:
+        """Decoded 16-bit signed PCM ``array('h')`` (lazily decoded on first access)."""
+        return super().data
+
+    @data.setter
+    def data(self, value: array.array[int]) -> None:
+        pcm16 = _coerce_adpcm_pcm(value)
+        self._data = pcm16
+        self._decoded_snapshot = None
+        self._pending = None
+        self._on_data_mutated(pcm16)
 
     @classmethod
     def from_numpy(
@@ -379,10 +511,29 @@ class BTMADPCMSample(SampleBuffer):
         root_delta_n: int | None = None,
     ) -> BTMADPCMSample:
         """Construct a :class:`BTMADPCMSample` from a 1D NumPy array (requires optional NumPy)."""
-        del loop_start, loop_end, loop_mode
-        pcm = numpy_to_pcm(arr, sample_width=2 if sample_width is None else sample_width)
-        dn = root_delta_n if root_delta_n is not None else max(1, min(0xFFFF, round(sample_rate * 65536.0 / 55466.0)))
-        return cls(index=index, name=name, root_key=root_key, root_delta_n=dn, data=pcm)
+        del loop_mode
+        sr = validate_int(sample_rate, min_value=1, name="sample_rate")
+        ls = validate_optional_int(loop_start, min_value=0, name="loop_start")
+        le = validate_optional_int(loop_end, min_value=0, name="loop_end")
+        pcm = _coerce_adpcm_pcm(numpy_to_pcm(arr, sample_width=2 if sample_width is None else sample_width))
+        dn = (
+            validate_int(root_delta_n, min_value=0, max_value=0xFFFF, name="root_delta_n")
+            if root_delta_n is not None
+            else max(1, min(0xFFFF, round(sr * 65536.0 / 55466.0)))
+        )
+        rep = ls is not None or le is not None
+        rep_b = min(0xFFFF, (ls or 0) // 64) if rep else 0
+        rep_e = min(0xFFFF, max(0, ((le if le is not None else len(pcm)) - 1) // 64)) if rep else 0
+        return cls(
+            index=index,
+            name=name,
+            root_key=root_key,
+            root_delta_n=dn,
+            repeat=rep,
+            repeat_begin=rep_b,
+            repeat_end=rep_e,
+            data=pcm,
+        )
 
     def _on_data_mutated(self, value: array.array[int]) -> None:
         del value
@@ -574,9 +725,11 @@ class BTMRawSection:
 class BTMSubsong(Subsong):
     """BambooTracker subsong carrying YM2608 song type, tempo/speed/groove, bookmarks, and key signatures."""
 
+    _DIFF_PROPERTIES = ("tempo", "speed", "use_tempo", "groove_idx", "speeds", "tick_hz")
+
     def __init__(
         self,
-        n_channels: int = 16,
+        n_channels: int | None = None,
         *,
         song_type: int = BTM_SONG_STANDARD,
         tempo: int = DEFAULT_BTM_TEMPO,
@@ -585,16 +738,160 @@ class BTMSubsong(Subsong):
         use_tempo: bool = True,
         bookmarks: list[BTMBookmark] | None = None,
         key_signatures: list[BTMKeySignature] | None = None,
-        **kwargs: object,
+        n_rows: int = DEFAULT_BTM_PATTERN_ROWS,
+        name: str = "",
+        orders: OrderMatrix | None = None,
+        tracks: list[dict[int, Track]] | None = None,
+        effect_columns: list[int] | None = None,
+        highlight_a: int = 4,
+        highlight_b: int = 16,
+        channel_names: list[str] | None = None,
+        channel_enabled: list[bool] | None = None,
+        start_order: int = 0,
+        restart_order: int = 0,
     ) -> None:
-        self.song_type: int = validate_int(song_type, min_value=0, max_value=1, name="song_type")
-        self.tempo: int = validate_int(tempo, min_value=1, max_value=65535, name="tempo")
-        self.speed: int = validate_int(speed, min_value=1, max_value=65535, name="speed")
-        self.groove_idx: int = validate_int(groove_idx, min_value=0, max_value=127, name="groove_idx")
-        self.use_tempo: bool = validate_bool(use_tempo, name="use_tempo")
-        self.bookmarks: list[BTMBookmark] = [] if bookmarks is None else list(bookmarks)
-        self.key_signatures: list[BTMKeySignature] = [] if key_signatures is None else list(key_signatures)
-        super().__init__(n_channels, **kwargs)  # type: ignore[arg-type]
+        stype = validate_int(song_type, min_value=0, max_value=1, name="song_type")
+        expected_ch = 16 if stype == BTM_SONG_STANDARD else 19
+        ch_count = expected_ch if n_channels is None else validate_int(n_channels, min_value=1, name="n_channels")
+        if ch_count != expected_ch:
+            raise ValueError(
+                f"BTMSubsong with song_type={stype} requires {expected_ch} channels, got {ch_count}."
+            )
+        rows = validate_int(n_rows, min_value=1, max_value=MAX_BTM_PATTERN_ROWS, name="n_rows")
+        tmp = validate_int(tempo, min_value=1, max_value=65535, name="tempo")
+        spd = validate_int(speed, min_value=1, max_value=65535, name="speed")
+        grv = validate_int(groove_idx, min_value=0, max_value=127, name="groove_idx")
+        use_t = validate_bool(use_tempo, name="use_tempo")
+
+        if bookmarks is None:
+            bm_list: list[BTMBookmark] = []
+        else:
+            if not isinstance(bookmarks, list):
+                raise TypeError(f"Expected list for bookmarks, got {type(bookmarks).__name__}.")
+            for i, bm in enumerate(bookmarks):
+                if not isinstance(bm, BTMBookmark):
+                    raise TypeError(f"Expected BTMBookmark at bookmarks[{i}], got {type(bm).__name__}.")
+            bm_list = list(bookmarks)
+
+        if key_signatures is None:
+            ks_list: list[BTMKeySignature] = []
+        else:
+            if not isinstance(key_signatures, list):
+                raise TypeError(f"Expected list for key_signatures, got {type(key_signatures).__name__}.")
+            for i, ks in enumerate(key_signatures):
+                if not isinstance(ks, BTMKeySignature):
+                    raise TypeError(f"Expected BTMKeySignature at key_signatures[{i}], got {type(ks).__name__}.")
+            ks_list = list(key_signatures)
+
+        if effect_columns is not None:
+            if len(effect_columns) != expected_ch:
+                raise ValueError(f"effect_columns must have {expected_ch} entries, got {len(effect_columns)}.")
+            for c_i, ec in enumerate(effect_columns):
+                validate_int(ec, min_value=1, max_value=4, name=f"effect_columns[{c_i}]")
+
+        ch_names = (
+            list(BTM_STANDARD_CHANNEL_NAMES if stype == BTM_SONG_STANDARD else BTM_FM3_EXPANDED_CHANNEL_NAMES)
+            if channel_names is None
+            else list(channel_names)
+        )
+        self.song_type: int = stype
+        self._tempo: int = tmp
+        self._speed: int = spd
+        self._groove_idx: int = grv
+        self._use_tempo: bool = use_t
+        self._tick_hz: float = tmp / 2.5
+        self._speeds: list[int] = [spd]
+        self.bookmarks: list[BTMBookmark] = bm_list
+        self.key_signatures: list[BTMKeySignature] = ks_list
+
+        super().__init__(
+            expected_ch,
+            n_rows=rows,
+            name=name,
+            orders=orders,
+            tracks=tracks if tracks is not None else [{} for _ in range(expected_ch)],
+            shared_track_pool=False,
+            effect_columns=effect_columns,
+            tick_hz=tmp / 2.5,
+            speeds=[spd],
+            highlight_a=highlight_a,
+            highlight_b=highlight_b,
+            channel_names=ch_names,
+            channel_enabled=channel_enabled,
+            supports_transposes=False,
+            start_order=start_order,
+            restart_order=restart_order,
+            max_track_idx=MAX_BTM_PATTERNS - 1,
+        )
+        self._tempo = tmp
+        self._speed = spd
+        self._tick_hz = tmp / 2.5
+        self._speeds = [spd]
+
+    @property
+    def tempo(self) -> int:
+        """Initial subsong tempo in BPM (synchronized with :attr:`tick_hz`)."""
+        return self._tempo
+
+    @tempo.setter
+    def tempo(self, value: int) -> None:
+        tmp = validate_int(value, min_value=1, max_value=65535, name="tempo")
+        self._tempo = tmp
+        self._tick_hz = tmp / 2.5
+
+    @property
+    def tick_hz(self) -> float:
+        """Derived tempo-mode tick rate ``tempo / 2.5`` Hz (synchronized with :attr:`tempo`)."""
+        return self._tick_hz
+
+    @tick_hz.setter
+    def tick_hz(self, value: float) -> None:
+        hz = validate_float(value, min_value=0.4, name="tick_hz")
+        self._tick_hz = hz
+        self._tempo = max(1, min(65535, round(hz * 2.5)))
+
+    @property
+    def speed(self) -> int:
+        """Initial ticks per row in tempo mode (synchronized with :attr:`speeds`)."""
+        return self._speed
+
+    @speed.setter
+    def speed(self, value: int) -> None:
+        spd = validate_int(value, min_value=1, max_value=65535, name="speed")
+        self._speed = spd
+        self._speeds = [spd]
+
+    @property
+    def speeds(self) -> list[int]:
+        """Base speed list ``[speed]`` (synchronized with :attr:`speed`)."""
+        return self._speeds
+
+    @speeds.setter
+    def speeds(self, value: list[int]) -> None:
+        if not isinstance(value, list) or not value:
+            raise ValueError("Subsong speeds must be a non-empty list of ints.")
+        seq = [validate_int(s, min_value=1, max_value=65535, name="speed") for s in value]
+        self._speeds = seq
+        if len(seq) == 1:
+            self._speed = seq[0]
+
+    @property
+    def use_tempo(self) -> bool:
+        """True for BPM/speed tempo mode, False for groove mode."""
+        return self._use_tempo
+
+    @use_tempo.setter
+    def use_tempo(self, value: bool) -> None:
+        self._use_tempo = validate_bool(value, name="use_tempo")
+
+    @property
+    def groove_idx(self) -> int:
+        """Selected groove index (``0..127``) used when :attr:`use_tempo` is ``False``."""
+        return self._groove_idx
+
+    @groove_idx.setter
+    def groove_idx(self, value: int) -> None:
+        self._groove_idx = validate_int(value, min_value=0, max_value=127, name="groove_idx")
 
 
 def validate_mixer_level(value: float, name: str) -> float:

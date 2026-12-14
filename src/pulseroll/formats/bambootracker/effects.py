@@ -85,11 +85,16 @@ def decode_btm_effect(effect: Effect) -> EffectInfo:
     )
 
 
+def _btm_tempo_tick_hz(tempo: int, speed: int, tick_frequency: int) -> float:
+    """Compute effective BambooTracker tempo-mode tick rate honoring the 1-interrupt-tick floor."""
+    return min(tempo / 2.5, float(tick_frequency) * speed)
+
+
 def extract_btm_timing_events(
     effects: Sequence[Effect],
     *,
     tick_frequency: int,
-    n_grooves: int,
+    grooves: Sequence[Sequence[int]],
     state: dict[str, int],
 ) -> list[TimingEvent]:
     """Translate BambooTracker row effects into canonical :class:`TimingEvent` records."""
@@ -110,15 +115,25 @@ def extract_btm_timing_events(
                 state["speed"] = p
                 state["in_groove"] = 0
                 events.append(TimingEvent(EventKind.SET_SPEED, arg=p))
-                events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=state["tempo"] / 2.5))
+                events.append(
+                    TimingEvent(
+                        EventKind.SET_TICK_HZ,
+                        float_arg=_btm_tempo_tick_hz(state["tempo"], p, tick_frequency),
+                    )
+                )
             elif p >= 0x20:
                 state["tempo"] = p
                 if state["in_groove"]:
                     state["in_groove"] = 0
                     events.append(TimingEvent(EventKind.SET_SPEED, arg=state["speed"]))
-                events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=p / 2.5))
+                events.append(
+                    TimingEvent(
+                        EventKind.SET_TICK_HZ,
+                        float_arg=_btm_tempo_tick_hz(p, state["speed"], tick_frequency),
+                    )
+                )
         elif code == "0O":
-            if 0 <= p < n_grooves:
+            if 0 <= p < len(grooves) and len(grooves[p]) > 0:
                 state["in_groove"] = 1
                 events.append(TimingEvent(EventKind.SET_GROOVE, arg=p))
                 events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=float(tick_frequency)))
