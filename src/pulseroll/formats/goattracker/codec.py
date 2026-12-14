@@ -102,11 +102,6 @@ def _decode_order_list(raw: bytes, *, sub_idx: int, ch_idx: int) -> GoatOrderLis
             f"(got 0x{end_marker:02X})."
         )
     body = raw[:-2]
-    if loop_offset > len(body) + 1:
-        raise FormatError(
-            f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) loop offset {loop_offset} "
-            f"exceeds order list length {len(body)}."
-        )
 
     steps: list[GoatOrderStep] = []
     offset_to_step: dict[int, int] = {}
@@ -597,6 +592,14 @@ def load_goattracker_into(song: GoatTrackerSong, data: bytes) -> None:
     if n_channels == 6:
         ch_names.extend(f"SID2 Ch{i + 1}" for i in range(3))
 
+    init_speed = DEFAULT_GT_TEMPO
+    if (
+        len(parsed.instruments) >= MAX_GT_INSTRUMENTS
+        and parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
+        and parsed.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
+    ):
+        init_speed = parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad
+
     subsongs: list[Subsong] = []
     for sub_idx, ch_orders in enumerate(parsed.order_lists):
         matrix, restart = build_subsong_orders(ch_orders, n_channels=n_channels)
@@ -612,7 +615,7 @@ def load_goattracker_into(song: GoatTrackerSong, data: bytes) -> None:
                 shared_track_pool=True,
                 effect_columns=[1] * n_channels,
                 tick_hz=DEFAULT_GT_PAL_HZ,
-                speeds=[DEFAULT_GT_TEMPO],
+                speeds=[init_speed],
                 highlight_a=4,
                 highlight_b=16,
                 channel_names=ch_names,
@@ -631,6 +634,8 @@ def load_goattracker_into(song: GoatTrackerSong, data: bytes) -> None:
     song._pal = True
     song._speed_multiplier = 1
     song.instruments = parsed.instruments
+    song.wavetables = []
+    song.samples = []
     song.wave_table = parsed.wave_table
     song.pulse_table = parsed.pulse_table
     song.filter_table = parsed.filter_table
@@ -669,13 +674,24 @@ def serialize_goattracker(song: GoatTrackerSong) -> bytes:
             f"must match subsongs length ({len(song.subsongs)})."
         )
 
+    for s_idx, sub in enumerate(song.subsongs):
+        if not isinstance(sub, Subsong):
+            raise FormatError(f"Expected Subsong at subsongs[{s_idx}], got {type(sub).__name__}.")
+        if not isinstance(sub.orders, OrderMatrix):
+            raise FormatError(f"Expected OrderMatrix at subsongs[{s_idx}].orders, got {type(sub.orders).__name__}.")
+
     n_channels = song.subsongs[0].n_channels
     if n_channels not in (3, 6):
         raise FormatError(f"GoatTracker 2 requires 3 (mono) or 6 (stereo) channels, got {n_channels}.")
 
+    try:
+        default_pad_rows = validate_int(
+            song.subsongs[0].n_rows, min_value=1, max_value=MAX_GT_PATTERN_ROWS, name="subsongs[0].n_rows"
+        )
+    except (TypeError, ValueError) as exc:
+        raise FormatError(str(exc)) from exc
+
     for s_idx, sub in enumerate(song.subsongs):
-        if not isinstance(sub, Subsong):
-            raise FormatError(f"Expected Subsong at subsongs[{s_idx}], got {type(sub).__name__}.")
         if sub.n_channels != n_channels:
             raise FormatError(
                 f"Subsong {s_idx} has {sub.n_channels} channels; expected {n_channels} across all subsongs."
@@ -797,7 +813,7 @@ def serialize_goattracker(song: GoatTrackerSong) -> bytes:
     for pid in range(n_pats):
         tr_opt = pool.get(pid)
         if tr_opt is None:
-            n_rows = DEFAULT_GT_PATTERN_ROWS
+            n_rows = default_pad_rows
             w.write_u8(n_rows + 1)
             w.write_bytes(bytes([_NOTE_REST, 0, 0, 0]) * n_rows)
             w.write_bytes(bytes([_END_PATT, 0, 0, 0]))

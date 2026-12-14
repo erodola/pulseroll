@@ -339,3 +339,119 @@ def test_goattracker_effects_and_validation_parity() -> None:
     bad6.order_lists.append(bad6.order_lists[0])
     with pytest.raises(FormatError):
         bad6.to_bytes()
+
+    # Corrupted subsongs[0] / sub.orders must raise FormatError (never raw AttributeError)
+    bad7 = song.copy()
+    bad7.subsongs[0] = None  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        bad7.to_bytes()
+
+    bad8 = song.copy()
+    bad8.subsongs[0].orders = None  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        bad8.to_bytes()
+
+
+def test_goattracker_v061_audit_regressions() -> None:
+    # 1. RST FF (loop_offset > len(body) + 1) accepted as valid halt marker
+    base = GoatTrackerSong(n_rows=4)
+    raw = bytearray(base.to_bytes())
+    raw[104] = 0xFF  # loop_offset of subsong 0 ch 0 = 0xFF (RST FF)
+    loaded_ff = load_song_from_bytes(bytes(raw))
+    assert isinstance(loaded_ff, GoatTrackerSong)
+    assert loaded_ff.get_order_list(0).halts is True
+    assert loaded_ff.get_duration() == pytest.approx(24 / 50.0)
+
+    # 2. Reusing GoatTrackerSong instance via .load() resets wavetables/samples
+    loaded_ff.wavetables = ["stale"]  # type: ignore[list-item]
+    loaded_ff.samples = ["stale"]  # type: ignore[list-item]
+    loaded_ff.load(io.BytesIO(base.to_bytes()))
+    assert loaded_ff.wavetables == [] and loaded_ff.samples == []
+
+    # 3. Asymmetric all-halting channels span full target_end - tick (do not drop trailing ticks)
+    s_asym = GoatTrackerSong(n_rows=2, pal=True)
+    s_asym.subsong.set_track(0, 1, Track(1))
+    s_asym.set_order_list(0, GoatOrderList([GoatOrderStep(0)], loop_step=1))  # 2 rows @ F84 = 8 ticks
+    s_asym.set_order_list(1, GoatOrderList([GoatOrderStep(1)], loop_step=1))  # 1 row @ F8A = 10 ticks
+    s_asym.set_order_list(2, GoatOrderList([GoatOrderStep(2)], loop_step=1))  # 2 rows @ F84 = 8 ticks
+    s_asym.set_effect(0, 0, 0, "F84")
+    s_asym.set_effect(0, 0, 1, "F8A")
+    s_asym.set_effect(0, 0, 2, "F84")
+    assert s_asym.get_duration() == pytest.approx(10 / 50.0)
+
+    # 4. Partial empty order list stops immediately (0.0s) and never touches phantom pattern 0
+    s_emp = GoatTrackerSong(n_rows=4, pal=True)
+    s_emp.instruments = [GoatInstrument(name="P0"), GoatInstrument(name="P1")]
+    s_emp.set_note(0, 0, 0, "C-4", instrument=0)
+    s_emp.set_note(0, 0, 1, "E-4", instrument=1)
+    s_emp.set_order_list(0, GoatOrderList(steps=[], loop_step=0))  # ch0 empty -> pattern 0 unreferenced!
+    assert s_emp.get_duration() == 0.0
+    assert s_emp.get_used_instruments(scope="order") == [1]
+    s_emp.clear_channel_notes(0)  # must NOT wipe pattern 0!
+    assert s_emp.get_track(0, 0) is not None and s_emp.get_track(0, 0).peek_cell(0).note == "C-4"  # type: ignore[union-attr]
+    with pytest.raises(ValueError, match="no order entry"):
+        s_emp.set_note(0, 0, 0, "D-4")
+    # free_channel must skip empty channel 0
+    s_emp.set_effect(0, 0, 1, "101")
+    written_ch, _ = s_emp.set_effect(0, 0, 1, "202", if_occupied="free_channel")
+    assert written_ch == 2
+
+    # 5. Unequal channel lengths do not duplicate effects/cells or allow editing padded steps
+    s_uneq = GoatTrackerSong(n_rows=4, pal=True)
+    s_uneq.set_order_list(0, GoatOrderList([GoatOrderStep(0), GoatOrderStep(0), GoatOrderStep(0)], loop_step=0))
+    s_uneq.set_order_list(1, GoatOrderList([GoatOrderStep(1)], loop_step=0))
+    s_uneq.set_order_list(2, GoatOrderList([GoatOrderStep(2)], loop_step=0))
+    s_uneq.set_note(0, 0, 1, "C-4", effect="101")
+    ch1_fx = [e for e in s_uneq.iter_effects(order_only=True) if e.channel == 1]
+    assert len(ch1_fx) == 1
+    s_uneq.transpose(+2, channels=[1], orders=[2])  # ch1 has no step 2 -> no-op
+    assert s_uneq.get_cell(0, 0, 1).note == "C-4"
+    with pytest.raises(ValueError, match="no order entry"):
+        s_uneq.set_note(2, 0, 1, "D-4")
+
+    # 6. remove_unused_instruments() preserves instrument 63 (index 62) initial-tempo override AND reads order_lists
+    s_i63 = GoatTrackerSong(n_rows=4, pal=True)
+    s_i63.instruments = [GoatInstrument(name=f"I{i}") for i in range(63)]
+    s_i63.instruments[62].ad = 4
+    s_i63.instruments[62].wave_ptr = 0
+    s_i63.set_note(0, 0, 0, "C-4", instrument=5)
+    assert s_i63.get_duration() == pytest.approx(16 / 50.0)
+    remap_ins = s_i63.remove_unused_instruments()
+    assert remap_ins == {5: 0}
+    assert len(s_i63.instruments) == 63
+    assert s_i63.instruments[0].name == "I5"
+    assert s_i63.instruments[62].ad == 4 and s_i63.instruments[62].wave_ptr == 0
+    assert s_i63.get_duration() == pytest.approx(16 / 50.0)
+    # Reloaded song reflects instrument 63 speed in sub.speeds
+    reloaded_i63 = load_song_from_bytes(s_i63.to_bytes())
+    assert reloaded_i63.subsong.speeds == [4]
+
+    # 7. Shared GoatOrderList / GoatOrderStep never crashes remove_unused_tracks()
+    s_sh = GoatTrackerSong(n_rows=4)
+    s_sh.subsong.set_track(0, 5, Track(4))
+    shared_ol = GoatOrderList([GoatOrderStep(5)], loop_step=0)
+    s_sh.set_order_list(0, shared_ol)
+    s_sh.set_order_list(1, shared_ol)
+    s_sh.order_lists[0][2] = s_sh.order_lists[0][0]  # even direct manual aliasing!
+    t_map = s_sh.remove_unused_tracks()
+    assert t_map == {(None, 5): 0}
+    assert all(s_sh.get_order_list(ch).steps[0].pattern == 0 for ch in range(3))
+
+    # 8. remove_subsong(idx=...) signature & current_subsong shifting + add_subsong rejects name
+    s_sub = GoatTrackerSong(n_rows=4)
+    with pytest.raises(ValueError, match="does not support per-subsong names"):
+        s_sub.add_subsong("Invalid")
+    s_sub.add_subsong()
+    s_sub.add_subsong()
+    s_sub.select_subsong(1)
+    s_sub.remove_subsong(idx=0)
+    assert s_sub.current_subsong == 0 and s_sub.n_subsongs == 2
+
+    # 9. Sparse pool gap & resized step-0 pattern round-trip with empty diff()
+    s_gap = GoatTrackerSong(n_rows=8)
+    s_gap.subsong.set_track(0, 5, Track(4))
+    s_gap.set_order_list(0, GoatOrderList([GoatOrderStep(5)], loop_step=0))
+    assert s_gap.subsong.n_rows == 4
+    s_gap_rt = load_song_from_bytes(s_gap.to_bytes())
+    assert s_gap.diff(s_gap_rt) == []
+
