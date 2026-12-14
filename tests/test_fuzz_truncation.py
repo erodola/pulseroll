@@ -17,6 +17,9 @@ import pytest
 from pulseroll import (
     AHXInstrument,
     AHXSong,
+    BTMADPCMSample,
+    BTMInstrument,
+    BambooTrackerSong,
     C64Feature,
     DMFInstrument,
     DMFMacro,
@@ -125,6 +128,11 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     gt.wave_table = [GoatTableEntry(0x41, 0x00), GoatTableEntry(0xFF, 0x00)]
     gt.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
 
+    btm = BambooTrackerSong(n_rows=4, title="FuzzBTM")
+    btm.instruments = [BTMInstrument(index=0, name="FM")]
+    btm.samples = [BTMADPCMSample(index=0, raw_adpcm=b"\x12\x34\x56\x78")]
+    btm.set_note(0, 0, 0, "C-4", instrument=0, volume=100, effect="0F06")
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -135,6 +143,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("dmf_uncompressed", dmf_uncomp.to_bytes()),
         ("vt2", vt2.to_bytes()),
         ("goattracker", gt.to_bytes()),
+        ("bambootracker", btm.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -156,6 +165,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "gt2_gts2_funktempo.sng",
         "gt2_gts5_mono.sng",
         "gt2_gts5_stereo.sng",
+        "btm_v161_standard.btm",
+        "btm_v161_fm3_multisubsong.btm",
+        "btm_v102_legacy.btm",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():

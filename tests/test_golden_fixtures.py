@@ -19,6 +19,7 @@ import pytest
 
 from pulseroll import (
     AHXSong,
+    BambooTrackerSong,
     DMFSong,
     Effect,
     FTMSong,
@@ -494,3 +495,50 @@ def test_golden_goattracker_gts2_and_gts5_mono_stereo() -> None:
     b_st = s_st.to_bytes()
     assert b_st == p_st.read_bytes()
     assert s_st.diff(load_song_from_bytes(b_st)) == []
+
+
+# ---------------------------------------------------------------------------
+# BambooTracker golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_bambootracker_v161_and_v102_fixtures() -> None:
+    # 1. Canonical v1.6.1 Standard 16-ch with FM/SSG/ADPCM/Drumkit + custom mixer + extra section
+    p_std = _fixture("btm_v161_standard.btm")
+    pr_std = probe_file(p_std)
+    assert pr_std.supported and pr_std.detected_format == "btm"
+    assert pr_std.metadata["version"] == "1.6.1"
+    s_std = load_song(p_std)
+    assert isinstance(s_std, BambooTrackerSong)
+    assert s_std.title == "BTM Golden Standard"
+    assert len(s_std.instruments) == 4 and len(s_std.samples) == 2
+    assert not s_std.samples[0].is_decoded
+    assert s_std.get_duration() == pytest.approx(92.0 / 60.0)
+    b_std = s_std.to_bytes()
+    assert b_std == p_std.read_bytes()
+    assert s_std.diff(load_song_from_bytes(b_std, filename=p_std.name)) == []
+
+    # 2. Canonical v1.6.1 PAL multi-subsong (Standard groove + FM3-expanded 19-ch)
+    p_fm3 = _fixture("btm_v161_fm3_multisubsong.btm")
+    s_fm3 = load_song(p_fm3)
+    assert isinstance(s_fm3, BambooTrackerSong)
+    assert len(s_fm3.subsongs) == 2
+    assert s_fm3.subsongs[0].n_channels == 16 and s_fm3.subsongs[1].n_channels == 19
+    assert s_fm3.get_duration(subsong=0) == pytest.approx(32.0 / 50.0)
+    assert s_fm3.get_duration(subsong=1) == pytest.approx(40.0 / 50.0)
+    b_fm3 = s_fm3.to_bytes()
+    assert b_fm3 == p_fm3.read_bytes()
+    assert s_fm3.diff(load_song_from_bytes(b_fm3, filename=p_fm3.name)) == []
+
+    # 3. Legacy v1.0.2 migration (15ch -> 16ch ADPCM, SSG noise inversion, upgraded to v1.6.1)
+    p_old = _fixture("btm_v102_legacy.btm")
+    s_old = load_song(p_old)
+    assert isinstance(s_old, BambooTrackerSong)
+    assert s_old.source_version == "1.0.2"
+    assert s_old.subsongs[0].n_channels == 16
+    assert s_old.get_cell(0, 0, 6).effects == (Effect("0W", 0x1E),)
+    assert s_old.get_duration() == pytest.approx(2.0)
+    b_old = s_old.to_bytes()
+    r_old = load_song_from_bytes(b_old, filename=p_old.name)
+    assert s_old.diff(r_old) == []
+    assert b_old == r_old.to_bytes()

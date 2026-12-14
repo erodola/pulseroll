@@ -12,6 +12,7 @@
 | DefleMask | `DMFSong` | `.dmf` | 16 systems (3–17 ch) | 1–4 per channel | No | Supported (`v0.4.0`) |
 | Vortex Tracker II | `VT2Song` | `.vt2` | 3 (AY) / 6 (TurboSound) | 1 per channel | No | Supported (`v0.5.0`) |
 | GoatTracker 2 | `GoatTrackerSong` | `.sng` | 3 (SID) / 6 (Dual SID) | 1 per channel | Yes | Supported (`v0.6.0`) |
+| BambooTracker | `BambooTrackerSong` | `.btm` | 16 (Standard) / 19 (FM3 Exp.) | 1–4 per channel | Yes | Supported (`v0.7.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -33,6 +34,10 @@
 ### GoatTracker 2 (`.sng`)
 - Binary Commodore 64 SID format supporting GoatTracker 2 versions `GTS2`–`GTS5` (both 3-channel mono SID and 6-channel stereo dual-SID modules, canonical `GTS5` serialization), while rejecting GoatTracker 1.x (`GTS!`) and GoatTracker Ultra extended chunks cleanly with `UnsupportedFormatError`.
 - Multi-subsong subtunes (up to 32), native per-channel `GoatOrderList` / `GoatOrderStep` sequences preserving pattern repeats (`1..16`), sticky semitone transposes (`-16..+14`), and loop/halt markers alongside projected `OrderMatrix` access, variable-length shared-pool patterns (`1..128` rows, up to 208 patterns), 63 `GoatInstrument` definitions, and the four global 255-entry two-column synthesis tables (`wave_table`, `pulse_table`, `filter_table`, `speed_table`).
+
+### BambooTracker (`.btm`)
+- Binary NEC PC-98 YM2608 (OPNA) tracker format supporting module versions `1.0.0`–`1.6.1` with automatic legacy migration (15-channel pre-v1.3 ADPCM synthesis, pre-v1.3.1 SSG noise pitch inversion, legacy instrument and sequence layouts) and canonical `v1.6.1` serialization, plus lossless pass-through of unknown 8-byte-tagged sections (`BTMRawSection`).
+- Supports multi-subsong modules mixing Standard 16-channel (6 FM + 3 SSG + 6 Rhythm + 1 ADPCM) and FM3-expanded 19-channel layouts, 1–4 effect columns per channel, groove tables, custom mixer dB levels, invisible channels, bookmarks, key signatures, shared `INSTPROP` tables (`BTMFMEnvelope`, `BTMFMLFO`, `BTMSequence`), all four instrument types (FM, SSG, ADPCM, ADPCM Drumkit), and lazy YM2608 4-bit Delta-T ADPCM sample decoding (`BTMADPCMSample`).
 
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).

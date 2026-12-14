@@ -1,0 +1,125 @@
+"""BambooTracker (``.btm``) effect command metadata, decoding, and timing extraction."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from ...effects import Effect, EffectInfo
+from ...timing import EventKind, TimingEvent
+
+BTM_EFFECT_NAMES: dict[str, str] = {
+    "00": "Arpeggio",
+    "01": "Portamento Up",
+    "02": "Portamento Down",
+    "03": "Tone Portamento",
+    "04": "Vibrato",
+    "07": "Tremolo",
+    "08": "Pan",
+    "0A": "Volume Slide",
+    "0B": "Position Jump",
+    "0C": "Song End",
+    "0D": "Pattern Break",
+    "0F": "Speed / Tempo Change",
+    "0G": "Note Delay",
+    "0H": "SSG Auto Envelope",
+    "0I": "SSG Hardware Envelope Period High",
+    "0J": "SSG Hardware Envelope Period Low",
+    "0K": "Retrigger",
+    "0O": "Groove",
+    "0P": "Detune",
+    "0Q": "Note Slide Up",
+    "0R": "Note Slide Down",
+    "0S": "Note Release",
+    "0T": "Transpose Delay",
+    "0V": "SSG Tone/Noise Mix / Rhythm Master Volume",
+    "0W": "Noise Pitch",
+    "0X": "Register Address Bank 0",
+    "0Y": "Register Address Bank 1",
+    "0Z": "Register Value Set",
+    "A1": "OP1 Attack Rate",
+    "A2": "OP2 Attack Rate",
+    "A3": "OP3 Attack Rate",
+    "A4": "OP4 Attack Rate",
+    "B0": "Brightness",
+    "D1": "OP1 Decay Rate",
+    "D2": "OP2 Decay Rate",
+    "D3": "OP3 Decay Rate",
+    "D4": "OP4 Decay Rate",
+    "EA": "Extended Volume Slide",
+    "ES": "Note Cut",
+    "FB": "Feedback Control",
+    "FP": "Fine Detune",
+    "ML": "Multiple Control",
+    "RR": "Release Rate Control",
+    "T1": "OP1 Total Level",
+    "T2": "OP2 Total Level",
+    "T3": "OP3 Total Level",
+    "T4": "OP4 Total Level",
+}
+
+BTM_GLOBAL_EFFECTS: frozenset[str] = frozenset({"0B", "0C", "0D", "0F", "0O"})
+
+
+def decode_btm_effect(effect: Effect) -> EffectInfo:
+    """Decode a BambooTracker 2-character effect command and optional byte parameter."""
+    code = effect.code.upper()
+    param = effect.param
+    x = None if param is None else ((param >> 4) & 0x0F)
+    y = None if param is None else (param & 0x0F)
+
+    if len(code) == 2 and code[0] == "M" and code[1] in "0123456789ABCDEF":
+        name = "Volume Delay"
+    elif code == "0F" and param is not None:
+        name = "Set Speed" if param < 0x20 else "Set Tempo"
+    else:
+        name = BTM_EFFECT_NAMES.get(code, f"Unknown ({code})")
+
+    return EffectInfo(
+        code=code,
+        param=param,
+        raw=effect.raw(),
+        name=name,
+        x=x,
+        y=y,
+        value=param,
+    )
+
+
+def extract_btm_timing_events(
+    effects: Sequence[Effect],
+    *,
+    tick_frequency: int,
+    n_grooves: int,
+    state: dict[str, int],
+) -> list[TimingEvent]:
+    """Translate BambooTracker row effects into canonical :class:`TimingEvent` records."""
+    events: list[TimingEvent] = []
+    for fx in effects:
+        code = fx.code.upper()
+        if fx.param is None:
+            continue
+        p = fx.param
+        if code == "0B":
+            events.append(TimingEvent(EventKind.JUMP_ORDER, arg=p))
+        elif code == "0C":
+            events.append(TimingEvent(EventKind.HALT))
+        elif code == "0D":
+            events.append(TimingEvent(EventKind.BREAK_ROW, arg=p))
+        elif code == "0F":
+            if 1 <= p <= 0x1F:
+                state["speed"] = p
+                state["in_groove"] = 0
+                events.append(TimingEvent(EventKind.SET_SPEED, arg=p))
+                events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=state["tempo"] / 2.5))
+            elif p >= 0x20:
+                state["tempo"] = p
+                if state["in_groove"]:
+                    state["in_groove"] = 0
+                    events.append(TimingEvent(EventKind.SET_SPEED, arg=state["speed"]))
+                events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=p / 2.5))
+        elif code == "0O":
+            if 0 <= p < n_grooves:
+                state["in_groove"] = 1
+                events.append(TimingEvent(EventKind.SET_GROOVE, arg=p))
+                events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=float(tick_frequency)))
+    return events

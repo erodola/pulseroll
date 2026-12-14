@@ -46,7 +46,7 @@ song.remove_unused_instruments()
 
 ## Multi-Subsong & Shared Track Pools
 
-- **Per-channel track banks** (Furnace, FamiTracker, DefleMask, Vortex Tracker II): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]`.
+- **Per-channel track banks** (Furnace, FamiTracker, DefleMask, Vortex Tracker II, BambooTracker): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]`.
 - **Shared track pools** (AHX, HivelyTracker, GoatTracker 2): All channels and subsongs share a global track pool (`song.track_pool` in AHX/HVL with immutable empty track `0`; shared pattern pool in `GoatTrackerSong` paired with native per-channel `GoatOrderList` repeats and sticky transposes).
 
 ```python
@@ -66,7 +66,7 @@ print(hvl.get_duration(subsong=0), hvl.get_duration(subsong=sub1))
 
 ## Lazy PCM, Wavetables & Optional NumPy
 
-Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
+Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`, `BTMADPCMSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
 
 ```python
 from pulseroll import SampleBuffer, Wavetable, as_pcm
