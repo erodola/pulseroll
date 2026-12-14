@@ -71,6 +71,10 @@ from pulseroll import (
     PlayedRow,
     ProbeResult,
     PulserollError,
+    RADInstrument,
+    RADOPLOperator,
+    RADRiff,
+    RADSong,
     RowView,
     SampleBuffer,
     Song,
@@ -186,6 +190,13 @@ def check_core_types() -> None:
     assert_type(btm.to_bytes(), bytes)
     assert_type(btm.copy(), BambooTrackerSong)
     assert isinstance(btm.subsong, BTMSubsong)
+
+    rad = assert_type(RADSong(speed=6, bpm=125), RADSong)
+    rad.instruments = [assert_type(RADInstrument(index=1, name="Lead", operators=[RADOPLOperator() for _ in range(4)]), RADInstrument)]
+    rad.set_riff(0, 1, assert_type(RADRiff(cells={(0, 0): Cell(note="C-4", instrument=0)}), RADRiff))
+    rad.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+    assert_type(rad.to_bytes(), bytes)
+    assert_type(rad.copy(), RADSong)
 
     _ = (
         BTMBookmark,

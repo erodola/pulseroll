@@ -13,6 +13,7 @@
 | Vortex Tracker II | `VT2Song` | `.vt2` | 3 (AY) / 6 (TurboSound) | 1 per channel | No | Supported (`v0.5.0`) |
 | GoatTracker 2 | `GoatTrackerSong` | `.sng` | 3 (SID) / 6 (Dual SID) | 1 per channel | Yes | Supported (`v0.6.0`) |
 | BambooTracker | `BambooTrackerSong` | `.btm` | 16 (Standard) / 19 (FM3 Exp.) | 1–4 per channel | Yes | Supported (`v0.7.0`) |
+| Reality AdLib Tracker | `RADSong` | `.rad` | 9 (OPL2/OPL3) | 1 per channel | No | Supported (`v0.8.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -38,6 +39,10 @@
 ### BambooTracker (`.btm`)
 - Binary NEC PC-98 YM2608 (OPNA) tracker format supporting module versions `1.0.0`–`1.6.1` with automatic legacy migration (15-channel pre-v1.3 ADPCM synthesis, pre-v1.3.1 SSG noise pitch inversion, legacy instrument and sequence layouts) and canonical `v1.6.1` serialization, plus lossless pass-through of unknown 8-byte-tagged sections (`BTMRawSection`).
 - Supports multi-subsong modules mixing Standard 16-channel (6 FM + 3 SSG + 6 Rhythm + 1 ADPCM) and FM3-expanded 19-channel layouts, 1–4 effect columns per channel, groove tables, custom mixer dB levels, invisible channels, bookmarks, key signatures, shared `INSTPROP` tables (`BTMFMEnvelope`, `BTMFMLFO`, `BTMSequence`), all four instrument types (FM, SSG, ADPCM, ADPCM Drumkit), and lazy YM2608 4-bit Delta-T ADPCM sample decoding (`BTMADPCMSample`).
+
+### Reality AdLib Tracker (`.rad`)
+- Binary DOS OPL2/OPL3 tracker format supporting both classic v1.0 (`0x10`, including 18.2 Hz slow-timer mode and RLE-compressed descriptions) and modern v2.1 (`0x21`, adding OPL3 4-operator/stereo instruments, MIDI instruments, instrument riffs, global 10×9 channel riffs, custom 46–300 BPM, and up to 100 patterns / 127 instruments) with canonical v2.1 serialization.
+- Format-native `RADInstrument` (`RADOPLOperator` register blocks, panning, feedback, detune, riff speed, MIDI payload, attached `RADRiff`), lossless order-list jump markers (`order_jumps`), v2.1 retrigger-last-instrument note flags (`retrigger_cells`), and decimal RAD effect decoding (`1`/`2`/`3`/`5`/`A`/`C`/`D`/`F`/`I`/`M`/`R`/`T`/`U`/`V`).
 
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).

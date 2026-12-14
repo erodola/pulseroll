@@ -21,6 +21,7 @@ from pulseroll import (
     BTMInstrument,
     BambooTrackerSong,
     C64Feature,
+    Cell,
     DMFInstrument,
     DMFMacro,
     DMFSample,
@@ -45,6 +46,9 @@ from pulseroll import (
     HVLSong,
     PListEntry,
     PulserollError,
+    RADInstrument,
+    RADRiff,
+    RADSong,
     Track,
     VT2Ornament,
     VT2Sample,
@@ -133,6 +137,11 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     btm.samples = [BTMADPCMSample(index=0, raw_adpcm=b"\x12\x34\x56\x78")]
     btm.set_note(0, 0, 0, "C-4", instrument=0, volume=100, effect="0F06")
 
+    rad = RADSong(speed=6, bpm=125, description="Fuzz\n  RAD")
+    rad.instruments = [RADInstrument(index=1, name="FM")]
+    rad.set_riff(0, 1, RADRiff(cells={(0, 0): Cell(note="C-4", instrument=0)}))
+    rad.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -144,6 +153,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("vt2", vt2.to_bytes()),
         ("goattracker", gt.to_bytes()),
         ("bambootracker", btm.to_bytes()),
+        ("rad", rad.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -168,6 +178,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "btm_v161_standard.btm",
         "btm_v161_fm3_multisubsong.btm",
         "btm_v102_legacy.btm",
+        "rad_v10_slow_timer.rad",
+        "rad_v21_opl3_riffs.rad",
+        "rad_v21_custom_bpm.rad",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():
