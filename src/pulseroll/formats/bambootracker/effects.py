@@ -7,6 +7,13 @@ from collections.abc import Sequence
 from ...effects import Effect, EffectInfo
 from ...timing import EventKind, TimingEvent
 
+__all__ = [
+    "BTM_EFFECT_NAMES",
+    "BTM_GLOBAL_EFFECTS",
+    "decode_btm_effect",
+    "extract_btm_timing_events",
+]
+
 BTM_EFFECT_NAMES: dict[str, str] = {
     "00": "Arpeggio",
     "01": "Portamento Up",

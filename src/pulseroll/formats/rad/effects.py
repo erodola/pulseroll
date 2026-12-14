@@ -5,6 +5,14 @@ from __future__ import annotations
 from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 
+__all__ = [
+    "RAD_EFFECT_NAMES",
+    "RAD_GLOBAL_EFFECTS",
+    "decode_rad_effect",
+    "rad_effect_code_from_int",
+    "rad_effect_int_from_code",
+]
+
 RAD_EFFECT_NAMES: dict[str, str] = {
     "1": "Portamento Up",
     "2": "Portamento Down",

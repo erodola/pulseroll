@@ -7,9 +7,9 @@ from collections.abc import Iterator, Sequence
 from typing import Any, BinaryIO, Literal
 
 from ..._validation import validate_bool, validate_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import UNSET, Song
-from ...timing import TimingSetup
+from ...timing import TimingSetup, check_step_limit, validate_playback_options
 from ...types import Cell, OrderMatrix, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, load_a2m_into, serialize_a2m
@@ -59,6 +59,7 @@ class A2MSong(Song):
     EFFECT_CODE_WIDTH = 1
     ALLOW_MISSING_EFFECT_PARAM = False
     GLOBAL_EFFECT_CODES = A2M_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_a2m_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 2
     _DIFF_PROPERTIES = (
@@ -525,12 +526,6 @@ class A2MSong(Song):
             return Effect(code, param)
         raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_a2m_effect(fx)
-
     def copy_track_from(
         self,
         other: Song,
@@ -583,33 +578,7 @@ class A2MSong(Song):
     def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
         """Remove unreferenced whole-patterns (ignoring order-jump placeholders) and remap metadata."""
         _, sub = self._resolve_subsong(subsong)
-        used_pats: set[int] = set()
-        for o in range(sub.n_orders):
-            if o in self.order_jumps:
-                continue
-            for ch in range(sub.n_channels):
-                used_pats.add(sub.orders.get(o, ch))
-        ordered = sorted(used_pats)
-        pat_remap = {old: new for new, old in enumerate(ordered)}
-
-        mapping: dict[tuple[int | None, int], int] = {}
-        for ch in range(sub.n_channels):
-            bank = sub.tracks[ch]
-            new_bank: dict[int, Track] = {}
-            for old, new in pat_remap.items():
-                if old in bank:
-                    new_bank[new] = bank[old]
-                mapping[(ch, old)] = new
-            sub.tracks[ch] = new_bank
-
-        for o in range(sub.n_orders):
-            if o in self.order_jumps:
-                for ch in range(sub.n_channels):
-                    sub.orders.set(o, ch, 0)
-            else:
-                for ch in range(sub.n_channels):
-                    sub.orders.set(o, ch, pat_remap[sub.orders.get(o, ch)])
-
+        pat_remap, mapping = self._compact_whole_pattern_tracks(sub, skip_orders=self.order_jumps)
         self.fixed_note_cells = {
             pat_remap[old_p]: set(coords)
             for old_p, coords in self.fixed_note_cells.items()
@@ -623,7 +592,7 @@ class A2MSong(Song):
         return mapping
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
-        raise NotImplementedError("A2MSong overrides iter_playback_rows() directly for AT2 order jumps and loops.")
+        raise NotImplementedError("A2MSong overrides iter_playback_rows() directly for A2M order jumps and loops.")
 
     def iter_playback_rows(
         self,
@@ -634,8 +603,7 @@ class A2MSong(Song):
     ) -> Iterator[PlaybackRowView]:
         """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``."""
         sub_idx, sub = self._resolve_subsong(subsong)
-        want_cells = validate_bool(include_cells, name="include_cells")
-        steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+        want_cells, steps_limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         n_orders = sub.n_orders
         if n_orders == 0:
             return
@@ -692,10 +660,7 @@ class A2MSong(Song):
             state_key = (order, row, loop_sig)
             if state_key in visited:
                 break
-            if visit_idx >= steps_limit:
-                raise RuntimeError(
-                    f"Playback simulation exceeded maximum step limit ({steps_limit}); module may loop infinitely."
-                )
+            check_step_limit(visit_idx, steps_limit)
             visited.add(state_key)
 
             # Fetch row cells once across all channels
@@ -720,7 +685,7 @@ class A2MSong(Song):
                         )
                     )
 
-            # Process effect column 0 across all channels first, then column 1 (matching AT2 play_line)
+            # Process effect column 0 across all channels before column 1 per A2M row-evaluation order
             pos_jump: int | None = None
             pat_break: int | None = None
             loop_back_ch: int | None = None

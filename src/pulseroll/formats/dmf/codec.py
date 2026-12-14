@@ -11,10 +11,19 @@ from ..._binary import (
     BinaryReader,
     BinaryWriter,
     check_alloc_bound,
-    peek_zlib_prefix,
-    safe_zlib_decompress,
+    decompress_if_zlib,
+    peek_magic_prefix,
 )
-from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
+from ..._validation import (
+    HEX_DIGITS_UPPER,
+    I32_MAX,
+    I32_MIN,
+    note_to_semitone,
+    semitone_to_note,
+    validate_bool,
+    validate_format_int,
+    validate_int,
+)
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
@@ -65,7 +74,7 @@ MIN_DMF_VERSION = 9    # 0x09 (first version with system byte + 16-bit pattern c
 MAX_DMF_VERSION = 27   # 0x1B (DefleMask 1.1.7 / 1.2)
 CANONICAL_DMF_VERSION = 24  # 0x18 (DefleMask 0.12 / 0.13 / 1.0; auto-upgrades to 25/26/27)
 
-_HEX_DIGITS = frozenset("0123456789ABCDEF")
+_HEX_DIGITS = HEX_DIGITS_UPPER
 _YMU759_HZ: tuple[int, ...] = (248, 200, 100, 50, 25, 20)
 _YMU759_META_KEYS: tuple[str, ...] = (
     "vendor",
@@ -82,8 +91,8 @@ _YMU759_META_KEYS: tuple[str, ...] = (
     "created_date",
     "revision_date",
 )
-_I32_MIN = -(1 << 31)
-_I32_MAX = (1 << 31) - 1
+_I32_MIN = I32_MIN
+_I32_MAX = I32_MAX
 
 
 def _decode_str(raw: bytes) -> str:
@@ -101,7 +110,10 @@ def _read_dmf_string(r: BinaryReader) -> str:
 def _write_dmf_string(w: BinaryWriter, text: str, *, field_name: str) -> None:
     if not isinstance(text, str):
         raise FormatError(f"Expected str for {field_name}, got {type(text).__name__}.")
-    raw = text.encode("utf-8")
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FormatError(f"Invalid UTF-8 in DMF {field_name}: {exc}") from exc
     if len(raw) > 255:
         raise FormatError(f"DMF {field_name} exceeds 255 UTF-8 bytes ({len(raw)} bytes).")
     w.write_u8(len(raw))
@@ -110,19 +122,15 @@ def _write_dmf_string(w: BinaryWriter, text: str, *, field_name: str) -> None:
 
 def _peek_dmf_header(data: bytes, *, max_bytes: int = 1024) -> tuple[bytes, bool] | None:
     """Return ``(header_prefix, is_compressed)`` or ``None`` if magic is absent."""
-    if data.startswith(DMF_MAGIC):
-        hdr = data[:max_bytes]
-        if len(hdr) >= 18 and hdr[17] == DMF_SYSTEM_YMU759 and hdr[16] < 16 and max_bytes < 4096:
-            return data[:4096], False
-        return hdr, False
-    peeked = peek_zlib_prefix(data, max_bytes=max_bytes)
-    if peeked is not None and peeked.startswith(DMF_MAGIC):
-        if len(peeked) >= 18 and peeked[17] == DMF_SYSTEM_YMU759 and peeked[16] < 16 and max_bytes < 4096:
-            extended = peek_zlib_prefix(data, max_bytes=4096)
-            if extended is not None:
-                return extended, True
-        return peeked, True
-    return None
+    info = peek_magic_prefix(data, DMF_MAGIC, max_bytes=max_bytes)
+    if info is None:
+        return None
+    hdr, compressed = info
+    if len(hdr) >= 18 and hdr[17] == DMF_SYSTEM_YMU759 and hdr[16] < 16 and max_bytes < 4096:
+        extended = peek_magic_prefix(data, DMF_MAGIC, max_bytes=4096)
+        if extended is not None:
+            return extended
+    return hdr, compressed
 
 
 def _parse_dmf_header_prefix(hdr: bytes) -> tuple[dict[str, object], str | None]:
@@ -200,10 +208,7 @@ def is_valid_dmf(data: bytes) -> bool:
 
 def is_damaged_dmf(data: bytes) -> bool:
     """Stage-2 damaged signature check for truncated/corrupt ``.dmf`` files."""
-    if data.startswith(DMF_MAGIC):
-        return True
-    peeked = peek_zlib_prefix(data, max_bytes=32)
-    return peeked is not None and peeked.startswith(DMF_MAGIC)
+    return peek_magic_prefix(data, DMF_MAGIC, max_bytes=32) is not None
 
 
 def probe_dmf(path: str, data: bytes) -> ProbeResult:
@@ -341,12 +346,7 @@ def _compute_dmf_timing(
 
 def load_dmf_into(song: DMFSong, data: bytes) -> None:
     """Decode a compressed or uncompressed DefleMask ``.dmf`` payload into ``song``."""
-    if data.startswith(DMF_MAGIC):
-        raw = data
-        compressed = False
-    else:
-        raw = safe_zlib_decompress(data)
-        compressed = True
+    raw, compressed = decompress_if_zlib(data, magic=DMF_MAGIC)
 
     r = BinaryReader(raw)
     magic = r.read_bytes(16)
@@ -896,10 +896,7 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
 
 
 def _validate_u8(val: object, name: str, *, min_value: int = 0, max_value: int = 255) -> int:
-    try:
-        return validate_int(val, min_value=min_value, max_value=max_value, name=name)
-    except (TypeError, ValueError) as exc:
-        raise FormatError(str(exc)) from exc
+    return validate_format_int(val, min_value=min_value, max_value=max_value, name=name)
 
 
 def _select_save_version(song: DMFSong, system_id: int) -> int:

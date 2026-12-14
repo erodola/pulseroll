@@ -973,7 +973,12 @@ def _patch_legacy_inst_bytes(raw: bytes, name: str, ins_type: int) -> bytes:
     nul_pos = raw.find(b"\x00", 4)
     if nul_pos < 0:
         raise FormatError("Unterminated instrument name in legacy Furnace INST payload.")
-    encoded_name = name.encode("utf-8")
+    if not isinstance(name, str):
+        raise FormatError(f"Expected str for legacy Furnace INST name, got {type(name).__name__}.")
+    try:
+        encoded_name = name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise FormatError(f"Invalid UTF-8 in legacy Furnace INST name: {exc}") from exc
     if b"\x00" in encoded_name:
         raise FormatError("Instrument name cannot contain NUL bytes.")
     return raw[:2] + bytes((ins_type, raw[3])) + encoded_name + b"\x00" + raw[nul_pos + 1 :]
@@ -1013,7 +1018,10 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
 
     if inst.name:
         nw = BinaryWriter()
-        nw.write_cstr(inst.name)
+        try:
+            nw.write_cstr(inst.name, what="Instrument name")
+        except (TypeError, ValueError) as exc:
+            raise FormatError(str(exc)) from exc
         _emit(b"NA", nw.to_bytes())
     if inst.fm is not None:
         _emit(b"FM", _write_fm_feature(inst.fm))

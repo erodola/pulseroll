@@ -7,6 +7,33 @@ from collections.abc import Sequence
 
 from ..._validation import validate_bool, validate_int
 
+__all__ = [
+    "A2MArpeggioTable",
+    "A2MFMOPLData",
+    "A2MFMRegEntry",
+    "A2MFMRegTable",
+    "A2MInstrument",
+    "A2MVibratoTable",
+    "A2M_CANONICAL_VERSION",
+    "A2M_CHANNEL_NAMES",
+    "A2M_DEFAULT_CHANNELS",
+    "A2M_DEFAULT_PATT_LEN",
+    "A2M_DEFAULT_SPEED",
+    "A2M_DEFAULT_TEMPO",
+    "A2M_DIS_FMREG_COLS",
+    "A2M_MAGIC",
+    "A2M_MAX_CHANNELS",
+    "A2M_MAX_INSTRUMENTS",
+    "A2M_MAX_MACRO_STEPS",
+    "A2M_MAX_MACRO_TABLES",
+    "A2M_MAX_ORDERS",
+    "A2M_MAX_PATTERNS",
+    "A2M_MAX_ROWS",
+    "A2M_MAX_VERSION",
+    "A2M_MIN_VERSION",
+    "A2M_PERCUSSION_CHANNEL_NAMES",
+]
+
 A2M_MAGIC: bytes = b"_A2module_"
 A2M_MIN_VERSION: int = 1
 A2M_MAX_VERSION: int = 14
@@ -243,7 +270,7 @@ class A2MFMRegEntry:
 
 
 class A2MFMRegTable:
-    """Per-instrument AdLib Tracker II FM register macro table (``tREGISTER_TABLE``)."""
+    """Per-instrument AdLib Tracker II FM register macro table."""
 
     __slots__ = (
         "length",
@@ -317,7 +344,7 @@ class A2MFMRegTable:
 
 
 class A2MArpeggioTable:
-    """Shared AdLib Tracker II arpeggio macro table (``tARPEGGIO_TABLE``, 1..255)."""
+    """Shared AdLib Tracker II arpeggio macro table (slots 1..255)."""
 
     __slots__ = ("length", "speed", "loop_begin", "loop_length", "keyoff_pos", "data")
 
@@ -367,7 +394,7 @@ class A2MArpeggioTable:
 
 
 class A2MVibratoTable:
-    """Shared AdLib Tracker II vibrato macro table (``tVIBRATO_TABLE``, 1..255)."""
+    """Shared AdLib Tracker II vibrato macro table (slots 1..255)."""
 
     __slots__ = ("length", "speed", "delay", "loop_begin", "loop_length", "keyoff_pos", "data")
 

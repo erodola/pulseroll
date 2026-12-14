@@ -7,9 +7,9 @@ from collections.abc import Iterator, Sequence
 from typing import Any, BinaryIO, Literal
 
 from ..._validation import validate_bool, validate_int, validate_optional_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import UNSET, Song
-from ...timing import TimingSetup
+from ...timing import TimingSetup, check_step_limit, validate_playback_options
 from ...types import Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import _RADOrderMatrix, load_rad_into, serialize_rad
@@ -56,6 +56,7 @@ class RADSong(Song):
     EFFECT_CODE_WIDTH = 1
     ALLOW_MISSING_EFFECT_PARAM = False
     GLOBAL_EFFECT_CODES = RAD_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_rad_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
     _DIFF_SKIP = frozenset({"retrigger_cells"})
@@ -380,12 +381,6 @@ class RADSong(Song):
             return Effect(code, param)
         raise TypeError(f"Expected Effect, str, or None, got {type(effect).__name__}.")
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_rad_effect(fx)
-
     def copy_track_from(
         self,
         other: Song,
@@ -443,33 +438,7 @@ class RADSong(Song):
     def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
         """Remove unreferenced whole-patterns (ignoring order-jump placeholders) and remap ``retrigger_cells``."""
         _, sub = self._resolve_subsong(subsong)
-        used_pats: set[int] = set()
-        for o in range(sub.n_orders):
-            if o in self.order_jumps:
-                continue
-            for ch in range(RAD_N_CHANNELS):
-                used_pats.add(sub.orders.get(o, ch))
-        ordered = sorted(used_pats)
-        pat_remap = {old: new for new, old in enumerate(ordered)}
-
-        mapping: dict[tuple[int | None, int], int] = {}
-        for ch in range(RAD_N_CHANNELS):
-            bank = sub.tracks[ch]
-            new_bank: dict[int, Track] = {}
-            for old, new in pat_remap.items():
-                if old in bank:
-                    new_bank[new] = bank[old]
-                mapping[(ch, old)] = new
-            sub.tracks[ch] = new_bank
-
-        for o in range(sub.n_orders):
-            if o in self.order_jumps:
-                for ch in range(RAD_N_CHANNELS):
-                    sub.orders.set(o, ch, 0)
-            else:
-                for ch in range(RAD_N_CHANNELS):
-                    sub.orders.set(o, ch, pat_remap[sub.orders.get(o, ch)])
-
+        pat_remap, mapping = self._compact_whole_pattern_tracks(sub, skip_orders=self.order_jumps)
         new_retriggers: dict[int, set[tuple[int, int]]] = {}
         for old_p, coords in self.retrigger_cells.items():
             if old_p in pat_remap and coords:
@@ -544,7 +513,6 @@ class RADSong(Song):
         :meth:`Song.remove_unused_instruments`.
         """
         used = set(self.get_used_instruments(scope="order", order="sorted"))
-        sub = self.subsongs[0]
         inst_by_0based = {ins.index - 1: ins for ins in self.instruments}
         existing_0based = set(inst_by_0based)
         kept = sorted((ins for ins in self.instruments if (ins.index - 1) in used), key=lambda x: x.index)
@@ -565,18 +533,7 @@ class RADSong(Song):
                 return None
             return inst_val
 
-        all_tracks_seen: set[int] = set()
-        for _, _, tr in sub.iter_unique_tracks():
-            if id(tr) in all_tracks_seen:
-                continue
-            all_tracks_seen.add(id(tr))
-            for r, cell in list(tr.iter_nonempty()):
-                if cell.instrument is not None:
-                    new_i = _remap_inst(cell.instrument)
-                    if new_i != cell.instrument:
-                        updated = cell.copy()
-                        updated.instrument = new_i
-                        tr.set_cell(r, updated)
+        self._remap_track_instruments(_remap_inst)
 
         def _remap_riff(riff: RADRiff) -> None:
             for pos, cell in list(riff.cells.items()):
@@ -607,8 +564,7 @@ class RADSong(Song):
     ) -> Iterator[PlaybackRowView]:
         """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``."""
         sub_idx, sub = self._resolve_subsong(subsong)
-        want_cells = validate_bool(include_cells, name="include_cells")
-        steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+        want_cells, steps_limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         n_orders = sub.n_orders
         if n_orders == 0:
             return
@@ -621,7 +577,7 @@ class RADSong(Song):
         time_sec = 0.0
         visit_idx = 0
 
-        # Resolve initial order jump marker (matching RADPlayer::GetTrack)
+        # Resolve an initial order-list jump marker (0x80 | target) before entering the row loop
         if order in self.order_jumps:
             target = self.order_jumps[order]
             if not (0 <= target < n_orders):
@@ -634,10 +590,7 @@ class RADSong(Song):
             state_key = (order, row)
             if state_key in visited:
                 break
-            if visit_idx >= steps_limit:
-                raise RuntimeError(
-                    f"Playback simulation exceeded maximum step limit ({steps_limit}); module may loop infinitely."
-                )
+            check_step_limit(visit_idx, steps_limit)
             visited.add(state_key)
 
             line_jump: int | None = None

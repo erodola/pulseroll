@@ -181,7 +181,7 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     assert s_cls.get_duration() == pytest.approx(12 / 60.0)
     assert s_cls.diff(load_song_from_bytes(s_cls.to_bytes())) == []
 
-    # 2. Legacy 0x0210 (PARAMS v2 vib=0, FRAMES v1, SEQUENCES v2, INST_FDS v2, PATTERNS v2 EF_PORTAOFF)
+    # 2. Legacy 0x0210 (PARAMS v2 vib=0, FRAMES v1, SEQUENCES v2, INST_FDS v2, PATTERNS v2 legacy portamento-off ID 7)
     s_leg = load_song(_fixture("ftm_legacy_v1_v2.ftm"))
     assert isinstance(s_leg, FTMSong)
     assert s_leg.vibrato_style == 0
@@ -189,7 +189,7 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     assert s_leg.instruments[0].name == "OldFDS"
     assert len(s_leg.instruments[0].fds_sequences) == 3
     assert s_leg.instruments[0].fds_sequences[0].data == [31, 16]
-    assert s_leg.get_cell(0, 0, 0).effects == (Effect("3", 0x00),)  # EF_PORTAOFF migrated to 300
+    assert s_leg.get_cell(0, 0, 0).effects == (Effect("3", 0x00),)  # legacy portamento-off (ID 7) migrated to 300
     assert s_leg.diff(load_song_from_bytes(s_leg.to_bytes())) == []
 
     # 3. 0.5.0 beta (0x0450, PARAMS v8, HEADER v4 highlights, PATTERNS v6 1-byte row & compact FX)
@@ -460,7 +460,7 @@ def test_golden_vt2_cyrillic_and_turbosound() -> None:
 
 
 def test_golden_goattracker_gts2_and_gts5_mono_stereo() -> None:
-    # 1. GTS2 multi-subsong with order repeat/transpose, pulse doubling, firstwave->gatetimer, STBL conversion
+    # 1. GTS2 multi-subsong with order repeat/transpose, pulse doubling, firstwave->gatetimer, speed-table conversion
     p_gts2 = _fixture("gt2_gts2_funktempo.sng")
     pr2 = probe_file(p_gts2)
     assert pr2.supported and pr2.detected_format == "goattracker"

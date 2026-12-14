@@ -6,11 +6,10 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryReader, BinaryWriter
-from ..._validation import validate_bool, validate_int
+from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
-from ...song import note_to_semitone, semitone_to_note
 from ...types import Cell, OrderMatrix, Subsong, Track
 from .effects import rad_effect_code_from_int
 from .instruments import (
@@ -39,6 +38,16 @@ from .instruments import (
 
 if TYPE_CHECKING:
     from .song import RADSong
+
+__all__ = [
+    "decode_rad_description",
+    "encode_rad_description",
+    "is_damaged_rad",
+    "is_valid_rad",
+    "load_rad_into",
+    "probe_rad",
+    "serialize_rad",
+]
 
 _MAX_DESC_BYTES = 1 * 1024 * 1024  # 1 MiB sanity cap on RAD descriptions
 

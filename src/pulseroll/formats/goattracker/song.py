@@ -7,9 +7,9 @@ from collections.abc import Iterator
 from typing import BinaryIO
 
 from ..._validation import validate_bool, validate_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import Song
-from ...timing import TimingSetup
+from ...timing import TimingSetup, check_step_limit, validate_playback_options
 from ...types import Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import build_subsong_orders, load_goattracker_into, serialize_goattracker
@@ -56,6 +56,7 @@ class GoatTrackerSong(Song):
     EFFECT_CODE_WIDTH = 1
     ALLOW_MISSING_EFFECT_PARAM = False
     GLOBAL_EFFECT_CODES = frozenset({"E", "F"})
+    _EFFECT_DECODER = staticmethod(decode_goattracker_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
     _DIFF_PROPERTIES = ("pal", "speed_multiplier")
@@ -380,15 +381,9 @@ class GoatTrackerSong(Song):
             return None
         return Effect(code, fx.param)
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_goattracker_effect(fx)
-
     def _initial_tempo_register(self) -> int:
         # GoatTracker 2 convention: instrument 63 (0-based 62) with ad >= 2 and wave_ptr == 0 sets initial tempo.
-        # Matches Fxx / gplay.c initsong(): decrement only when >= 3 so ad == 2 stays 2 (3 ticks) rather than funktempo.
+        # Decrement only when >= 3 (same encoding as Fxx) so ad == 2 stays 2 (3 ticks) rather than selecting funktempo.
         if (
             len(self.instruments) >= MAX_GT_INSTRUMENTS
             and self.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
@@ -430,8 +425,7 @@ class GoatTrackerSong(Song):
         reload rules.
         """
         idx, sub = self._resolve_subsong(subsong)
-        want_cells = validate_bool(include_cells, name="include_cells")
-        limit = validate_int(max_steps, min_value=1, name="max_steps")
+        want_cells, limit = validate_playback_options(include_cells=include_cells, max_steps=max_steps)
 
         ch_orders = self.order_lists[idx]
         n_ch = sub.n_channels
@@ -461,8 +455,7 @@ class GoatTrackerSong(Song):
                 target_end = max(done for done in pass1_done_at if done is not None)
                 if tick >= target_end:
                     break
-            if visit_idx >= limit:
-                raise RuntimeError(f"Playback exceeded maximum step limit (max_steps={limit}); possible runaway loop.")
+            check_step_limit(visit_idx, limit)
             due = [ch for ch in range(n_ch) if active[ch] and tick_rem[ch] == 0]
             if not due:
                 break

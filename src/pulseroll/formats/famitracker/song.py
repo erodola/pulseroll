@@ -287,18 +287,9 @@ class FTMSong(Song):
             remap[inst.index] = new_idx
             inst.index = new_idx
         self.instruments = kept
-
-        seen_tracks: set[int] = set()
-        for sub in self.subsongs:
-            for _, _, track in sub.iter_unique_tracks():
-                if id(track) in seen_tracks:
-                    continue
-                seen_tracks.add(id(track))
-                for r, cell in list(track.iter_nonempty()):
-                    if cell.instrument is not None and cell.instrument != FTM_INST_HOLD and cell.instrument in existing_indices:
-                        updated = cell.copy()
-                        updated.instrument = remap.get(cell.instrument)
-                        track.set_cell(r, updated)
+        self._remap_track_instruments(
+            lambda ins: remap.get(ins) if (ins != FTM_INST_HOLD and ins in existing_indices) else ins
+        )
         return remap
 
     def decode_effect(self, effect: Effect | str, *, channel_id: int | None = None) -> EffectInfo:
@@ -329,14 +320,7 @@ class FTMSong(Song):
             init_speeds = tuple(sub.speeds)
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            fxs: list[Effect] = []
-            for ch in range(sub.n_channels):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                for fx in tr.peek_cell(row).effects:
-                    if fx is not None:
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row)
             if not fxs:
                 return []
             return extract_ftm_timing_events(

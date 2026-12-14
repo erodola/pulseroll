@@ -6,7 +6,7 @@ import os
 from typing import BinaryIO
 
 from ..._validation import validate_int, validate_optional_int
-from ...effects import Effect, EffectInfo
+from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, Subsong, Track
@@ -42,6 +42,7 @@ class VT2Song(Song):
     MIN_VOLUME = 1
     MAX_VOLUME = 15
     GLOBAL_EFFECT_CODES = VT2_GLOBAL_EFFECTS
+    _EFFECT_DECODER = staticmethod(decode_vt2_effect)
     MAX_INSTRUMENTS = 31
     _DIFF_PROPERTIES = ("int_freq", "speed", "second_chip")
 
@@ -368,18 +369,7 @@ class VT2Song(Song):
             remap[smp.index - 1] = new_0based
             smp.index = new_0based + 1
         self.instruments = kept
-
-        seen_tracks: set[int] = set()
-        for sub in self.subsongs:
-            for _, _, track in sub.iter_unique_tracks():
-                if id(track) in seen_tracks:
-                    continue
-                seen_tracks.add(id(track))
-                for r, cell in list(track.iter_nonempty()):
-                    if cell.instrument is not None and cell.instrument in existing_0based:
-                        updated = cell.copy()
-                        updated.instrument = remap.get(cell.instrument)
-                        track.set_cell(r, updated)
+        self._remap_track_instruments(lambda ins: remap.get(ins) if ins in existing_0based else ins)
         return remap
 
     def add_subsong(self, name: str = "") -> int:
@@ -404,12 +394,6 @@ class VT2Song(Song):
             return None
         return fx
 
-    def decode_effect(self, effect: Effect | str) -> EffectInfo:
-        fx = self._coerce_effect(effect)
-        if fx is None:
-            raise ValueError("Cannot decode an empty effect.")
-        return decode_vt2_effect(fx)
-
     def _timing_setup(self, subsong: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong)
 
@@ -422,15 +406,7 @@ class VT2Song(Song):
             return sub.n_rows
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
-            fxs: list[Effect] = []
-            for ch in range(3):
-                tr = sub.get_track_at(order_idx, ch)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                cell = tr.peek_cell(row)
-                for fx in cell.effects:
-                    if fx is not None:
-                        fxs.append(fx)
+            fxs = self._collect_row_effects(sub, order_idx, row)
             return extract_vt2_timing_events(fxs) if fxs else []
 
         return TimingSetup(

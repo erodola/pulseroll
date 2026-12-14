@@ -359,7 +359,7 @@ def test_ftm_engine_speed_timing_bxx_dyy_unknown_fx_and_state_sync() -> None:
     assert (rows[0].order_idx, rows[0].row) == (0, 0)
     assert (rows[1].order_idx, rows[1].row) == (2, 0)
 
-    # 3. Unknown effect ID & raw EF_PORTAOFF (#07) survive roundtrip without crashing or mutating to '3'
+    # 3. Unknown effect ID & raw legacy portamento-off (#07) survive roundtrip without crashing or mutating to '3'
     unk = FTMSong(n_rows=4)
     unk.set_effect(0, 0, 0, Effect("#07", 0x10))
     unk.set_effect(0, 1, 0, Effect("#63", 0x42))

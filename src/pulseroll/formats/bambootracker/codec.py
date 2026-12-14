@@ -67,6 +67,15 @@ from .instruments import (
 if TYPE_CHECKING:
     from .song import BambooTrackerSong
 
+__all__ = [
+    "format_bcd_version",
+    "is_damaged_btm",
+    "is_valid_btm",
+    "load_btm_into",
+    "probe_btm",
+    "serialize_btm",
+]
+
 _KNOWN_SECTIONS: frozenset[bytes] = frozenset(
     {b"MODULE  ", b"INSTRMNT", b"INSTPROP", b"GROOVE  ", b"SONG    "}
 )
@@ -350,16 +359,16 @@ def _read_sequence_entry(
             val = r.read_u16le()
             if version < 0x010200:
                 if val == 3:
-                    val = 4  # SQM_TRIANGLE
+                    val = 4  # triangle waveform
                 elif val == 4:
-                    val = 5  # SQM_SAW
+                    val = 5  # sawtooth waveform
             if version >= 0x010200:
                 _need(4)
                 sub = r.read_i32le()
             else:
                 _need(2)
                 raw_sub = r.read_u16le()
-                if val in (4, 5, 6):  # SQM_TRIANGLE, SQM_SAW, SQM_INVSAW
+                if val in (4, 5, 6):  # triangle, sawtooth, and inverse-sawtooth waveforms
                     if raw_sub < 3072:
                         freq = 440.0 * (2.0 ** ((raw_sub / 32.0 - 57.0) / 12.0))
                         sub = round(62400.0 / freq)
@@ -1212,6 +1221,12 @@ def _serialize_sequence_entry(seq: BTMSequence, prop_id: int) -> bytes:
     return out.to_bytes()
 
 
+def _write_btm_section(w: BinaryWriter, tag: bytes, payload: bytes) -> None:
+    w.write_bytes(tag)
+    w.write_u32le(len(payload) + 4)
+    w.write_bytes(payload)
+
+
 def serialize_btm(song: BambooTrackerSong) -> bytes:
     """Serialize ``song`` into canonical BambooTracker v1.6.1 (``.btm``) bytes."""
     if not isinstance(song.subsongs, list) or not (1 <= len(song.subsongs) <= MAX_BTM_SONGS):
@@ -1252,10 +1267,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
     if mix_t == BTM_MIXER_CUSTOM:
         mod_w.write_i8(max(-128, min(127, round(fm_lvl * 10.0))))
         mod_w.write_i8(max(-128, min(127, round(ssg_lvl * 10.0))))
-    mod_bytes = mod_w.to_bytes()
-    body.write_bytes(b"MODULE  ")
-    body.write_u32le(len(mod_bytes) + 4)
-    body.write_bytes(mod_bytes)
+    _write_btm_section(body, b"MODULE  ", mod_w.to_bytes())
 
     # 2. INSTRMNT section
     seen_ins: set[int] = set()
@@ -1359,10 +1371,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
         inst_w.write_u8(ins.index)
         inst_w.write_u32le(len(item_bytes) + 4)
         inst_w.write_bytes(item_bytes)
-    inst_bytes = inst_w.to_bytes()
-    body.write_bytes(b"INSTRMNT")
-    body.write_u32le(len(inst_bytes) + 4)
-    body.write_bytes(inst_bytes)
+    _write_btm_section(body, b"INSTRMNT", inst_w.to_bytes())
 
     # 3. INSTPROP section
     prop_w = BinaryWriter()
@@ -1556,10 +1565,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
                 raise FormatError(str(exc)) from exc
             prop_w.write_bytes(_serialize_sequence_entry(seq_copy, pid))
 
-    prop_bytes = prop_w.to_bytes()
-    body.write_bytes(b"INSTPROP")
-    body.write_u32le(len(prop_bytes) + 4)
-    body.write_bytes(prop_bytes)
+    _write_btm_section(body, b"INSTPROP", prop_w.to_bytes())
 
     # 4. GROOVE section
     grv_w = BinaryWriter()
@@ -1575,10 +1581,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
             except (TypeError, ValueError) as exc:
                 raise FormatError(str(exc)) from exc
             grv_w.write_u8(gv)
-    grv_bytes = grv_w.to_bytes()
-    body.write_bytes(b"GROOVE  ")
-    body.write_u32le(len(grv_bytes) + 4)
-    body.write_bytes(grv_bytes)
+    _write_btm_section(body, b"GROOVE  ", grv_w.to_bytes())
 
     # 5. SONG section
     song_w = BinaryWriter()
@@ -1758,10 +1761,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
         song_w.write_u32le(len(s_bytes) + 4)
         song_w.write_bytes(s_bytes)
 
-    song_bytes = song_w.to_bytes()
-    body.write_bytes(b"SONG    ")
-    body.write_u32le(len(song_bytes) + 4)
-    body.write_bytes(song_bytes)
+    _write_btm_section(body, b"SONG    ", song_w.to_bytes())
 
     # 6. Unknown/future pass-through sections
     for raw_sec in song.extra_sections:
@@ -1773,9 +1773,7 @@ def serialize_btm(song: BambooTrackerSong) -> bytes:
             raise FormatError(f"Expected bytes for BTMRawSection.payload, got {type(raw_sec.payload).__name__}.")
         if raw_sec.tag in _KNOWN_SECTIONS:
             raise FormatError(f"extra_sections cannot duplicate built-in section tag {raw_sec.tag!r}.")
-        body.write_bytes(raw_sec.tag)
-        body.write_u32le(len(raw_sec.payload) + 4)
-        body.write_bytes(raw_sec.payload)
+        _write_btm_section(body, raw_sec.tag, raw_sec.payload)
 
     body_bytes = body.to_bytes()
     out = BinaryWriter()
