@@ -244,6 +244,8 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
         )
 
     meta: dict[str, object] = {"version": format_bcd_version(version), "version_bcd": version}
+    grooves_count = 0
+    subsong_groove_refs: list[tuple[bool, int]] = []
     try:
         for tag, start, end in sections:
             r = BinaryReader(data)
@@ -279,6 +281,141 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                 if inst_cnt > MAX_BTM_INSTRUMENTS:
                     raise FormatError(f"BambooTracker instrument count {inst_cnt} exceeds {MAX_BTM_INSTRUMENTS}.")
                 meta["n_instruments"] = inst_cnt
+                for _ in range(inst_cnt):
+                    if r.tell() + 5 > end:
+                        raise TruncatedDataError("Truncated instrument header in INSTRMNT section.")
+                    idx = r.read_u8()
+                    if idx >= MAX_BTM_INSTRUMENTS:
+                        raise FormatError(f"BambooTracker instrument index {idx} exceeds 127.")
+                    i_ofs_pos = r.tell()
+                    i_ofs = r.read_u32le()
+                    i_end = i_ofs_pos + i_ofs
+                    if i_ofs < 4 or i_end > end:
+                        raise TruncatedDataError(f"Instrument {idx} offset out of bounds.")
+                    _read_utf8_len_str(r, i_end, label=f"instrument {idx} name")
+                    if r.tell() + 1 > i_end:
+                        raise TruncatedDataError(f"Truncated instrument {idx} type.")
+                    inst_type = r.read_u8()
+                    if inst_type == BTM_INST_FM:
+                        min_fm = 43 + (8 if version >= 0x010100 else 0) + (1 if version >= 0x010600 else 0)
+                        if r.tell() + min_fm > i_end:
+                            raise TruncatedDataError(f"Truncated FM instrument {idx} body.")
+                        if r.read_u8() >= 128:
+                            raise FormatError(f"Invalid FM envelope index in instrument {idx}.")
+                    elif inst_type == BTM_INST_SSG:
+                        if r.tell() + 5 > i_end:
+                            raise TruncatedDataError(f"Truncated SSG instrument {idx} body.")
+                    elif inst_type == BTM_INST_ADPCM:
+                        min_adp = 4 + (1 if version >= 0x010600 else 0)
+                        if r.tell() + min_adp > i_end:
+                            raise TruncatedDataError(f"Truncated ADPCM instrument {idx} body.")
+                        if r.read_u8() >= 128:
+                            raise FormatError(f"Invalid ADPCM sample index in instrument {idx}.")
+                    elif inst_type == BTM_INST_DRUMKIT:
+                        if r.tell() + 1 > i_end:
+                            raise TruncatedDataError(f"Truncated Drumkit instrument {idx} key count.")
+                        k_cnt = r.read_u8()
+                        if k_cnt > 96:
+                            raise FormatError(f"Drumkit instrument {idx} key count {k_cnt} exceeds 96.")
+                        per_key = 4 if version >= 0x010600 else 3
+                        if r.tell() + k_cnt * per_key > i_end:
+                            raise TruncatedDataError(f"Truncated Drumkit instrument {idx} key entries.")
+                        for _ in range(k_cnt):
+                            key = r.read_u8()
+                            s_idx = r.read_u8()
+                            r.skip(1)  # pitch
+                            pan = r.read_u8() if version >= 0x010600 else 3
+                            if key > 95 or s_idx >= 128 or pan > 3:
+                                raise FormatError(f"Invalid drumkit entry (key={key}, sample={s_idx}, pan={pan}).")
+                    else:
+                        raise FormatError(f"Unknown BambooTracker instrument type 0x{inst_type:02X}.")
+                    r.seek(i_end)
+            elif tag == b"INSTPROP":
+                while r.tell() < end:
+                    if r.tell() + 2 > end:
+                        raise TruncatedDataError("Truncated INSTPROP subsection header.")
+                    prop_id = r.read_u8()
+                    cnt = r.read_u8()
+                    if prop_id == PROP_FM_ENVELOPE:
+                        for _ in range(cnt):
+                            if r.tell() + 2 > end:
+                                raise TruncatedDataError("Truncated FM envelope header in INSTPROP.")
+                            idx = r.read_u8()
+                            ofs_pos = r.tell()
+                            ofs = r.read_u8()
+                            e_end = ofs_pos + ofs
+                            if idx >= 128 or ofs < 26 or e_end > end:
+                                raise FormatError(f"Invalid FM envelope block (idx={idx}, ofs={ofs}).")
+                            r.seek(e_end)
+                    elif prop_id == PROP_FM_LFO:
+                        for _ in range(cnt):
+                            if r.tell() + 2 > end:
+                                raise TruncatedDataError("Truncated FM LFO header in INSTPROP.")
+                            idx = r.read_u8()
+                            ofs_pos = r.tell()
+                            ofs = r.read_u8()
+                            e_end = ofs_pos + ofs
+                            if idx >= 128 or ofs < 4 or e_end > end:
+                                raise FormatError(f"Invalid FM LFO block (idx={idx}, ofs={ofs}).")
+                            r.seek(e_end)
+                    elif prop_id == PROP_ADPCM_SAMPLE:
+                        for _ in range(cnt):
+                            if r.tell() + 5 > end:
+                                raise TruncatedDataError("Truncated ADPCM sample header in INSTPROP.")
+                            idx = r.read_u8()
+                            ofs_pos = r.tell()
+                            ofs = r.read_u32le()
+                            e_end = ofs_pos + ofs
+                            if idx >= 128 or ofs < 12 or e_end > end:
+                                raise FormatError(f"Invalid ADPCM sample block (idx={idx}, ofs={ofs}).")
+                            root_key = r.read_u8()
+                            if root_key > 95:
+                                raise FormatError(f"Invalid ADPCM root_key {root_key} (expected 0..95).")
+                            r.skip(3)  # root_delta_n + repeat
+                            smp_len = r.read_u32le()
+                            if smp_len > _MAX_SAMPLE_BYTES or r.tell() + smp_len > e_end:
+                                raise TruncatedDataError(f"Truncated or oversized ADPCM sample {idx} ({smp_len} bytes).")
+                            r.skip(smp_len)
+                            if version >= 0x010601 and r.tell() + 4 > e_end:
+                                raise TruncatedDataError(f"Truncated ADPCM sample {idx} repeat range.")
+                            r.seek(e_end)
+                    elif (
+                        (PROP_FM_OPSEQ_START <= prop_id <= PROP_FM_PAN)
+                        or (PROP_SSG_WAVEFORM <= prop_id <= PROP_SSG_PITCH)
+                        or (PROP_ADPCM_ENVELOPE <= prop_id <= PROP_ADPCM_PAN)
+                    ):
+                        for _ in range(cnt):
+                            if r.tell() + 3 > end:
+                                raise TruncatedDataError(f"Truncated INSTPROP 0x{prop_id:02X} header.")
+                            idx = r.read_u8()
+                            if idx >= 128:
+                                raise FormatError(f"Invalid INSTPROP 0x{prop_id:02X} index {idx}.")
+                            ofs_pos = r.tell()
+                            ofs = r.read_u16le()
+                            e_end = ofs_pos + ofs
+                            if ofs < 2 or e_end > end:
+                                raise TruncatedDataError(f"INSTPROP 0x{prop_id:02X}[{idx}] offset out of bounds.")
+                            _read_sequence_entry(r, prop_id=prop_id, version=version, entry_end=e_end)
+                            r.seek(e_end)
+                    else:
+                        raise FormatError(f"Unknown INSTPROP property ID 0x{prop_id:02X}.")
+            elif tag == b"GROOVE  ":
+                if r.tell() + 1 > end:
+                    raise TruncatedDataError("Truncated GROOVE section count.")
+                grv_cnt = r.read_u8() + 1
+                max_g = -1
+                for _ in range(grv_cnt):
+                    if r.tell() + 2 > end:
+                        raise TruncatedDataError("Truncated groove header in GROOVE section.")
+                    g_idx = r.read_u8()
+                    seq_len = r.read_u8()
+                    if r.tell() + seq_len > end:
+                        raise TruncatedDataError(f"Truncated groove {g_idx} sequence.")
+                    r.skip(seq_len)
+                    if g_idx > max_g:
+                        max_g = g_idx
+                if max_g >= 0:
+                    grooves_count = max_g + 1
             elif tag == b"SONG    ":
                 if r.tell() + 1 > end:
                     raise TruncatedDataError("Truncated SONG section count.")
@@ -286,34 +423,107 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                 if n_songs < 1:
                     raise FormatError("BambooTracker SONG section must contain at least 1 subsong.")
                 meta["n_subsongs"] = n_songs
-                if r.tell() + 5 > end:
-                    raise TruncatedDataError("Truncated subsong header in SONG section.")
-                r.skip(1)  # song idx
-                s_ofs_pos = r.tell()
-                s_ofs = r.read_u32le()
-                s_end = s_ofs_pos + s_ofs
-                if s_ofs < 4 or s_end > end:
-                    raise TruncatedDataError("Subsong block offset out of bounds.")
-                _read_utf8_len_str(r, s_end, label="subsong title")
-                if r.tell() + 11 > s_end:
-                    raise TruncatedDataError("Truncated subsong header fields.")
-                tempo_val = r.read_u32le()
-                if not (1 <= tempo_val <= 65535):
-                    raise FormatError(f"Invalid BambooTracker tempo {tempo_val}.")
-                r.skip(1)  # groove byte
-                speed_val = r.read_u32le()
-                if not (1 <= speed_val <= 65535):
-                    raise FormatError(f"Invalid BambooTracker speed {speed_val}.")
-                r.skip(1)  # pattern size
-                stype = r.read_u8()
-                if stype == BTM_SONG_STANDARD:
-                    meta["n_channels"] = 16
-                    meta["song_type"] = "standard"
-                elif stype == BTM_SONG_FM3_EXPANDED:
-                    meta["n_channels"] = 19
-                    meta["song_type"] = "fm3_expanded"
-                else:
-                    raise FormatError(f"Unknown BambooTracker song type 0x{stype:02X}.")
+                for s_i in range(n_songs):
+                    if r.tell() + 5 > end:
+                        raise TruncatedDataError("Truncated subsong header in SONG section.")
+                    r.skip(1)  # song idx
+                    s_ofs_pos = r.tell()
+                    s_ofs = r.read_u32le()
+                    s_end = s_ofs_pos + s_ofs
+                    if s_ofs < 4 or s_end > end:
+                        raise TruncatedDataError("Subsong block offset out of bounds.")
+                    _read_utf8_len_str(r, s_end, label="subsong title")
+                    if r.tell() + 11 > s_end:
+                        raise TruncatedDataError("Truncated subsong header fields.")
+                    tempo_val = r.read_u32le()
+                    if not (1 <= tempo_val <= 65535):
+                        raise FormatError(f"Invalid BambooTracker tempo {tempo_val}.")
+                    grv_byte = r.read_u8()
+                    subsong_groove_refs.append((bool(grv_byte & 0x80), grv_byte & 0x7F))
+                    speed_val = r.read_u32le()
+                    if not (1 <= speed_val <= 65535):
+                        raise FormatError(f"Invalid BambooTracker speed {speed_val}.")
+                    r.skip(1)  # pattern size
+                    stype = r.read_u8()
+                    if stype == BTM_SONG_STANDARD:
+                        n_ch = 16
+                        if s_i == 0:
+                            meta["n_channels"] = 16
+                            meta["song_type"] = "standard"
+                    elif stype == BTM_SONG_FM3_EXPANDED:
+                        n_ch = 19
+                        if s_i == 0:
+                            meta["n_channels"] = 19
+                            meta["song_type"] = "fm3_expanded"
+                    else:
+                        raise FormatError(f"Unknown BambooTracker song type 0x{stype:02X}.")
+                    if version >= 0x010600:
+                        if r.tell() + 1 > s_end:
+                            raise TruncatedDataError("Truncated invisible track count.")
+                        invis_cnt = r.read_u8()
+                        if r.tell() + invis_cnt > s_end:
+                            raise TruncatedDataError("Truncated invisible track list.")
+                        r.skip(invis_cnt)
+                    if version >= 0x010401:
+                        if r.tell() + 1 > s_end:
+                            raise TruncatedDataError("Truncated bookmark count.")
+                        bm_cnt = r.read_u8()
+                        for _ in range(bm_cnt):
+                            _read_utf8_len_str(r, s_end, label="bookmark name")
+                            if r.tell() + 2 > s_end:
+                                raise TruncatedDataError("Truncated bookmark position.")
+                            r.skip(2)
+                    if version >= 0x010600:
+                        if r.tell() + 1 > s_end:
+                            raise TruncatedDataError("Truncated key signature count.")
+                        ks_cnt = r.read_u8()
+                        if r.tell() + ks_cnt * 3 > s_end:
+                            raise TruncatedDataError("Truncated key signatures.")
+                        r.skip(ks_cnt * 3)
+                    has_track = False
+                    while r.tell() < s_end:
+                        if r.tell() + 5 > s_end:
+                            raise TruncatedDataError("Truncated track header in SONG section.")
+                        trk_idx = r.read_u8()
+                        if trk_idx >= n_ch:
+                            raise FormatError(f"BambooTracker track index {trk_idx} >= n_channels ({n_ch}).")
+                        t_ofs_pos = r.tell()
+                        t_ofs = r.read_u32le()
+                        t_end = t_ofs_pos + t_ofs
+                        if t_ofs < 4 or t_end > s_end:
+                            raise TruncatedDataError(f"Track {trk_idx} offset out of bounds.")
+                        if r.tell() + 1 > t_end:
+                            raise TruncatedDataError(f"Truncated order length in track {trk_idx}.")
+                        odr_len = r.read_u8() + 1
+                        if r.tell() + odr_len > t_end:
+                            raise TruncatedDataError(f"Truncated order list in track {trk_idx}.")
+                        r.skip(odr_len)
+                        if version >= 0x010201:
+                            if r.tell() + 1 > t_end:
+                                raise TruncatedDataError(f"Truncated effect display width in track {trk_idx}.")
+                            r.skip(1)
+                        while r.tell() < t_end:
+                            if r.tell() + 5 > t_end:
+                                raise TruncatedDataError(f"Truncated pattern header in track {trk_idx}.")
+                            r.skip(1)  # pat_idx
+                            p_ofs_pos = r.tell()
+                            p_ofs = r.read_u32le()
+                            p_end = p_ofs_pos + p_ofs
+                            if p_ofs < 4 or p_end > t_end:
+                                raise TruncatedDataError(f"Pattern offset out of bounds in track {trk_idx}.")
+                            r.seek(p_end)
+                        has_track = True
+                        r.seek(t_end)
+                    if not has_track:
+                        raise FormatError("BambooTracker subsong contains no track definitions.")
+                    r.seek(s_end)
+
+        for use_tempo, g_idx in subsong_groove_refs:
+            if not use_tempo and g_idx >= grooves_count:
+                raise FormatError(
+                    f"BambooTracker subsong references groove index {g_idx}, "
+                    f"but only {grooves_count} groove(s) are defined."
+                )
     except FormatError as exc:
         return ProbeResult(
             path=path,
@@ -408,10 +618,15 @@ def _read_sequence_entry(
     elif prop_id == PROP_SSG_TONE_NOISE:
         for _ in range(seq_len):
             _need(2)
-            val = r.read_u16le()
+            raw_val = r.read_u16le()
+            val = raw_val
             if version < 0x010301 and val > 0:
                 tmp = val - 1
                 val = (tmp // 32) * 32 + (31 - (tmp % 32)) + 1
+                if val > 0xFFFF:
+                    raise FormatError(
+                        f"Invalid legacy BambooTracker SSG tone-noise value {raw_val} in INSTPROP."
+                    )
             if version < 0x010200:
                 _need(2)
                 r.skip(2)

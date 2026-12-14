@@ -4,6 +4,26 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-14
+
+Cross-format security, decompression-bomb, pointer-amplification, exception-contract, and `probe_file()`/`load_song()` parity hardening release across all 10 supported formats (`#79`, `#100`, `#104`).
+
+### Fixed
+- **Bounded-probing I/O regressions & minor polish (`#104`)**:
+  - Guarded `os.fstat()` size checks with `stat.S_ISREG()` in `_io.peek()` and `_io.peek_progressive()` so non-regular paths (FIFOs, `/dev/fd/N`, `/proc`) do not read 0 bytes.
+  - Added `_io._read_exact()` chunked-read loop so seekable `io.RawIOBase` streams returning short reads are never silently truncated during `probe_file()` / `detect_format()`.
+  - Passed `buffering=initial_bytes` on head-peeking file opens to keep peak heap bounded on Python 3.14, overrode `GoatTrackerSong._same_global_effect_family()` so per-channel `F80..FFF` cannot overwrite global `F00..F7F`, walked subclass `__slots__`/`__dict__` in `BTMADPCMSample.__copy__`/`__deepcopy__`, and removed unreachable branches in `goattracker/codec.py` and `probe.py`.
+- **Probe-parity & exception-contract leaks (`#100`)**:
+  - Fixed `probe_vt2()` / `is_valid_vt2()` false positives when `[Info]` immediately follows `[Module]` without `PlayOrder` and contains a literal `[PatternN]` line.
+  - Validated FamiTracker `PARAMS.engine_speed <= 800` on load (raising `FormatError` instead of raw `ValueError`) and validated mutated non-int fields across FamiTracker and Furnace serializers.
+  - Caught `OverflowError` on oversized integers in `validate_float()`, checked IEEE-754 float32 range in Furnace `_check_finite_float()`, replaced the remaining 11 raw `write_cstr()` calls in `furnace/blocks.py` with `_write_fur_cstr()`, and hardened `peek_magic_prefix()` and `decompress_if_zlib()` in `_binary.py`.
+- **Cross-format bombs, pointer amplification, CPU hangs & probe/load parity (`#79`)**:
+  - Capped Furnace `INS2`/`WAVE`/`SMP2`/`PATN`/`ADI2`/unknown pointer table counts and charged fixed per-block overhead in `_consume_budget()`, preventing zero-byte/tiny-block pointer amplification; added bounded incremental fallback in `_peek_fur_info_tag()` so compressed `.fur` files with `info_ptr > 65536` pass both `probe_file()` and `load_song()`.
+  - Replaced `probe_ftm()` / `is_valid_ftm()` 64-block preview cap with full block-chain validation to `END` requiring `PARAMS` without rejecting valid leading blocks (`COMMENTS`, `SEQUENCES`, etc.).
+  - Eliminated quadratic `O(N^2)` `cell_env_orn` scanning on repeated VT2 `[PatternN]` sections by indexing per-pattern, enforced `[Info]...[/Info]` closure in `_split_vt2_modules()`, and fixed `probe_vt2()` for valid `[Module]` headers > 64 KiB.
+  - Guarded BambooTracker legacy `PROP_SSG_TONE_NOISE` inversion overflow (`65505 -> 65536`) with `FormatError` and extended `probe_btm()` to validate `INSTRMNT`, `INSTPROP`, `GROOVE  `, all subsongs, and groove-index references.
+  - Extended `probe_a2m()` to validate compressed pattern blocks `active_blocks[1:]` for full `probe_file()`/`load_song()` parity.
+
 ## [0.9.6] - 2026-12-14
 
 Audit bug fixes, reproducible micro-benchmark suite, and end-to-end performance and memory efficiency pass across all 10 supported formats (`#77`, `#78`, `#99`).

@@ -128,6 +128,13 @@ class _ParsedContainer:
 
 
 _MAX_PROBE_INFO_PTR = 65536
+_MAX_FUR_INSTRUMENTS = 4096
+_MAX_FUR_WAVETABLES = 4096
+_MAX_FUR_SAMPLES = 4096
+_MAX_FUR_PATTERNS = 65536
+_MAX_FUR_ASSET_DIRS = 64
+_MAX_FUR_UNKNOWN_TOTAL = 4096
+_BLOCK_BUDGET_OVERHEAD = 64
 
 
 def _peek_fur_header(data: bytes) -> tuple[bytes, bool] | None:
@@ -143,15 +150,24 @@ def _peek_fur_info_tag(data: bytes, hdr: bytes, compressed: bool, info_ptr: int)
         if info_ptr + 8 > len(data):
             return None
         return data[info_ptr : info_ptr + 4]
-    if info_ptr > _MAX_PROBE_INFO_PTR:
+    if info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
         return None
     buf = hdr
-    if len(buf) < info_ptr + 8:
+    if len(buf) >= info_ptr + 8:
+        return buf[info_ptr : info_ptr + 4]
+    if info_ptr <= _MAX_PROBE_INFO_PTR:
         extended = peek_zlib_prefix(data, max_bytes=info_ptr + 8)
-        if extended is None or len(extended) < info_ptr + 8:
-            return None
-        buf = extended
-    return buf[info_ptr : info_ptr + 4]
+        if extended is not None and len(extended) >= info_ptr + 8:
+            return extended[info_ptr : info_ptr + 4]
+    # Fallback for compressed modules with large info_ptr or incompressible leading blocks
+    decompressor = zlib.decompressobj()
+    try:
+        extended = decompressor.decompress(data, info_ptr + 8)
+    except zlib.error:
+        return None
+    if len(extended) < info_ptr + 8:
+        return None
+    return extended[info_ptr : info_ptr + 4]
 
 
 def is_valid_fur(data: bytes) -> bool:
@@ -199,8 +215,10 @@ def probe_fur(path: str, data: bytes) -> ProbeResult:
 
     block_tag = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
     if block_tag is None:
-        if compressed and info_ptr > _MAX_PROBE_INFO_PTR:
-            errors.append(f"Furnace info pointer {info_ptr} exceeds probe window ({_MAX_PROBE_INFO_PTR}).")
+        if compressed and info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
+            errors.append(
+                f"Furnace info pointer {info_ptr} exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES})."
+            )
         else:
             errors.append("Truncated Furnace file before INFO/INF2 block.")
         return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
@@ -236,9 +254,10 @@ def _sanitize_tick_hz(hz: float) -> float:
 
 
 def _consume_budget(budget: list[int], n_bytes: int, what: str) -> None:
-    if n_bytes < 0 or n_bytes > budget[0]:
+    cost = n_bytes + _BLOCK_BUDGET_OVERHEAD
+    if n_bytes < 0 or cost > budget[0]:
         raise FormatError(f"Cumulative Furnace decoded payload for {what} exceeds memory budget.")
-    budget[0] -= n_bytes
+    budget[0] -= cost
 
 
 def _block_at(
@@ -288,7 +307,12 @@ def _write_orders_table(w: BinaryWriter, orders: OrderMatrix) -> None:
 
 
 def _check_finite_float(val: float, name: str) -> float:
-    return validate_format_float(val, name=f"Furnace {name}")
+    res = validate_format_float(val, name=f"Furnace {name}")
+    try:
+        struct.pack("<f", res)
+    except OverflowError as exc:
+        raise FormatError(f"Furnace {name} ({res!r}) is out of 32-bit IEEE-754 float range.") from exc
+    return res
 
 
 def _write_fur_cstr(w: BinaryWriter, text: object, what: str = "Text") -> None:
@@ -443,7 +467,7 @@ def _encode_patn(subsong_idx: int, channel: int, pat_idx: int, track: Track) -> 
     w.write_u8(subsong_idx)
     w.write_u8(channel)
     w.write_u16le(pat_idx)
-    w.write_cstr(track.name)
+    _write_fur_cstr(w, track.name, "Pattern name")
 
     cursor = 0
     for row, cell in track.iter_nonempty():
@@ -679,10 +703,10 @@ def _write_smp2(smp: FurnaceSample) -> bytes:
     w.write_u32le(validate_format_int(length, min_value=0, max_value=0xFFFFFFFF, name="FurnaceSample.length"))
     w.write_u32le(validate_format_int(smp.compat_rate, min_value=0, max_value=0xFFFFFFFF, name="FurnaceSample.compat_rate"))
     w.write_u32le(validate_format_int(smp.c4_rate, min_value=0, max_value=0xFFFFFFFF, name="FurnaceSample.c4_rate"))
-    w.write_u8(smp.depth & 0xFF)
-    w.write_u8(smp.loop_mode & 0xFF)
-    w.write_u8(smp.flags & 0xFF)
-    w.write_u8(smp.flags2 & 0xFF)
+    w.write_u8(validate_format_int(smp.depth, min_value=0, max_value=0xFF, name="FurnaceSample.depth"))
+    w.write_u8(validate_format_int(smp.loop_mode, min_value=0, max_value=0xFF, name="FurnaceSample.loop_mode"))
+    w.write_u8(validate_format_int(smp.flags, min_value=0, max_value=0xFF, name="FurnaceSample.flags"))
+    w.write_u8(validate_format_int(smp.flags2, min_value=0, max_value=0xFF, name="FurnaceSample.flags2"))
     loop_start = -1 if smp.loop_start is None else validate_format_int(
         smp.loop_start, min_value=I32_MIN, max_value=I32_MAX, name="FurnaceSample.loop_start"
     )
@@ -692,7 +716,7 @@ def _write_smp2(smp: FurnaceSample) -> bytes:
     w.write_i32le(loop_start)
     w.write_i32le(loop_end)
     for p in smp.presence:
-        w.write_u32le(p & 0xFFFFFFFF)
+        w.write_u32le(validate_format_int(p, min_value=0, max_value=0xFFFFFFFF, name="FurnaceSample.presence"))
     w.write_bytes(raw_bytes)
     return w.to_bytes()
 
@@ -846,12 +870,12 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     ]
     w = BinaryWriter()
     w.write_f32le(tick_hz)
-    w.write_u8(sub.arp_len & 0xFF)
-    w.write_u8(sub.effect_divider & 0xFF)
+    w.write_u8(validate_format_int(sub.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
+    w.write_u8(validate_format_int(sub.effect_divider, min_value=0, max_value=0xFF, name="Furnace effect_divider"))
     w.write_u16le(sub.n_rows)
     w.write_u16le(sub.n_orders)
-    w.write_u8(sub.highlight_a & 0xFF)
-    w.write_u8(sub.highlight_b & 0xFF)
+    w.write_u8(validate_format_int(sub.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))
+    w.write_u8(validate_format_int(sub.highlight_b, min_value=0, max_value=0xFF, name="Furnace highlight_b"))
     w.write_u16le(vt_num)
     w.write_u16le(vt_den)
     w.write_u8(len(sub.speeds))
@@ -865,13 +889,13 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     for en in sub.channel_enabled:
         w.write_u8(0 if en else 1)
     for c in (sub.channel_collapsed + [0] * sub.n_channels)[: sub.n_channels]:
-        w.write_u8(c & 0xFF)
+        w.write_u8(validate_format_int(c, min_value=0, max_value=0xFF, name="Furnace channel_collapsed"))
     for nm in (sub.channel_names + [""] * sub.n_channels)[: sub.n_channels]:
         _write_fur_cstr(w, nm, "Channel name")
     for snm in (sub.channel_short_names + [""] * sub.n_channels)[: sub.n_channels]:
         _write_fur_cstr(w, snm, "Channel short name")
     for col32 in (sub.channel_colors + [0] * sub.n_channels)[: sub.n_channels]:
-        w.write_u32le(col32 & 0xFFFFFFFF)
+        w.write_u32le(validate_format_int(col32, min_value=0, max_value=0xFFFFFFFF, name="Furnace channel_colors"))
     return w.to_bytes()
 
 
@@ -1124,8 +1148,12 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     song.grooves = grooves
 
     song.asset_dirs_raw = []
-    for ptr in elements.get(0x03, []):
+    adi_ptrs = elements.get(0x03, [])
+    if len(adi_ptrs) > _MAX_FUR_ASSET_DIRS:
+        raise FormatError(f"Furnace supports at most {_MAX_FUR_ASSET_DIRS} asset directory entries, got {len(adi_ptrs)}.")
+    for ptr in adi_ptrs:
         if ptr == 0:
+            _consume_budget(budget, 0, "ADI2/ADIR")
             song.asset_dirs_raw.append(None)
             continue
         tag, ar = _block_at(raw, ptr, (b"ADI2", b"ADIR"), version=version)
@@ -1135,6 +1163,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
 
     song.unknown_elements = []
     known = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A}
+    unknown_total = 0
     for el_type, ptrs in elements.items():
         if el_type in known:
             continue
@@ -1142,6 +1171,11 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         for ptr in ptrs:
             if ptr == 0:
                 continue
+            unknown_total += 1
+            if unknown_total > _MAX_FUR_UNKNOWN_TOTAL:
+                raise FormatError(
+                    f"Furnace unknown element block count exceeds maximum ({_MAX_FUR_UNKNOWN_TOTAL})."
+                )
             if ptr < 32 or ptr + 8 > len(raw):
                 raise TruncatedDataError(f"Unknown block pointer {ptr} out of bounds.")
             tag = raw[ptr : ptr + 4]
@@ -1171,6 +1205,14 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     n_wave = r.read_u16le()
     n_smp = r.read_u16le()
     n_pat = r.read_u32le()
+    if n_inst > _MAX_FUR_INSTRUMENTS:
+        raise FormatError(f"Furnace instrument count {n_inst} exceeds maximum ({_MAX_FUR_INSTRUMENTS}).")
+    if n_wave > _MAX_FUR_WAVETABLES:
+        raise FormatError(f"Furnace wavetable count {n_wave} exceeds maximum ({_MAX_FUR_WAVETABLES}).")
+    if n_smp > _MAX_FUR_SAMPLES:
+        raise FormatError(f"Furnace sample count {n_smp} exceeds maximum ({_MAX_FUR_SAMPLES}).")
+    if n_pat > _MAX_FUR_PATTERNS:
+        raise FormatError(f"Furnace pattern count {n_pat} exceeds maximum ({_MAX_FUR_PATTERNS}).")
     check_alloc_bound(n_pat, 4, max_bytes=8 * 1024 * 1024, what="pattern pointers")
 
     raw_chip_ids = [r.read_u8() for _ in range(32)]
@@ -1441,15 +1483,18 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
     tuning = _check_finite_float(song.tuning, "tuning")
     master_volume = _check_finite_float(song.master_volume, "master_volume")
     chips = song.chips if song.chips else [FurnaceChip(chip_id=0x06, channels=total_channels)]
-    chip_channels_total = sum(c.channels for c in chips)
+    chip_channels_total = 0
+    for ci, chip in enumerate(chips):
+        validate_format_int(chip.chip_id, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].chip_id")
+        ch_cnt = validate_format_int(chip.channels, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].channels")
+        chip_channels_total += ch_cnt
+        _check_finite_float(chip.volume, f"chips[{ci}].volume")
+        _check_finite_float(chip.panning, f"chips[{ci}].panning")
+        _check_finite_float(chip.front_rear, f"chips[{ci}].front_rear")
     if chip_channels_total != total_channels:
         raise FormatError(
             f"Furnace chip channel sum ({chip_channels_total}) does not match subsong channel count ({total_channels})."
         )
-    for ci, chip in enumerate(chips):
-        _check_finite_float(chip.volume, f"chips[{ci}].volume")
-        _check_finite_float(chip.panning, f"chips[{ci}].panning")
-        _check_finite_float(chip.front_rear, f"chips[{ci}].front_rear")
 
     # Build ordered element groups: (el_type, list[(tag, payload) | None])
     element_groups: list[tuple[int, list[tuple[bytes, bytes] | None]]] = []
@@ -1459,7 +1504,7 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
     flag_blocks: list[tuple[bytes, bytes] | None] = []
     for chip in chips:
         fw = BinaryWriter()
-        fw.write_cstr(chip.flags)
+        _write_fur_cstr(fw, chip.flags, "Chip flags")
         flag_blocks.append((b"FLAG", fw.to_bytes()))
     element_groups.append((0x02, flag_blocks))
 
@@ -1498,7 +1543,7 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
 
     if song.comment:
         cw = BinaryWriter()
-        cw.write_cstr(song.comment)
+        _write_fur_cstr(cw, song.comment, "Song comment")
         element_groups.append((0x09, [(b"CMNT", cw.to_bytes())]))
 
     if song.grooves:
@@ -1533,35 +1578,35 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
     w.write_u32le(0)
     inf2_body_start = w.tell()
 
-    w.write_cstr(song.title)
-    w.write_cstr(song.author)
-    w.write_cstr(song.system)
-    w.write_cstr(song.category)
-    w.write_cstr(song.title_jp)
-    w.write_cstr(song.author_jp)
-    w.write_cstr(song.system_jp)
-    w.write_cstr(song.category_jp)
+    _write_fur_cstr(w, song.title, "Title")
+    _write_fur_cstr(w, song.author, "Author")
+    _write_fur_cstr(w, song.system, "System")
+    _write_fur_cstr(w, song.category, "Category")
+    _write_fur_cstr(w, song.title_jp, "Title (JP)")
+    _write_fur_cstr(w, song.author_jp, "Author (JP)")
+    _write_fur_cstr(w, song.system_jp, "System (JP)")
+    _write_fur_cstr(w, song.category_jp, "Category (JP)")
     w.write_f32le(tuning)
     w.write_u8(1 if song.auto_system else 0)
 
     w.write_f32le(master_volume)
     w.write_u16le(total_channels)
     w.write_u16le(len(chips))
-    for chip in chips:
-        w.write_u16le(chip.chip_id & 0xFFFF)
-        w.write_u16le(chip.channels & 0xFFFF)
+    for ci, chip in enumerate(chips):
+        w.write_u16le(validate_format_int(chip.chip_id, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].chip_id"))
+        w.write_u16le(validate_format_int(chip.channels, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].channels"))
         w.write_f32le(chip.volume)
         w.write_f32le(chip.panning)
         w.write_f32le(chip.front_rear)
 
     w.write_u32le(len(song.patchbay))
     for conn in song.patchbay:
-        w.write_u32le(conn & 0xFFFFFFFF)
+        w.write_u32le(validate_format_int(conn, min_value=0, max_value=0xFFFFFFFF, name="Furnace patchbay entry"))
     w.write_u8(1 if song.auto_patchbay else 0)
 
     ptr_patch_offsets: list[tuple[int, bytes, bytes]] = []
     for el_type, items in element_groups:
-        w.write_u8(el_type & 0xFF)
+        w.write_u8(validate_format_int(el_type, min_value=0, max_value=0xFF, name="Furnace element type"))
         w.write_u32le(len(items))
         for item in items:
             if item is None:
@@ -1599,6 +1644,14 @@ def _load_song_assets_and_patterns(
     block_bounds: list[int] | None = None,
 ) -> None:
     """Shared asset and pattern block loader for ``INF2`` and legacy ``INFO`` containers."""
+    if len(inst_ptrs) > _MAX_FUR_INSTRUMENTS:
+        raise FormatError(f"Furnace instrument count {len(inst_ptrs)} exceeds maximum ({_MAX_FUR_INSTRUMENTS}).")
+    if len(wave_ptrs) > _MAX_FUR_WAVETABLES:
+        raise FormatError(f"Furnace wavetable count {len(wave_ptrs)} exceeds maximum ({_MAX_FUR_WAVETABLES}).")
+    if len(smp_ptrs) > _MAX_FUR_SAMPLES:
+        raise FormatError(f"Furnace sample count {len(smp_ptrs)} exceeds maximum ({_MAX_FUR_SAMPLES}).")
+    if len(pat_ptrs) > _MAX_FUR_PATTERNS:
+        raise FormatError(f"Furnace pattern count {len(pat_ptrs)} exceeds maximum ({_MAX_FUR_PATTERNS}).")
     instruments: list[FurnaceInstrument] = []
     for ptr in inst_ptrs:
         tag, ir = _block_at(raw, ptr, (b"INS2", b"INST"), version=version, block_bounds=block_bounds)

@@ -362,6 +362,15 @@ class GoatTrackerSong(Song):
             return effect.param is None or effect.param < 0x80
         return False
 
+    def _same_global_effect_family(self, existing: Effect, replacement: Effect) -> bool:
+        e_code = existing.code.upper()
+        r_code = replacement.code.upper()
+        if e_code != r_code:
+            return False
+        if e_code == "F":
+            return self._is_global_effect(replacement)
+        return True
+
     def _coerce_effect(self, effect: object) -> Effect | None:
         fx = super()._coerce_effect(effect)
         if fx is None:

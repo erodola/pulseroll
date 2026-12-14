@@ -249,6 +249,7 @@ def _parse_module_header_lines(
     has_play_order = False
     has_pattern_section = False
     has_subsequent_section = False
+    started_in_info = False
 
     while idx < len(lines):
         raw_line = lines[idx]
@@ -264,6 +265,7 @@ def _parse_module_header_lines(
                     has_pattern_section = True
             elif upper_sec == "[INFO]":
                 has_subsequent_section = True
+                started_in_info = True
             break
         if "=" not in raw_line:
             return metadata, has_vt2_key, f"Malformed [Module] line (missing '='): {line!r}."
@@ -317,24 +319,25 @@ def _parse_module_header_lines(
         return metadata, False, "Missing 'VortexTrackerII=' key in [Module] section."
 
     if require_pattern_if_no_playorder and not has_play_order:
-        in_info = False
-        while idx < len(lines):
-            stripped = lines[idx].strip()
-            idx += 1
-            if not stripped:
-                continue
-            upper = stripped.upper()
-            if in_info:
-                if upper == "[/INFO]":
-                    in_info = False
-                continue
-            if upper == "[INFO]":
-                in_info = True
-                continue
-            m = _SECTION_RE.match(stripped)
-            if m is not None and m.group(1).upper() == "PATTERN":
-                has_pattern_section = True
-                break
+        if not has_pattern_section:
+            in_info = started_in_info
+            while idx < len(lines):
+                stripped = lines[idx].strip()
+                idx += 1
+                if not stripped:
+                    continue
+                upper = stripped.upper()
+                if in_info:
+                    if upper == "[/INFO]":
+                        in_info = False
+                    continue
+                if upper == "[INFO]":
+                    in_info = True
+                    continue
+                m = _SECTION_RE.match(stripped)
+                if m is not None and m.group(1).upper() == "PATTERN":
+                    has_pattern_section = True
+                    break
         if not has_pattern_section:
             return metadata, True, "Missing PlayOrder and patterns in Vortex Tracker II module."
     elif not has_play_order and not has_subsequent_section:
@@ -366,8 +369,22 @@ def _parse_header_preview(data: bytes) -> tuple[dict[str, object], bool, str | N
 
 def is_valid_vt2(data: bytes) -> bool:
     """Stage-1 header validation for Vortex Tracker II ``.vt2`` modules."""
+    if not data or b"\x00" in data or len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        return False
     _meta, _sig, err = _parse_header_preview(data)
-    return err is None
+    if err is None:
+        return True
+    if len(data) > 65536:
+        try:
+            modules = _split_vt2_modules(_decode_vt2_text(data))
+        except FormatError:
+            return False
+        for mod_lines in modules:
+            _, _, mod_err = _parse_module_header_lines(mod_lines, require_pattern_if_no_playorder=True)
+            if mod_err is not None:
+                return False
+        return True
+    return False
 
 
 def is_damaged_vt2(data: bytes) -> bool:
@@ -380,9 +397,10 @@ def probe_vt2(path: str, data: bytes) -> ProbeResult:
     """Lightweight probe for a Vortex Tracker II ``.vt2`` module."""
     warnings: list[str] = []
     errors: list[str] = []
-    meta, _has_sig, err = _parse_header_preview(data)
-    if err is not None:
-        errors.append(err)
+    meta: dict[str, object] = {}
+
+    if not data or b"\x00" in data:
+        errors.append("Not a plain-text Vortex Tracker II (.vt2) module.")
         return ProbeResult(path, "vt2", False, "VT2Song", tuple(warnings), tuple(errors), meta)
 
     if len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
@@ -692,6 +710,8 @@ def _split_vt2_modules(text: str) -> list[list[str]]:
             continue
         current.append(raw_line)
 
+    if in_info:
+        raise FormatError("Unterminated [Info] section (missing [/Info]).")
     if current is not None:
         modules.append(current)
     if not modules:
@@ -722,7 +742,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     samples_by_idx: dict[int, VT2Sample] = {}
     tracks: list[dict[int, Track]] = [{}, {}, {}]
     pattern_env_noise: dict[int, dict[int, tuple[int, int]]] = {}
-    cell_env_orn: dict[tuple[int, int, int], tuple[int, int | None]] = {}
+    cell_env_orn_by_pat: dict[int, dict[tuple[int, int], tuple[int, int | None]]] = {}
     pattern_lengths: dict[int, int] = {}
 
     idx = 0
@@ -860,11 +880,10 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                 raise FormatError(f"Empty [Sample{sec_num}] section.")
             samples_by_idx[sec_num] = VT2Sample(index=sec_num, lines=smp_lines, loop=smp_loop)
         elif kind == "PATTERN":
-            # Clear any previous definition of this pattern before populating
+            # Clear any previous definition of this pattern in O(1) before populating
             pattern_env_noise.pop(sec_num, None)
-            stale_keys = [k for k in cell_env_orn if k[0] == sec_num]
-            for k in stale_keys:
-                del cell_env_orn[k]
+            pat_env_orn: dict[tuple[int, int], tuple[int, int | None]] = {}
+            cell_env_orn_by_pat[sec_num] = pat_env_orn
 
             ch_cells: list[dict[int, Cell]] = [{}, {}, {}]
             env_noise_rows: dict[int, tuple[int, int]] = {}
@@ -890,7 +909,7 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
                     if not row_cells[ch].is_empty():
                         ch_cells[ch][row_idx] = row_cells[ch]
                     if row_env_orns[ch] != (0, None):
-                        cell_env_orn[(sec_num, row_idx, ch)] = row_env_orns[ch]
+                        pat_env_orn[(row_idx, ch)] = row_env_orns[ch]
                 row_idx += 1
                 idx += 1
             if row_idx == 0:
@@ -955,7 +974,11 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     song.ornaments = [ornaments_by_idx[k] for k in sorted(ornaments_by_idx)]
     song.instruments = [samples_by_idx[k] for k in sorted(samples_by_idx)]
     song.pattern_env_noise = pattern_env_noise
-    song.cell_env_orn = cell_env_orn
+    song.cell_env_orn = {
+        (pat_idx, r_idx, ch_idx): val
+        for pat_idx, pat_map in cell_env_orn_by_pat.items()
+        for (r_idx, ch_idx), val in pat_map.items()
+    }
     song.subsongs = [sub]
     song.current_subsong = 0
     song.load_warnings = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import copy as _copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -487,8 +488,7 @@ class BTMADPCMSample(SampleBuffer):
         self._repeat_begin = rep_b
         self._repeat_end = rep_e
 
-    def __copy__(self) -> BTMADPCMSample:
-        dup = self.__class__.__new__(self.__class__)
+    def _clone_btm_into(self, dup: BTMADPCMSample) -> None:
         dup.name = self.name
         dup.depth = self.depth
         dup.loop_mode = self.loop_mode
@@ -502,11 +502,44 @@ class BTMADPCMSample(SampleBuffer):
         dup._repeat_begin = self._repeat_begin
         dup._repeat_end = self._repeat_end
         dup._raw_adpcm = self._raw_adpcm
+
+    def __copy__(self) -> BTMADPCMSample:
+        cls = type(self)
+        dup = cls.__new__(cls)
+        self._clone_btm_into(dup)
+        for base in cls.__mro__:
+            if base is BTMADPCMSample:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    setattr(dup, slot, getattr(self, slot))
+        if hasattr(self, "__dict__"):
+            dup.__dict__.update(self.__dict__)
         return dup
 
     def __deepcopy__(self, memo: dict[int, Any]) -> BTMADPCMSample:
-        dup = self.__copy__()
+        cls = type(self)
+        dup = cls.__new__(cls)
         memo[id(self)] = dup
+        self._clone_btm_into(dup)
+        for base in cls.__mro__:
+            if base is BTMADPCMSample:
+                break
+            slots = getattr(base, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if hasattr(self, slot):
+                    val = getattr(self, slot)
+                    if isinstance(val, (int, float, str, bytes, bool, type(None))):
+                        setattr(dup, slot, val)
+                    else:
+                        setattr(dup, slot, _copy.deepcopy(val, memo))
+        if hasattr(self, "__dict__"):
+            dup.__dict__.update(_copy.deepcopy(self.__dict__, memo))
         return dup
 
     @property
