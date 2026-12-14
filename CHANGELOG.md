@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+Post-release audit hardening release addressing Vortex Tracker II codec/probe/spec parity, `VT2Song` bulk editing, and nested-`Song` diff formatting (`#45`, `#46`, `#47`).
+
+### Fixed
+- **Vortex Tracker II codec, probe & spec parity (`#45`)**:
+  - Replaced non-ASCII `str.isdigit()` and unbounded `int()` conversions with strict ASCII bounded integer parsing (plus `re.ASCII` on section headers) so Unicode superscripts and huge digit strings always raise `FormatError`.
+  - Embedded all 5 exact 96-entry AY period tables (`NoteTable` 0–4) for `EnvelopeAsNote` decoding, stripped leading/trailing whitespace on pattern rows (supporting 49-char `" C-2|..."` rows), and accepted `"---"`/`"..."` as empty envelope in 48-char rows.
+  - Allocated empty 64-row (`DefPatLen`) tracks for omitted patterns referenced in `PlayOrder` so timing and saving match Vortex Tracker II.
+  - Hardened `probe_vt2()` / `_parse_header_preview()` for UTF-8 BOM, multi-byte UTF-8 across the 8 KiB boundary, >8 KiB `[Module]` headers, late NUL bytes, and line-aware TurboSound `[Module]` counting skipping `[Info]...[/Info]`.
+  - Aligned load/save limits and spec bounds (`Colors=` 32-bit signed integers up to 256 entries, `IntFreq` 100..10_000_000, `ChipFreq` 1..100_000_000, `MAX_VT2_ORNAMENT_LEN = 255` with `-128..127` offsets, empty key & `extra_metadata` header injection guards, duplicate `[PatternN]` cleanup, strict `Noise=DEC` sample shift parsing, and preserving `second_chip.show_info`/`info`).
+  - Added full edit-time (`VT2SampleLine`, `VT2Sample`, `VT2Ornament`) and save-time (`FormatError` across `orders`, `tracks`, `Cell`, `note`, `pattern_env_noise`, `cell_env_orn`, rejecting `bool`) validation parity.
+- **`VT2Song` bulk editing & variable pattern lengths (`#46`)**:
+  - Overrode `remove_unused_instruments()` (sparse 1-based `VT2Sample.index` vs 0-based `cell.instrument`), `remove_unused_tracks()` (remapping/pruning `pattern_env_noise` and `cell_env_orn`), `copy_track_from()` (supporting variable-length patterns `1..256` and copying `cell_env_orn`), `clear_cell()`, `clear_channel_notes()`, and `_track_n_rows()` / channel track allocation using `_pattern_len()`.
+- **Nested-`Song` diffing (`#47`)**:
+  - Preserved index coordinate labels for nested dotted sections (such as `second_chip.cell`) in `SongDifference.__str__()` and forwarded remaining `max_differences` budget into recursive `diff_songs()` calls.
+
 ## [0.5.0] - 2026-12-14
 
 Adds full Vortex Tracker II (`.vt2`) AY-3-8910 / YM2149 and TurboSound dual-chip format support (`#33`).

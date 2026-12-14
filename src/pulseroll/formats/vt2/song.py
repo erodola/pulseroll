@@ -9,7 +9,7 @@ from ..._validation import validate_int
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import Subsong
+from ...types import Cell, Subsong, Track
 from .codec import (
     DEFAULT_VT2_CHIP_FREQ,
     DEFAULT_VT2_INT_FREQ,
@@ -160,6 +160,10 @@ class VT2Song(Song):
                 return tr.n_rows
         return sub.n_rows
 
+    def _track_n_rows(self, sub: Subsong, channel: int, track_idx: int) -> int:
+        del sub, channel
+        return self._pattern_len(track_idx)
+
     def get_row_envelope(self, order_idx: int, row: int) -> int:
         """Return the 16-bit AY hardware envelope period (``0..65535``) for ``(order_idx, row)``."""
         pat = self._pat_for_order(order_idx)
@@ -237,6 +241,125 @@ class VT2Song(Song):
             self.cell_env_orn.pop((pat, r, ch), None)
         else:
             self.cell_env_orn[(pat, r, ch)] = (cur_env, val)
+
+    def clear_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        preserve_global_effects: bool = False,
+        subsong: int | None = None,
+    ) -> None:
+        _, sub = self._resolve_subsong(subsong)
+        o, r, ch, pat_idx = self._validate_coords(sub, order_idx, row, channel)
+        super().clear_cell(o, r, ch, preserve_global_effects=preserve_global_effects, subsong=subsong)
+        self.cell_env_orn.pop((pat_idx, r, ch), None)
+
+    def clear_channel_notes(
+        self,
+        channel: int,
+        *,
+        preserve_global_effects: bool = True,
+        subsong: int | None = None,
+    ) -> None:
+        _, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        pats = {sub.orders.get(o, ch) for o in range(sub.n_orders)}
+        super().clear_channel_notes(ch, preserve_global_effects=preserve_global_effects, subsong=subsong)
+        for key in [k for k in self.cell_env_orn if k[0] in pats and k[2] == ch]:
+            del self.cell_env_orn[key]
+
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int | None = None,
+        dst_subsong: int | None = None,
+    ) -> None:
+        """Copy one channel track into this :class:`VT2Song`, supporting variable pattern lengths (1..256)."""
+        if not isinstance(other, Song):
+            raise TypeError(f"Expected Song for other, got {type(other).__name__}.")
+        _, src_sub = other._resolve_subsong(src_subsong)
+        _, dst_sub = self._resolve_subsong(dst_subsong)
+        src_ch = validate_int(src_channel, min_value=0, max_value=src_sub.n_channels - 1, name="src_channel")
+        src_idx = validate_int(src_track_idx, min_value=0, name="src_track_idx")
+        src_track = src_sub.get_track(src_ch, src_idx)
+        if src_track is None:
+            raise KeyError(f"Source track (channel={src_channel}, track={src_track_idx}) does not exist.")
+        dst_ch = validate_int(dst_channel, min_value=0, max_value=dst_sub.n_channels - 1, name="dst_channel")
+        dst_idx = validate_int(dst_track_idx, min_value=0, max_value=255, name="dst_track_idx")
+        if src_track.n_rows > 256:
+            raise ValueError(f"Source track has {src_track.n_rows} rows, which exceeds VT2 maximum 256.")
+
+        copied: dict[int, Cell] = {}
+        max_cols = dst_sub.effect_columns[dst_ch]
+        for r, cell in src_track.iter_nonempty():
+            note = self._validate_note_for_channel(cell.note, dst_sub, dst_ch)
+            inst = self._validate_instrument_value(cell.instrument)
+            vol = None if (self.MIN_VOLUME is None or cell.volume is None) else self._validate_volume_value(cell.volume)
+            fx_list = [self._coerce_effect(fx) for fx in cell.effects[:max_cols]]
+            copied[r] = Cell(note, inst, vol, fx_list)
+        dst_sub.set_track(dst_ch, dst_idx, Track._from_cells(src_track.n_rows, copied, name=src_track.name))
+
+        # Clear stale cell_env_orn at destination and copy from source VT2Song if applicable
+        for key in [k for k in self.cell_env_orn if k[0] == dst_idx and k[2] == dst_ch]:
+            del self.cell_env_orn[key]
+        if isinstance(other, VT2Song):
+            for (p, r, ch), val in other.cell_env_orn.items():
+                if p == src_idx and ch == src_ch and r < src_track.n_rows:
+                    self.cell_env_orn[(dst_idx, r, dst_ch)] = val
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Compact unreferenced VT2 patterns while remapping ``pattern_env_noise`` and ``cell_env_orn``."""
+        mapping = super().remove_unused_tracks(subsong=subsong)
+        ch0_remap = {old: new for (ch, old), new in mapping.items() if ch == 0}
+
+        new_env_noise: dict[int, dict[int, tuple[int, int]]] = {}
+        for old_pat, row_map in self.pattern_env_noise.items():
+            if old_pat in ch0_remap:
+                new_env_noise[ch0_remap[old_pat]] = dict(row_map)
+        self.pattern_env_noise = new_env_noise
+
+        new_cell_eo: dict[tuple[int, int, int], tuple[int, int]] = {}
+        for (old_pat, row, ch), val in self.cell_env_orn.items():
+            new_pat = mapping.get((ch, old_pat))
+            if new_pat is not None:
+                new_cell_eo[(new_pat, row, ch)] = val
+        self.cell_env_orn = new_cell_eo
+        return mapping
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Remove unreferenced sparse :class:`VT2Sample` slots (1-based ``index``) and renumber cells."""
+        used: set[int] = set()
+        for idx in range(len(self.subsongs)):
+            used.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+
+        existing_0based = {smp.index - 1 for smp in self.instruments}
+        kept = [smp for smp in self.instruments if (smp.index - 1) in used]
+        kept.sort(key=lambda s: s.index)
+        remap: dict[int, int] = {}
+        for new_0based, smp in enumerate(kept):
+            remap[smp.index - 1] = new_0based
+            smp.index = new_0based + 1
+        self.instruments = kept
+
+        seen_tracks: set[int] = set()
+        for sub in self.subsongs:
+            for _, _, track in sub.iter_unique_tracks():
+                if id(track) in seen_tracks:
+                    continue
+                seen_tracks.add(id(track))
+                for r, cell in list(track.iter_nonempty()):
+                    if cell.instrument is not None and cell.instrument in existing_0based:
+                        updated = cell.copy()
+                        updated.instrument = remap.get(cell.instrument)
+                        track.set_cell(r, updated)
+        return remap
 
     def add_subsong(self, name: str = "") -> int:
         raise NotImplementedError("Vortex Tracker II (.vt2) supports only one subsong per chip.")

@@ -232,6 +232,19 @@ class Song(ABC):
     def _is_global_effect(self, effect: Effect) -> bool:
         return effect.code in self.GLOBAL_EFFECT_CODES
 
+    def _track_n_rows(self, sub: Subsong, channel: int, track_idx: int) -> int:
+        track = sub.get_track(channel, track_idx)
+        return track.n_rows if track is not None else sub.n_rows
+
+    def _ensure_track(self, sub: Subsong, channel: int, track_idx: int) -> Track:
+        track = sub.get_track(channel, track_idx)
+        if track is None:
+            ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+            idx = validate_int(track_idx, min_value=0, max_value=sub.orders._max_track_idx, name="track_idx")
+            track = Track(self._track_n_rows(sub, ch, idx))
+            sub.tracks[ch][idx] = track
+        return track
+
     def _validate_coords(
         self,
         sub: Subsong,
@@ -242,8 +255,7 @@ class Song(ABC):
         o = validate_int(order_idx, min_value=0, max_value=sub.n_orders - 1, name="order_idx")
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
         track_idx = sub.orders.get(o, ch)
-        track = sub.get_track(ch, track_idx)
-        max_rows = track.n_rows if track is not None else sub.n_rows
+        max_rows = self._track_n_rows(sub, ch, track_idx)
         r = validate_int(row, min_value=0, max_value=max_rows - 1, name="row")
         return o, r, ch, track_idx
 
@@ -304,7 +316,7 @@ class Song(ABC):
         _, sub = self._resolve_subsong(subsong)
         o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
         self._guard_mutable_track(sub, track_idx)
-        track = sub.ensure_track(ch, track_idx)
+        track = self._ensure_track(sub, ch, track_idx)
         return track.get_cell(r)
 
     def set_cell(
@@ -357,7 +369,7 @@ class Song(ABC):
                 end -= 1
             new_effects = tuple(coerced[:end])
 
-        track = sub.ensure_track(ch, track_idx)
+        track = self._ensure_track(sub, ch, track_idx)
         cell = track.peek_cell(r).copy()
         if new_note is not UNSET:
             cell.note = new_note
@@ -492,8 +504,7 @@ class Song(ABC):
                     t_idx = sub.orders.get(o, cand_ch)
                     if self._is_immutable_track(sub, t_idx):
                         continue
-                    cand_tr = sub.get_track(cand_ch, t_idx)
-                    cand_rows = cand_tr.n_rows if cand_tr is not None else sub.n_rows
+                    cand_rows = self._track_n_rows(sub, cand_ch, t_idx)
                     if r >= cand_rows:
                         continue
                     for cand_col in range(sub.effect_columns[cand_ch]):
@@ -508,7 +519,7 @@ class Song(ABC):
 
         target_track_idx = sub.orders.get(o, target_ch)
         self._guard_mutable_track(sub, target_track_idx)
-        target_track = sub.ensure_track(target_ch, target_track_idx)
+        target_track = self._ensure_track(sub, target_ch, target_track_idx)
         cell = target_track.peek_cell(r).copy()
         cell.set_effect(target_col, coerced)
         target_track.set_cell(r, cell)
