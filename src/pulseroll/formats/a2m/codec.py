@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ..._binary import BinaryWriter
@@ -74,6 +75,7 @@ _ZERO_PAT_CHAN = b"\x00" * (256 * 6)
 _V1_4_PAT_BLOCK_SIZE = 16 * 64 * 9 * 4  # 36864
 _V5_8_PAT_BLOCK_SIZE = 8 * 18 * 64 * 4  # 36864
 _V9_14_PAT_BLOCK_SIZE = 8 * 20 * 256 * 6  # 245760
+_MAX_A2M_CELLS = 262_144
 
 _FIXED_NOTE_FLAG = 0x90
 _KEYOFF_NOTE = 0xFF
@@ -711,6 +713,7 @@ def _parse_a2m_patterns(
         return tracks, fixed_notes
 
     # v9..v14: 8 patterns x 20 channels x 256 rows x 6 bytes
+    total_cells = 0
     for blk_i, comp in enumerate(pat_blocks):
         raw = _depack_block(ffver, comp, _V9_14_PAT_BLOCK_SIZE)
         if len(raw) < _V9_14_PAT_BLOCK_SIZE:
@@ -749,6 +752,11 @@ def _parse_a2m_patterns(
                         fxs = ()
                     cell = Cell(note=note_s, instrument=ins_val, effects=fxs)
                     if not cell.is_empty():
+                        total_cells += 1
+                        if total_cells > _MAX_A2M_CELLS:
+                            raise FormatError(
+                                f"AdLib Tracker II decoded non-empty cell count exceeds safety limit ({_MAX_A2M_CELLS})."
+                            )
                         cells[r] = cell
                         if is_fixed and note_s and note_s != "off":
                             fixed_notes.setdefault(pat_idx, set()).add((r, ch))
@@ -841,6 +849,61 @@ def probe_a2m(path: str, data: bytes) -> ProbeResult:
     )
 
 
+class _A2MOrderMatrix(OrderMatrix):
+    """OrderMatrix keeping A2M ``order_jumps`` synchronized on order insertions and removals."""
+
+    __slots__ = ("_order_jumps",)
+
+    def __init__(
+        self,
+        order_jumps: dict[int, int],
+        n_channels: int,
+        rows: Sequence[Sequence[int]],
+        *,
+        max_track_idx: int = A2M_MAX_PATTERNS - 1,
+    ) -> None:
+        self._order_jumps: dict[int, int] | None = None
+        super().__init__(n_channels, rows, supports_transposes=False, max_track_idx=max_track_idx)
+        self._order_jumps = order_jumps
+
+    def insert_order(
+        self,
+        order_idx: int,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> None:
+        super().insert_order(order_idx, row, transposes=transposes)
+        if self._order_jumps is not None and self._order_jumps:
+            updated: dict[int, int] = {}
+            for k, t in self._order_jumps.items():
+                nk = k + 1 if k >= order_idx else k
+                nt = t + 1 if t >= order_idx else t
+                updated[nk] = nt
+            self._order_jumps.clear()
+            self._order_jumps.update(updated)
+
+    def remove_order(self, order_idx: int) -> None:
+        super().remove_order(order_idx)
+        if self._order_jumps is not None and self._order_jumps:
+            new_len = len(self._rows)
+            updated: dict[int, int] = {}
+            for k, t in self._order_jumps.items():
+                if k == order_idx:
+                    continue
+                nk = k - 1 if k > order_idx else k
+                if t > order_idx:
+                    nt = t - 1
+                elif t == order_idx:
+                    nt = min(t, new_len - 1)
+                else:
+                    nt = t
+                if 0 <= nt < new_len:
+                    updated[nk] = nt
+            self._order_jumps.clear()
+            self._order_jumps.update(updated)
+
+
 def load_a2m_into(song: A2MSong, data: bytes) -> None:
     """Parse an AdLib Tracker II ``.a2m`` (v1–v14) binary buffer into ``song``."""
     ffver, npatt, _, _, active_blocks, _ = _parse_a2m_header(data)
@@ -893,7 +956,7 @@ def load_a2m_into(song: A2MSong, data: bytes) -> None:
         else:
             order_rows.append([entry] * n_channels)
 
-    orders = OrderMatrix(n_channels, order_rows, max_track_idx=A2M_MAX_PATTERNS - 1)
+    orders = _A2MOrderMatrix(order_jumps, n_channels, order_rows, max_track_idx=A2M_MAX_PATTERNS - 1)
     perc_mode = bool(common_flag & 0x40)
     ch_names = list((A2M_PERCUSSION_CHANNEL_NAMES if perc_mode else A2M_CHANNEL_NAMES)[:n_channels])
     tick_hz = 18.2 if tempo == 18 else float(tempo)

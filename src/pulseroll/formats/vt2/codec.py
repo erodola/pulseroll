@@ -211,7 +211,10 @@ def _parse_play_order(raw: str) -> tuple[list[int], int]:
         raise FormatError("Empty PlayOrder in Vortex Tracker II module.")
     orders: list[int] = []
     loop_pos = 0
-    for token in cleaned.split(","):
+    tokens = cleaned.split(",", 257)
+    if len(tokens) > 256:
+        raise FormatError("VT2 PlayOrder exceeds maximum length of 256 entries.")
+    for token in tokens:
         tok = token.strip()
         if not tok:
             raise FormatError(f"Empty token in VT2 PlayOrder: {raw!r}.")
@@ -303,15 +306,14 @@ def _parse_module_header_lines(
                 metadata["restart_order"] = loop_pos
             elif key == "COLORS":
                 if val:
-                    n_colors = 0
-                    for tok in val.split(","):
+                    tokens = val.split(",", 257)
+                    if len(tokens) > 256:
+                        return metadata, has_vt2_key, "VT2 Colors exceeds maximum length of 256 entries."
+                    for tok in tokens:
                         t = tok.strip()
                         if not t:
                             continue
                         _parse_ascii_int(t, min_value=_I32_MIN, max_value=_I32_MAX, name="Colors", allow_sign=True)
-                        n_colors += 1
-                        if n_colors > 256:
-                            return metadata, has_vt2_key, "VT2 Colors exceeds maximum length of 256 entries."
         except FormatError as exc:
             return metadata, has_vt2_key, str(exc)
 
@@ -371,20 +373,20 @@ def is_valid_vt2(data: bytes) -> bool:
     """Stage-1 header validation for Vortex Tracker II ``.vt2`` modules."""
     if not data or b"\x00" in data or len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
         return False
-    _meta, _sig, err = _parse_header_preview(data)
-    if err is None:
-        return True
-    if len(data) > 65536:
-        try:
-            modules = _split_vt2_modules(_decode_vt2_text(data))
-        except FormatError:
+    _meta, has_sig, err = _parse_header_preview(data)
+    if not has_sig and len(data) <= 65536:
+        return False
+    if err is not None and len(data) <= 65536:
+        return False
+    try:
+        modules = _split_vt2_modules(_decode_vt2_text(data))
+    except FormatError:
+        return False
+    for mod_lines in modules:
+        _, _, mod_err = _parse_module_header_lines(mod_lines, require_pattern_if_no_playorder=True)
+        if mod_err is not None:
             return False
-        for mod_lines in modules:
-            _, _, mod_err = _parse_module_header_lines(mod_lines, require_pattern_if_no_playorder=True)
-            if mod_err is not None:
-                return False
-        return True
-    return False
+    return True
 
 
 def is_damaged_vt2(data: bytes) -> bool:
@@ -537,7 +539,10 @@ def _parse_ornament_line(index: int, line: str) -> VT2Ornament:
         raise FormatError(f"Empty [Ornament{index}] definition.")
     values: list[int] = []
     loop = 0
-    for token in cleaned.split(","):
+    tokens = cleaned.split(",", MAX_VT2_ORNAMENT_LEN + 1)
+    if len(tokens) > MAX_VT2_ORNAMENT_LEN:
+        raise FormatError(f"[Ornament{index}] exceeds maximum length of {MAX_VT2_ORNAMENT_LEN}.")
+    for token in tokens:
         tok = token.strip()
         if not tok:
             raise FormatError(f"Empty token in [Ornament{index}]: {line!r}.")
@@ -801,16 +806,17 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
             play_order, restart_order = _parse_play_order(val)
         elif key_up == "COLORS":
             if val:
+                tokens = val.split(",", 257)
+                if len(tokens) > 256:
+                    raise FormatError("VT2 Colors exceeds maximum length of 256 entries.")
                 order_colors = []
-                for tok in val.split(","):
+                for tok in tokens:
                     t = tok.strip()
                     if not t:
                         continue
                     order_colors.append(
                         _parse_ascii_int(t, min_value=_I32_MIN, max_value=_I32_MAX, name="Colors", allow_sign=True)
                     )
-                    if len(order_colors) > 256:
-                        raise FormatError("VT2 Colors exceeds maximum length of 256 entries.")
         else:
             extra_metadata[key] = val_raw
 

@@ -104,7 +104,10 @@ def _parse_effect_text_cached(cleaned: str, width: int, allow_missing_param: boo
             raise ValueError(f"Effect text {cleaned!r} is missing its 2-digit hex parameter.")
         return Effect(code, None)
     if len(rest) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in rest):
-        raise ValueError(f"Invalid effect parameter in {cleaned!r}; expected 2 hex digits.")
+        raise ValueError(
+            f"Invalid effect {cleaned!r}: expected {width}-character effect code + 2 hex parameter digits "
+            f"(got parameter {rest!r})."
+        )
     param = int(rest, 16)
     return Effect(code, param)
 

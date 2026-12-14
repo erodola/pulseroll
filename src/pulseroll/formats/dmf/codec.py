@@ -196,14 +196,45 @@ def _parse_dmf_header_prefix(hdr: bytes) -> tuple[dict[str, object], str | None]
     return metadata, None
 
 
+_MAX_DMF_CELLS = 262_144
+
+
+def _stream_verify_dmf_zlib_bound(data: bytes) -> str | None:
+    """Verify compressed DMF zlib payload fits within ``DEFAULT_MAX_DECOMPRESSED_BYTES`` in 64 KiB RAM."""
+    decompressor = zlib.decompressobj()
+    total = 0
+    try:
+        chunk = decompressor.decompress(data, 65536)
+        while True:
+            total += len(chunk)
+            if total > DEFAULT_MAX_DECOMPRESSED_BYTES:
+                return f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+            if not decompressor.unconsumed_tail:
+                break
+            chunk = decompressor.decompress(decompressor.unconsumed_tail, 65536)
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        return f"Invalid zlib stream: {exc}"
+    total += len(tail)
+    if total > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        return f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+    if not decompressor.eof:
+        return "Truncated zlib stream: unexpected end of compressed data."
+    return None
+
+
 def is_valid_dmf(data: bytes) -> bool:
     """Stage-1 header validation for compressed or uncompressed DefleMask ``.dmf`` files."""
     info = _peek_dmf_header(data, max_bytes=1024)
     if info is None:
         return False
-    hdr, _compressed = info
+    hdr, compressed = info
     _meta, err = _parse_dmf_header_prefix(hdr)
-    return err is None
+    if err is not None:
+        return False
+    if compressed and _stream_verify_dmf_zlib_bound(data) is not None:
+        return False
+    return True
 
 
 def is_damaged_dmf(data: bytes) -> bool:
@@ -212,7 +243,7 @@ def is_damaged_dmf(data: bytes) -> bool:
 
 
 def probe_dmf(path: str, data: bytes) -> ProbeResult:
-    """Lightweight probe for a DefleMask ``.dmf`` module using bounded zlib prefix peeking."""
+    """Lightweight probe for a DefleMask ``.dmf`` module using bounded streaming verification."""
     warnings: list[str] = []
     errors: list[str] = []
     metadata: dict[str, object] = {}
@@ -229,6 +260,11 @@ def probe_dmf(path: str, data: bytes) -> ProbeResult:
     if err is not None:
         errors.append(err)
         return ProbeResult(path, "dmf", False, "DMFSong", tuple(warnings), tuple(errors), metadata)
+    if compressed:
+        z_err = _stream_verify_dmf_zlib_bound(data)
+        if z_err is not None:
+            errors.append(z_err)
+            return ProbeResult(path, "dmf", False, "DMFSong", tuple(warnings), tuple(errors), metadata)
 
     return ProbeResult(path, "dmf", True, "DMFSong", tuple(warnings), tuple(errors), metadata)
 
@@ -674,6 +710,7 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
     # Patterns (channel outer, order slot inner)
     effect_columns: list[int] = []
     tracks: list[dict[int, Track]] = [{} for _ in range(n_channels)]
+    total_nonempty_cells = 0
 
     for ch in range(n_channels):
         fx_cols = 1 if version < 10 else r.read_u8()
@@ -747,6 +784,11 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                     fx_list[col] = Effect(code, param)
 
                 if note_str or ins_val is not None or vol_val is not None or fx_list is not None:
+                    total_nonempty_cells += 1
+                    if total_nonempty_cells > _MAX_DMF_CELLS:
+                        raise FormatError(
+                            f"DefleMask decoded non-empty cell count exceeds safety limit ({_MAX_DMF_CELLS})."
+                        )
                     cells[row_idx] = Cell(
                         note=note_str,
                         instrument=ins_val,

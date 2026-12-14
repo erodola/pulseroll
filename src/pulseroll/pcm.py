@@ -383,7 +383,7 @@ class SampleBuffer:
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     setattr(clone, slot, getattr(self, slot))
         if hasattr(self, "__dict__"):
             clone.__dict__.update(self.__dict__)
@@ -401,7 +401,7 @@ class SampleBuffer:
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     val = getattr(self, slot)
                     if isinstance(val, (int, float, str, bytes, bool, type(None))):
                         setattr(clone, slot, val)
@@ -561,7 +561,7 @@ class Wavetable:
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     setattr(clone, slot, getattr(self, slot))
         if hasattr(self, "__dict__"):
             clone.__dict__.update(self.__dict__)
@@ -579,7 +579,7 @@ class Wavetable:
             if isinstance(slots, str):
                 slots = (slots,)
             for slot in slots:
-                if hasattr(self, slot):
+                if slot not in ("__dict__", "__weakref__") and hasattr(self, slot):
                     val = getattr(self, slot)
                     if isinstance(val, (int, float, str, bytes, bool, type(None))):
                         setattr(clone, slot, val)

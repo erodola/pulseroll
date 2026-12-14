@@ -101,7 +101,7 @@ class Song(ABC):
                 supports_transposes=supports_transposes,
             )
         ]
-        self.current_subsong: int = 0
+        self._current_subsong: int = 0
         self.instruments: list[Any] = []
         self.wavetables: list[Any] = []
         self.samples: list[Any] = []
@@ -111,6 +111,16 @@ class Song(ABC):
     # ------------------------------------------------------------------
     # Subsong management and convenience properties
     # ------------------------------------------------------------------
+
+    @property
+    def current_subsong(self) -> int:
+        """Index (0-based) of the currently active subsong."""
+        return self._current_subsong
+
+    @current_subsong.setter
+    def current_subsong(self, value: int) -> None:
+        max_idx = max(0, len(self.subsongs) - 1)
+        self._current_subsong = validate_int(value, min_value=0, max_value=max_idx, name="current_subsong")
 
     @property
     def n_subsongs(self) -> int:
@@ -175,10 +185,10 @@ class Song(ABC):
             raise ValueError("Cannot remove the last remaining subsong.")
         target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="subsong")
         self.subsongs.pop(target)
-        if target < self.current_subsong:
-            self.current_subsong -= 1
-        if self.current_subsong >= len(self.subsongs):
-            self.current_subsong = len(self.subsongs) - 1
+        if target < self._current_subsong:
+            self._current_subsong -= 1
+        if self._current_subsong >= len(self.subsongs):
+            self._current_subsong = len(self.subsongs) - 1
 
     # ------------------------------------------------------------------
     # Format validation hooks

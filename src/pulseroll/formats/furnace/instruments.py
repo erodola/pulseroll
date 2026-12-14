@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
-from ..._validation import validate_int
+from ..._validation import validate_format_int, validate_int
 from ...errors import FormatError
 from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit, numpy_to_pcm
 
@@ -882,17 +882,29 @@ def _write_ne_feature(ne: NESFeature, *, format_version: int = 245) -> bytes:
     return w.to_bytes()
 
 
-def parse_ins2_block(r: BinaryReader) -> FurnaceInstrument:
+_MAX_INS2_FEATURES = 256
+
+
+def parse_ins2_block(r: BinaryReader, *, budget: list[int] | None = None) -> FurnaceInstrument:
     """Parse a Furnace ``INS2`` block payload (after the 8-byte tag+size header)."""
     fmt_ver = r.read_u16le()
     ins_type = r.read_u16le()
     inst = FurnaceInstrument(type=ins_type, format_version=fmt_ver)
 
+    feature_count = 0
     while r.remaining >= 2:
         code = r.read_bytes(2)
         if code == b"EN":
             break
+        feature_count += 1
+        if feature_count > _MAX_INS2_FEATURES:
+            raise FormatError(f"Furnace INS2 feature count exceeds maximum ({_MAX_INS2_FEATURES}).")
         feat_len = r.read_u16le()
+        if budget is not None:
+            cost = feat_len + 128
+            if cost > budget[0]:
+                raise FormatError("Cumulative Furnace decoded payload for INS2 features exceeds memory budget.")
+            budget[0] -= cost
         fr = r.subreader(feat_len)
         if code == b"NA":
             inst.name = fr.read_cstr()
@@ -996,7 +1008,9 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
             return b"INST", inst.legacy_raw.payload
         return b"INST", _patch_legacy_inst_bytes(inst.legacy_raw.payload, inst.name, inst.type)
 
-    out_ver = max(inst.format_version, 127)
+    fmt_ver = validate_format_int(inst.format_version, min_value=0, max_value=0xFFFF, name="FurnaceInstrument.format_version")
+    inst_type = validate_format_int(inst.type, min_value=0, max_value=0xFFFF, name="FurnaceInstrument.type")
+    out_ver = max(fmt_ver, 127)
     if (
         (inst.sample_map is not None and (inst.sample_map.flags & 1) and len(inst.sample_map.sample_map) > 120)
         or (inst.nes_dpcm is not None and inst.nes_dpcm.use_sample_map and len(inst.nes_dpcm.dpcm_map) > 120)
@@ -1005,7 +1019,7 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
 
     w = BinaryWriter()
     w.write_u16le(out_ver & 0xFFFF)
-    w.write_u16le(inst.type & 0xFFFF)
+    w.write_u16le(inst_type)
 
     def _emit(code: bytes, payload: bytes) -> None:
         if len(code) != 2 or code == b"EN":

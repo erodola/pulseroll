@@ -746,10 +746,26 @@ def decompress_lzh(data: bytes, max_output: int) -> bytes:
                 dist = decode_p()
                 copy_idx = (r - dist - 1) & dic_mask
                 copy_rem = match_len
+                take = copy_rem if copy_rem <= (chunk_target - r) else (chunk_target - r)
+                period = dist + 1
                 if dist == 0:
-                    take = copy_rem if copy_rem <= (chunk_target - r) else (chunk_target - r)
                     val = ring[copy_idx]
                     ring[r : r + take] = _LZH_ZERO_RUN[:take] if val == 0 else (bytes((val,)) * take)
+                    copy_idx = (copy_idx + take) & dic_mask
+                    r += take
+                    copy_rem -= take
+                elif period <= 64 and take > period:
+                    if copy_idx + period <= dic_size:
+                        pat = bytes(ring[copy_idx : copy_idx + period])
+                    else:
+                        first_part = dic_size - copy_idx
+                        pat = bytes(ring[copy_idx:dic_size]) + bytes(ring[: period - first_part])
+                    ring[r : r + take] = (pat * (take // period + 1))[:take]
+                    copy_idx = (copy_idx + take) & dic_mask
+                    r += take
+                    copy_rem -= take
+                elif take <= period and copy_idx + take <= dic_size:
+                    ring[r : r + take] = ring[copy_idx : copy_idx + take]
                     copy_idx = (copy_idx + take) & dic_mask
                     r += take
                     copy_rem -= take

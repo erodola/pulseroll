@@ -49,19 +49,25 @@ __all__ = [
     "serialize_rad",
 ]
 
-_MAX_DESC_BYTES = 1 * 1024 * 1024  # 1 MiB sanity cap on RAD descriptions
+_MAX_DESC_BYTES = 1 * 1024 * 1024  # 1 MiB sanity cap on RAD descriptions (encoded and decoded)
 
 
 def decode_rad_description(raw: bytes) -> str:
     """Decode a RAD description byte stream (``0x01`` -> newline, ``0x02..0x1F`` -> RLE spaces)."""
     out: list[str] = []
+    total = 0
     for b in raw:
         if b >= 0x20:
+            total += 1
             out.append(chr(b))
         elif b == 0x01:
+            total += 1
             out.append("\n")
         elif b >= 0x02:
+            total += b
             out.append(" " * b)
+        if total > _MAX_DESC_BYTES:
+            raise FormatError(f"RAD decoded description exceeds {_MAX_DESC_BYTES}-byte limit.")
     return "".join(out)
 
 
