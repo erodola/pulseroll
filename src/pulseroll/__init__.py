@@ -82,6 +82,15 @@ from .formats.furnace import (
     SNESFeature,
     WaveSynthFeature,
 )
+from .formats.vt2 import (
+    DEFAULT_VT2_CHIP_FREQ,
+    DEFAULT_VT2_INT_FREQ,
+    VT2_NOTE_TABLE_NAMES,
+    VT2Ornament,
+    VT2Sample,
+    VT2SampleLine,
+    VT2Song,
+)
 from .loader import load_song, load_song_from_bytes
 from .pcm import (
     SampleBuffer,
@@ -120,6 +129,8 @@ __all__ = [
     "C64Feature",
     "Cell",
     "CellView",
+    "DEFAULT_VT2_CHIP_FREQ",
+    "DEFAULT_VT2_INT_FREQ",
     "DMFC64Params",
     "DMFFMOperator",
     "DMFFMParams",
@@ -210,6 +221,11 @@ __all__ = [
     "TruncatedDataError",
     "UNSET",
     "UnsupportedFormatError",
+    "VT2Ornament",
+    "VT2Sample",
+    "VT2SampleLine",
+    "VT2Song",
+    "VT2_NOTE_TABLE_NAMES",
     "WaveSynthFeature",
     "Wavetable",
     "__version__",
@@ -232,4 +248,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"

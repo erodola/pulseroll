@@ -1,0 +1,37 @@
+[Module]
+VortexTrackerII=1
+Version=3.7
+Title=Привет мир
+Author=Автор
+ShowInfo=1
+NoteTable=2
+ChipFreq=1750000
+IntFreq=48828
+Speed=4
+Noise=DEC
+PlayOrder=0,L1
+Colors=1,2
+CustomTag=KeepMe
+
+[Ornament1]
+0,L3,7,12
+
+[Sample1]
+T.. +000_ +00_ F_ L
+TN. +01A^ -05^ C-
+T.E -004_ +15_ 8+
+
+[Pattern0]
+01A0|15|C-4 1E1F 1.04|--- .... ....|R-- .... ....
+....|..|D#4 .F.C ....|E-4 1..A B..2|--- .... ....
+....|..|--- .... ....|--- .... ....|--- .... ....
+....|..|--- .... ....|--- .... ....|--- .... ....
+
+[Pattern1]
+....|..|G-4 1..F 6.24|--- .... ....|--- .... ....
+....|..|--- .... ....|--- .... ....|--- .... ....
+
+[Info]
+Line 1 of info
+Line 2 of info
+[/Info]

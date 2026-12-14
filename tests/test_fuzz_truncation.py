@@ -40,6 +40,10 @@ from pulseroll import (
     PListEntry,
     PulserollError,
     Track,
+    VT2Ornament,
+    VT2Sample,
+    VT2SampleLine,
+    VT2Song,
     as_pcm,
     load_song_from_bytes,
     probe_bytes,
@@ -106,6 +110,12 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     dmf_uncomp = dmf.copy()
     dmf_uncomp.compressed = False
 
+    vt2 = VT2Song(n_rows=4, title="FuzzVT2")
+    vt2.ornaments = [VT2Ornament(index=1, values=[0, 4, 7], loop=0)]
+    vt2.instruments = [VT2Sample(index=1, lines=[VT2SampleLine(tone=True, volume=15)], loop=0)]
+    vt2.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="B..4")
+    vt2.set_row_envelope(0, 0, 0x0100)
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -114,6 +124,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("hvl", hvl.to_bytes()),
         ("dmf_compressed", dmf.to_bytes()),
         ("dmf_uncompressed", dmf_uncomp.to_bytes()),
+        ("vt2", vt2.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -130,6 +141,8 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "dmf_v18_c64_legacy.dmf",
         "dmf_v24_genesis.dmf",
         "dmf_v27_genesis_cuts.dmf",
+        "vt2_standard_cyrillic.vt2",
+        "vt2_turbosound_dual.vt2",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():
