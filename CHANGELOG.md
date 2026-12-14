@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
+Adds full AdLib Tracker II (`.a2m` v1–v14) DOS OPL2/OPL3 format support (`#37`).
+
+### Added
+- **AdLib Tracker II `.a2m` (`#37`)**:
+  - Pure-Python, strictly bounded decompression codecs for all 14 historical `.a2m` revisions (`v1`–`v14`): Sixpack (`v1`/`v5`), LZW (`v2`/`v6`), LZSS (`v3`/`v7`), uncompressed (`v4`/`v8`), aPLib v0.26b (`v9`–`v11`), and LZH (`v12`–`v14`), plus a deterministic pure-Python LZH compressor for canonical `v14` serialization.
+  - Exact AdLib Tracker II header CRC32 verification and recomputation (`compute_a2m_crc32`), two-stage structural probe (`is_valid_a2m`, `is_damaged_a2m`, `probe_a2m`, cleanly rejecting unsupported versions with `UnsupportedFormatError`), and automatic legacy `v1`–`v4` and `v5`–`v8` effect/flag migration.
+  - Format-native OPL2/OPL3 synthesis and macro types (`A2MInstrument`, `A2MFMOPLData`, `A2MFMRegTable`, `A2MFMRegEntry`, `A2MArpeggioTable`, `A2MVibratoTable`) supporting 1–20 channels, 4-op channel pairing (`flag_4op`), 5-voice percussion mode (`percussion_mode`), 1–256 pattern rows, dual effect columns per cell, fixed-note flags (`fixed_note_cells`), order-list jump markers (`order_jumps`), pattern names, channel lock flags, disabled FM register columns, and v14 BPM metadata.
+  - Full 48-command A2M effect codec and decoder (`A2M_FX_DIGITS`, `decode_a2m_effect`, including `Zxx`/`&xx`/`#xx` sub-commands) and playback timing simulator in `A2MSong.iter_playback_rows()` (`Exx` IRQ Hz tempo including `18 -> 18.2` Hz, `Fxx` speed, `Bxx` position jump, `Dxx` pattern break, `ZCx`/`ZDx` pattern loops, `&0x`/`&1x` pattern delays, and order-list jump chains).
+  - Sphinx API reference (`docs/api/a2m.rst`), three non-circular spec-built golden `.a2m` fixtures (`tests/fixtures/`), truncation/mutation fuzzing, and 30-module real-world `.a2m` corpus (v1/v5/v9/v11/v12/v14) + AdPlug C++ `Ca2mv2Player` oracle verification.
+
 ## [0.8.1] - 2026-12-14
 
 Post-release audit hardening release addressing Reality AdLib Tracker (`.rad`) codec, riff framing, probe ordering, serializer validation parity, `Song` contract parity, and decimal effect display (`#58`, `#59`).

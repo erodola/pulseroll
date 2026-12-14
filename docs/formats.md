@@ -14,6 +14,7 @@
 | GoatTracker 2 | `GoatTrackerSong` | `.sng` | 3 (SID) / 6 (Dual SID) | 1 per channel | Yes | Supported (`v0.6.0`) |
 | BambooTracker | `BambooTrackerSong` | `.btm` | 16 (Standard) / 19 (FM3 Exp.) | 1–4 per channel | Yes | Supported (`v0.7.0`) |
 | Reality AdLib Tracker | `RADSong` | `.rad` | 9 (OPL2/OPL3) | 1 per channel | No | Supported (`v0.8.0`) |
+| AdLib Tracker II | `A2MSong` | `.a2m` | 1–20 (OPL2/OPL3, 4-op, perc.) | 2 per channel | No | Supported (`v0.9.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -43,6 +44,10 @@
 ### Reality AdLib Tracker (`.rad`)
 - Binary DOS OPL2/OPL3 tracker format supporting both classic v1.0 (`0x10`, including 18.2 Hz slow-timer mode and RLE-compressed descriptions) and modern v2.1 (`0x21`, adding OPL3 4-operator/stereo instruments, MIDI instruments, instrument riffs, global 10×9 channel riffs, custom 46–300 BPM, and up to 100 patterns / 127 instruments) with canonical v2.1 serialization.
 - Format-native `RADInstrument` (`RADOPLOperator` register blocks, panning, feedback, detune, riff speed, MIDI payload, attached `RADRiff`), lossless order-list jump markers (`order_jumps`), v2.1 retrigger-last-instrument note flags (`retrigger_cells`), and decimal RAD effect decoding (`1`/`2`/`3`/`5`/`A`/`C`/`D`/`F`/`I`/`M`/`R`/`T`/`U`/`V`).
+
+### AdLib Tracker II (`.a2m`)
+- Binary DOS OPL2/OPL3 tracker format supporting all 14 historical format revisions (`v1`–`v14`) with pure-Python, strictly bounded decompression codecs (Sixpack `v1`/`v5`, LZW `v2`/`v6`, LZSS `v3`/`v7`, uncompressed `v4`/`v8`, aPLib v0.26b `v9`–`v11`, and LZH `v12`–`v14`), verified/recomputed header CRC32 checksums, automatic legacy effect migration (`v1`–`v4` and `v5`–`v8`), and canonical `v14` LZH serialization.
+- Supports 1–20 OPL2/OPL3 channels (including 4-op paired channels via `flag_4op` and 5-voice percussion mode), 1–256 rows per pattern, dual effect columns per cell, fixed-note flags (`fixed_note_cells`), order-list jump markers (`order_jumps`), 255 `A2MInstrument` definitions (`A2MFMOPLData`, `A2MFMRegTable`, `A2MFMRegEntry`, `disabled_fmreg_cols`), and shared 255-slot `A2MArpeggioTable` / `A2MVibratoTable` macro tables.
 
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).

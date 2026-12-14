@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 
 from pulseroll import (
+    A2MInstrument,
+    A2MSong,
     AHXInstrument,
     AHXSong,
     BTMADPCMSample,
@@ -142,6 +144,10 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     rad.set_riff(0, 1, RADRiff(cells={(0, 0): Cell(note="C-4", instrument=0)}))
     rad.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
 
+    a2m = A2MSong(n_channels=9, n_rows=8, tempo=50, speed=6, title="FuzzA2M")
+    a2m.instruments = [A2MInstrument(name="Lead")]
+    a2m.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -154,6 +160,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("goattracker", gt.to_bytes()),
         ("bambootracker", btm.to_bytes()),
         ("rad", rad.to_bytes()),
+        ("a2m", a2m.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -181,6 +188,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "rad_v10_slow_timer.rad",
         "rad_v21_opl3_riffs.rad",
         "rad_v21_custom_bpm.rad",
+        "a2m_v3_lzss_legacy.a2m",
+        "a2m_v7_lzss_18ch.a2m",
+        "a2m_v14_opl3_macros.a2m",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():

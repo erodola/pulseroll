@@ -9,6 +9,23 @@ from .errors import (
     TruncatedDataError,
     UnsupportedFormatError,
 )
+from .formats.a2m import (
+    A2M_CANONICAL_VERSION,
+    A2M_CHANNEL_NAMES,
+    A2M_MAX_CHANNELS,
+    A2M_MAX_INSTRUMENTS,
+    A2M_MAX_ORDERS,
+    A2M_MAX_PATTERNS,
+    A2M_MAX_ROWS,
+    A2M_PERCUSSION_CHANNEL_NAMES,
+    A2MArpeggioTable,
+    A2MFMOPLData,
+    A2MFMRegEntry,
+    A2MFMRegTable,
+    A2MInstrument,
+    A2MSong,
+    A2MVibratoTable,
+)
 from .formats.ahx import AHXInstrument, AHXSong, HVLSong, PListEntry
 from .formats.bambootracker import (
     BTM_INST_ADPCM,
@@ -163,6 +180,21 @@ from .views import (
 )
 
 __all__ = [
+    "A2MArpeggioTable",
+    "A2MFMOPLData",
+    "A2MFMRegEntry",
+    "A2MFMRegTable",
+    "A2MInstrument",
+    "A2MSong",
+    "A2MVibratoTable",
+    "A2M_CANONICAL_VERSION",
+    "A2M_CHANNEL_NAMES",
+    "A2M_MAX_CHANNELS",
+    "A2M_MAX_INSTRUMENTS",
+    "A2M_MAX_ORDERS",
+    "A2M_MAX_PATTERNS",
+    "A2M_MAX_ROWS",
+    "A2M_PERCUSSION_CHANNEL_NAMES",
     "AHXInstrument",
     "AHXSong",
     "BTMADPCMSample",
@@ -320,4 +352,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
