@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from ._validation import parse_note, semitone_to_note, validate_float, validate_int, validate_optional_int
+from ._validation import parse_note, semitone_to_note, validate_float, validate_int
 from .effects import Effect
 
 if TYPE_CHECKING:
@@ -31,10 +31,10 @@ NoteEndReason = Literal["next_note", "legato", "key_off", "note_cut", "release",
 class NoteEvent:
     """One note event emitted by full playback simulation (:meth:`~pulseroll.song.Song.iter_note_events`).
 
-    Timestamps and tick coordinates agree with :meth:`~pulseroll.song.Song.get_duration`
-    and :meth:`~pulseroll.song.Song.iter_playback_rows`, incorporating grooves, tick-rate
-    changes, order jumps, pattern breaks, pattern loops, note delays, note cuts,
-    channel/order transposes, and key-off/release events.
+    Timestamps and tick coordinates use the format's exact timing simulator
+    (:func:`~pulseroll.analysis.get_loop_info` and :meth:`~pulseroll.song.Song.iter_playback_rows`),
+    incorporating grooves, tick-rate changes, order jumps, pattern breaks, pattern loops,
+    note delays, note cuts, channel/order transposes, and key-off/release events.
     """
 
     start_seconds: float
@@ -199,13 +199,7 @@ def _iter_song_note_events(
     sec_limit: float | None = (
         None if max_seconds is None else validate_float(max_seconds, min_value=0.0, name="max_seconds")
     )
-    start_ord = validate_optional_int(start_order, min_value=0, name="start_order")
-    if start_ord is not None:
-        eff_orders = song._effective_n_orders(sub)
-        if eff_orders > 0 and start_ord >= eff_orders:
-            raise ValueError(f"start_order {start_ord} out of range 0..{eff_orders - 1}.")
-        if eff_orders == 0 and start_ord > 0:
-            raise ValueError(f"start_order {start_ord} out of range for empty order list.")
+    start_ord = song._validate_start_order(sub, start_order)
     if legato_mode not in ("merge", "split"):
         raise ValueError(f"legato_mode must be 'merge' or 'split', got {legato_mode!r}.")
     if sec_limit is not None and sec_limit == 0.0:
@@ -217,6 +211,7 @@ def _iter_song_note_events(
 
     chips: tuple[str | None, ...] = tuple(song._channel_chip(sub_idx, ch) for ch in range(n_ch))
     has_order_transposes = sub.orders.has_transposes
+    echo_includes_cut_release = song._echo_buffer_includes_cut_release()
 
     active: list[_PendingNoteSlot | None] = [None] * n_ch
     last_inst: list[int | None] = [None] * n_ch
@@ -256,9 +251,10 @@ def _iter_song_note_events(
         rv = step.row_view
         pos_key = (rv.order_idx, rv.row)
         if step.loop_iteration != prev_loop_iter:
-            # Restore sticky legato flags to the state observed when first entering the loop point
-            # so sticky portamento enabled right before wrap cannot swallow opening loop notes.
-            legato_on = list(entry_legato.get(pos_key, (False,) * n_ch))
+            # Prevent end-of-loop sticky legato from leaking across wrap when entry was False,
+            # without resurrecting intro-only legato that the loop body explicitly disabled.
+            entry_flags = entry_legato.get(pos_key, (False,) * n_ch)
+            legato_on = [cur and ent for cur, ent in zip(legato_on, entry_flags, strict=True)]
             prev_loop_iter = step.loop_iteration
         elif step.loop_iteration == 0 and pos_key not in entry_legato:
             entry_legato[pos_key] = tuple(legato_on)
@@ -360,19 +356,8 @@ def _iter_song_note_events(
             if cell.instrument is not None and not ctrl.hold_instrument:
                 last_inst[ch] = cell.instrument
 
-            if raw_note in _KEY_OFF_NOTES:
-                _close_channel(ch, ev_sec, ev_tick, "key_off")
-                continue
-            if raw_note in _NOTE_CUT_NOTES:
-                _close_channel(ch, ev_sec, ev_tick, "note_cut")
-                continue
-            if raw_note in _RELEASE_NOTES:
-                _close_channel(ch, ev_sec, ev_tick, "release")
-                continue
-            if raw_note in _SUSTAIN_ONLY_NOTES:
-                continue
-
             # Resolve 4-slot echo-buffer notes (0CC/Dn-FamiTracker echo/^1..^3, BambooTracker ^0..^3)
+            # before checking cut/release so 0CC/Dn-FTM echoed cuts/releases execute and re-push cleanly.
             echo_slot = _ECHO_NOTE_SLOTS.get(raw_note)
             if echo_slot is not None:
                 echoed = echo_buf[ch][echo_slot]
@@ -380,12 +365,27 @@ def _iter_song_note_events(
                     continue
                 raw_note = echoed
 
+            if raw_note in _KEY_OFF_NOTES:
+                _close_channel(ch, ev_sec, ev_tick, "key_off")
+                continue
+            if raw_note in _NOTE_CUT_NOTES:
+                if echo_includes_cut_release:
+                    buf = echo_buf[ch]
+                    buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], "cut"
+                _close_channel(ch, ev_sec, ev_tick, "note_cut")
+                continue
+            if raw_note in _RELEASE_NOTES:
+                if echo_includes_cut_release:
+                    buf = echo_buf[ch]
+                    buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
+                _close_channel(ch, ev_sec, ev_tick, "release")
+                continue
+            if raw_note in _SUSTAIN_ONLY_NOTES:
+                continue
+
             # Push triggered pitch note onto the front of the 4-slot per-channel echo buffer
             buf = echo_buf[ch]
-            buf[3] = buf[2]
-            buf[2] = buf[1]
-            buf[1] = buf[0]
-            buf[0] = raw_note
+            buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
 
             # Pitch / trigger note
             is_legato = (legato_on[ch] or ctrl.tone_portamento) and (active[ch] is not None)

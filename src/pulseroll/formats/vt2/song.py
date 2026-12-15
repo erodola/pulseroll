@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import heapq
+import math
 import os
 from collections.abc import Iterator
 from dataclasses import replace as _dc_replace
 from typing import BinaryIO
 
-from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int, validate_optional_int
+from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_float, validate_int, validate_optional_int
 from ...effects import Effect
 from ...song import Song
 from ...timeline import LegatoMode, NoteEvent, _CellNoteControls
-from ...timing import LoopRules, TimingEvent, TimingSetup
+from ...timing import LoopRules, TimingEvent, TimingSetup, _PlaybackOutcome
 from ...types import Cell, Subsong, Track
 from ...views import CellView
 from .codec import (
@@ -409,6 +410,60 @@ class VT2Song(Song):
         del subsong_idx, channel
         return "AY-3-8910 #1" if self._second_chip is not None else "AY-3-8910"
 
+    def get_duration(
+        self,
+        *,
+        subsong: int | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+    ) -> float:
+        """Compute playback duration in seconds (spanning both chips on TurboSound modules)."""
+        _, sub = self._resolve_subsong(subsong)
+        start_ord = self._validate_start_order(sub, start_order)
+        dur1 = super().get_duration(subsong=subsong, max_steps=max_steps, start_order=start_ord)
+        chip2 = self._second_chip
+        if chip2 is None:
+            return dur1
+        chip2_orders = chip2.subsongs[0].n_orders
+        if chip2_orders == 0 or (start_ord is not None and start_ord >= chip2_orders):
+            return dur1
+        dur2 = chip2.get_duration(subsong=subsong, max_steps=max_steps, start_order=start_ord)
+        return max(dur1, dur2)
+
+    def _combine_loop_outcome(
+        self,
+        sub_idx: int,
+        outcome1: _PlaybackOutcome,
+        *,
+        start_order: int | None,
+        max_steps: int,
+    ) -> _PlaybackOutcome:
+        chip2 = self._second_chip
+        if chip2 is None:
+            return outcome1
+        chip2_orders = chip2.subsongs[0].n_orders
+        if chip2_orders == 0 or (start_order is not None and start_order >= chip2_orders):
+            return outcome1
+        out2: list[_PlaybackOutcome] = []
+        for _ in chip2._simulate_playback_rows(
+            sub_idx,
+            start_order=start_order,
+            max_loops=1,
+            max_steps=max_steps,
+            include_cells=False,
+            outcome_out=out2,
+            steady_state_loops=True,
+        ):
+            pass
+        if not out2:
+            return outcome1
+        outcome2 = out2[0]
+        if outcome1.termination_reason == "empty" and outcome2.termination_reason != "empty":
+            return outcome2
+        if outcome2.total_seconds > outcome1.total_seconds:
+            return outcome2
+        return outcome1
+
     def iter_note_events(
         self,
         subsong: int | None = None,
@@ -423,35 +478,113 @@ class VT2Song(Song):
         """Simulate playback and yield :class:`~pulseroll.timeline.NoteEvent` instances.
 
         For TurboSound dual-chip modules (:attr:`second_chip` is not ``None``),
-        ``include_second_chip=True`` (default) merges Chip 1 (channels ``0..2``,
+        ``include_second_chip=True`` (default) synchronizes Chip 1 (channels ``0..2``,
         ``chip="AY-3-8910 #1"``) and Chip 2 (channels ``3..5``,
-        ``chip="AY-3-8910 #2"``) chronologically by ``(start_seconds, channel)``.
-        Pass ``include_second_chip=False`` to stream Chip 1 alone.
+        ``chip="AY-3-8910 #2"``) to a common playback horizon and merges them
+        chronologically by ``(start_seconds, channel)``. Pass ``include_second_chip=False``
+        to stream Chip 1 alone.
         """
         include_second = validate_bool(include_second_chip, name="include_second_chip")
-        chip1_iter = super().iter_note_events(
-            subsong=subsong,
-            max_loops=max_loops,
-            max_seconds=max_seconds,
-            max_steps=max_steps,
-            start_order=start_order,
-            legato_mode=legato_mode,
+        sub_idx, sub = self._resolve_subsong(subsong)
+        loops_limit = validate_int(max_loops, min_value=1, name="max_loops")
+        steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+        sec_limit: float | None = (
+            None if max_seconds is None else validate_float(max_seconds, min_value=0.0, name="max_seconds")
         )
+        start_ord = self._validate_start_order(sub, start_order)
+        if legato_mode not in ("merge", "split"):
+            raise ValueError(f"legato_mode must be 'merge' or 'split', got {legato_mode!r}.")
+
         if not include_second or self._second_chip is None:
-            return chip1_iter
+            return super().iter_note_events(
+                subsong=sub_idx,
+                max_loops=loops_limit,
+                max_seconds=sec_limit,
+                max_steps=steps_limit,
+                start_order=start_ord,
+                legato_mode=legato_mode,
+            )
 
         chip2 = self._second_chip
-        chip2_start = (
-            start_order
-            if (start_order is None or start_order < chip2.subsongs[0].n_orders)
-            else None
+        chip2_orders = chip2.subsongs[0].n_orders
+        if chip2_orders == 0 or (start_ord is not None and start_ord >= chip2_orders):
+            return super().iter_note_events(
+                subsong=sub_idx,
+                max_loops=loops_limit,
+                max_seconds=sec_limit,
+                max_steps=steps_limit,
+                start_order=start_ord,
+                legato_mode=legato_mode,
+            )
+
+        # Compute each chip's steady-state horizon so shorter looping chips stay synchronized
+        # with the longer chip (and with explicit max_seconds) rather than cutting off early.
+        out1: list[_PlaybackOutcome] = []
+        for _ in super()._simulate_playback_rows(
+            sub_idx,
+            start_order=start_ord,
+            max_loops=1,
+            max_steps=steps_limit,
+            include_cells=False,
+            outcome_out=out1,
+            steady_state_loops=True,
+        ):
+            pass
+        out2: list[_PlaybackOutcome] = []
+        for _ in chip2._simulate_playback_rows(
+            sub_idx,
+            start_order=start_ord,
+            max_loops=1,
+            max_steps=steps_limit,
+            include_cells=False,
+            outcome_out=out2,
+            steady_state_loops=True,
+        ):
+            pass
+
+        def _chip_horizon(out: _PlaybackOutcome | None) -> float:
+            if out is None:
+                return 0.0
+            if out.loops and out.loop_seconds > 0.0:
+                return out.intro_seconds + loops_limit * out.loop_seconds
+            return out.total_seconds
+
+        o1 = out1[0] if out1 else None
+        o2 = out2[0] if out2 else None
+        h1 = _chip_horizon(o1)
+        h2 = _chip_horizon(o2)
+        target_horizon = max(h1, h2)
+        if sec_limit is not None:
+            target_horizon = min(target_horizon, sec_limit)
+
+        def _chip_loops_and_cap(out: _PlaybackOutcome | None, natural_h: float) -> tuple[int, float | None]:
+            if out is None or not out.loops or out.loop_seconds <= 0.0:
+                return loops_limit, sec_limit
+            eps = 1e-9
+            if natural_h + eps < target_horizon:
+                needed = max(loops_limit, math.ceil((target_horizon - out.intro_seconds - eps) / out.loop_seconds))
+                extended_h = out.intro_seconds + needed * out.loop_seconds
+                cap = target_horizon if (sec_limit is not None or extended_h > target_horizon + eps) else None
+                return needed, cap
+            return loops_limit, sec_limit
+
+        loops1, cap1 = _chip_loops_and_cap(o1, h1)
+        loops2, cap2 = _chip_loops_and_cap(o2, h2)
+
+        chip1_iter = super().iter_note_events(
+            subsong=sub_idx,
+            max_loops=loops1,
+            max_seconds=cap1,
+            max_steps=steps_limit,
+            start_order=start_ord,
+            legato_mode=legato_mode,
         )
         chip2_raw = chip2.iter_note_events(
-            subsong=subsong,
-            max_loops=max_loops,
-            max_seconds=max_seconds,
-            max_steps=max_steps,
-            start_order=chip2_start,
+            subsong=sub_idx,
+            max_loops=loops2,
+            max_seconds=cap2,
+            max_steps=steps_limit,
+            start_order=start_ord,
             legato_mode=legato_mode,
             include_second_chip=False,
         )

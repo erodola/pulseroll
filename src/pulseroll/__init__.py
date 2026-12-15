@@ -391,4 +391,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"

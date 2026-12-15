@@ -489,13 +489,13 @@ def test_v121_timing_loop_simulators_and_discovery_regressions() -> None:
     li_ahx_b99 = get_loop_info(ahx_r)
     assert li_ahx_b99.loops is True and li_ahx_b99.loop_target == (1, 0)
 
-    # 4. #128(4): Sequential closure after initial jump reports order_wrap, not stale backward_jump
+    # 4. #128(4) / #136(1): Explicit 0B00 jump never wraps past n_orders -> termination_reason == "backward_jump"
     fur_seq = FurnaceSong(n_rows=4)
     fur_seq.subsong.orders.append_order([1] * fur_seq.n_channels)
     fur_seq.subsong.start_order = 1
     fur_seq.set_effect(1, 0, 0, "0B00")  # jump to unvisited 0 -> order 0 flows sequentially into visited 1
     li_seq = get_loop_info(fur_seq)
-    assert li_seq.loops is True and li_seq.termination_reason == "order_wrap" and li_seq.loop_target == (1, 0)
+    assert li_seq.loops is True and li_seq.termination_reason == "backward_jump" and li_seq.loop_target == (1, 0)
 
     # 5. #130(2,3,4): GoatTracker asymmetric intro + coprime LCM, 1-ch SFX subtune, start_order & negative loop_step
     gt_a = GoatTrackerSong(n_channels=3, n_rows=8, pal=True)
@@ -650,3 +650,189 @@ def test_v121_timing_loop_simulators_and_discovery_regressions() -> None:
         discover_subsongs(fur_jin, include_empty="yes")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         discover_subsongs(fur_jin, subsong=99)
+
+
+def test_v122_timing_discovery_goattracker_and_coverage_regressions() -> None:
+    from pulseroll import Effect, EventKind, LoopRules, TimingEvent, TimingSetup, Track
+    from pulseroll.timing import _PlaybackOutcome, _simulate_with_outcome
+
+    # 1. #136(1): Explicit 0B00 / RAD order_jumps with mid-loop speed change must report backward_jump, NOT order_wrap
+    fur = FurnaceSong(n_rows=4, speeds=(6,))
+    fur.orders.append_order([1] + [0] * (fur.n_channels - 1))
+    fur.orders.append_order([2] + [0] * (fur.n_channels - 1))  # unreachable order 2
+    fur.set_cell(0, 0, 0, note="C-4", instrument=0)
+    fur.set_cell(1, 0, 0, note="E-4", instrument=0, effects=[Effect("0F", 4)])
+    fur.set_cell(1, 3, 0, effects=[Effect("0B", 0)])
+    li_fur = get_loop_info(fur)
+    assert li_fur.termination_reason == "backward_jump" and li_fur.visited_orders == (0, 1)
+
+    rad_bj = RADSong()
+    rad_bj.append_order_pattern(1)
+    rad_bj.append_order_jump(0)
+    rad_bj.append_order_pattern(2)  # unreachable order 3
+    rad_bj.set_cell(0, 0, 0, note="C-4", instrument=0)
+    rad_bj.set_cell(1, 0, 0, note="E-4", instrument=0, effects=[Effect("F", 4)])
+    assert get_loop_info(rad_bj).termination_reason == "backward_jump"
+
+    # 2. #136(2): A2M loop_start in state_key fixes premature cycle on D02 skipping ZD0
+    a2m_ls = A2MSong(n_channels=2, n_rows=4, tempo=50, speed=6)
+    a2m_ls.orders.append_order([1, 1])
+    a2m_ls.set_cell(0, 0, 0, effects=[Effect("D", 2)])
+    a2m_ls.set_cell(1, 1, 0, effects=[Effect("Z", 0xD0)])
+    a2m_ls.set_cell(1, 2, 0, effects=[Effect("Z", 0xD1)])
+    a2m_ls.set_cell(1, 3, 0, effects=[Effect("B", 1)])
+    assert get_loop_info(a2m_ls).loop_ticks == 36
+
+    # 3. #136(3): BambooTracker hidden closure state["speed"] participates in steady-state cycle detection
+    btm = BambooTrackerSong(n_rows=3, tempo=150, speed=6, tick_frequency=60)
+    btm.grooves = [[6, 6]]
+    btm.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("0O", 0)])
+    btm.set_cell(0, 1, 0, note="E-4", instrument=0, effects=[Effect("0F", 0x96)])
+    btm.set_cell(0, 2, 0, note="G-4", instrument=0, effects=[Effect("0F", 3)])
+    li_btm = get_loop_info(btm)
+    assert li_btm.loops is True and li_btm.intro_ticks == 12 and li_btm.loop_ticks == 12 and li_btm.loop_target == (0, 2)
+    btm_evs2 = list(btm.iter_note_events(max_loops=2))
+    assert max(e.end_seconds for e in btm_evs2) == pytest.approx((12 + 2 * 12) / 60.0)
+
+    # 4. #136(4): AHX/HVL non-zero subsong B99 does not spill into subsong 0, start_order override stops at end,
+    # and natural wrap to same order resets pos_jump_hi_state
+    hvl_sub = HVLSong(n_channels=4, n_rows=4)
+    for tid in range(1, 5):
+        hvl_sub.track_pool[tid] = Track(4)
+    hvl_sub.orders.set(0, 0, 1)
+    hvl_sub.orders.append_order([2, 0, 0, 0])
+    hvl_sub.orders.append_order([3, 0, 0, 0])
+    hvl_sub.orders.append_order([4, 0, 0, 0])
+    hvl_sub.set_effect(1, 3, 0, "B00")
+    hvl_sub.set_effect(3, 2, 0, "B99")  # out-of-range jump in subsong 1
+    sub1 = hvl_sub.add_subsong(start_order=2)
+    li_s1 = get_loop_info(hvl_sub, subsong=sub1)
+    assert li_s1.visited_orders == (2, 3) and li_s1.loops is False and li_s1.termination_reason == "order_end"
+    # start_order override on subsong 0 above restart_order=0 also stops at end instead of bleeding into 0..1
+    li_so = get_loop_info(hvl_sub, subsong=0, start_order=2)
+    assert li_so.visited_orders == (2, 3) and li_so.loops is False
+
+    # Same-order wrap resets pos_jump_hi_state (001 on row 2 must NOT turn B00 on next pass into B100!)
+    ahx_hi = AHXSong(n_rows=4, speed_multiplier=1)
+    ahx_hi.track_pool[1] = Track(4)
+    ahx_hi.orders.set(0, 0, 1)
+    ahx_hi.set_effect(0, 2, 0, "001")  # sets pos_jump_hi = 1 without Bxx on same pass
+    li_hi = get_loop_info(ahx_hi)
+    assert li_hi.loops is True and li_hi.intro_ticks == 0 and li_hi.loop_ticks == 24
+
+    # 5. #138(1): discover_subsongs(include_empty=False) does not poison covered with skipped blank rest bar
+    fur_rest = FurnaceSong(n_rows=4, speeds=(6,))
+    fur_rest.orders.append_order([1] + [0] * (fur_rest.n_channels - 1))  # blank rest bar
+    fur_rest.orders.append_order([2] + [0] * (fur_rest.n_channels - 1))  # hidden track looping to order 1
+    fur_rest.set_cell(0, 0, 0, note="C-4", instrument=0)
+    fur_rest.set_cell(0, 3, 0, effects=[Effect("0B", 0)])
+    fur_rest.set_cell(2, 0, 0, note="E-4", instrument=0)
+    fur_rest.set_cell(2, 3, 0, effects=[Effect("0B", 1)])
+    disc_rest = [d for d in discover_subsongs(fur_rest, include_empty=False) if not d.is_declared]
+    assert len(disc_rest) == 1
+    assert disc_rest[0].orders == (1, 2)
+    assert disc_rest[0].loop_info.loops is True
+    assert disc_rest[0].loop_info.termination_reason == "backward_jump"
+
+    # Empty echo-buffer 0CC fixture reports has_notes == False
+    occ_fix = load_song(FIXTURES_DIR / "zerocc_echo_s5b.0cc")
+    assert discover_subsongs(occ_fix)[0].has_notes is False
+
+    # 6. #138(2): GoatTracker start_order does not clamp halting channels or drop non-primary hidden subsongs
+    gt_np = GoatTrackerSong(n_rows=4)
+    for p in range(6):
+        gt_np.subsongs[0].tracks[0][p] = Track(4)
+    gt_np.set_order_list(0, GoatOrderList([GoatOrderStep(0)], loop_step=0))
+    gt_np.set_order_list(
+        1,
+        GoatOrderList([GoatOrderStep(1), GoatOrderStep(2), GoatOrderStep(3), GoatOrderStep(4)], loop_step=2),
+    )
+    gt_np.set_order_list(2, GoatOrderList([GoatOrderStep(5)], loop_step=0))
+    gt_np.subsongs[0].start_order = 2
+    gt_np.set_note(1, 0, 1, "G-4")
+    gt_np.set_note(2, 0, 1, "C-4")
+    assert len(find_unreachable_orders(gt_np)) == 1
+    gt_subs = discover_subsongs(gt_np, include_empty=True)
+    assert len(gt_subs) == 2
+    assert gt_subs[0].start_order == 2
+    assert gt_subs[1].is_declared is False and gt_subs[1].start_order == 1 and gt_subs[1].has_notes is True
+
+    # Shorter halting channel must NOT replay step 0 or pollute visited_orders when start_order=2
+    gt_sh = GoatTrackerSong(n_rows=4)
+    for p in range(4):
+        gt_sh.subsongs[0].tracks[0][p] = Track(4)
+    gt_sh.set_order_list(0, GoatOrderList([GoatOrderStep(0)], loop_step=1))  # halts after step 0
+    gt_sh.set_order_list(1, GoatOrderList([GoatOrderStep(1), GoatOrderStep(2), GoatOrderStep(3)], loop_step=3))
+    gt_sh.set_order_list(2, GoatOrderList([], loop_step=0))
+    gt_sh.set_note(0, 0, 0, "C-4")
+    gt_sh.set_note(2, 0, 1, "E-4")
+    assert get_loop_info(gt_sh, start_order=2).visited_orders == (2,)
+    assert [e.note for e in gt_sh.iter_note_events(start_order=2)] == ["E-4"]
+
+    # 7. #138(3): Polyrhythmic GoatTracker per-channel tempo loop_target agrees with loop_iteration == 1
+    gt_pr = GoatTrackerSong(n_rows=2, pal=True)
+    gt_pr.subsongs[0].tracks[0][0] = Track(2)  # ch0 intro: 2 rows @ 6t = 12t
+    gt_pr.subsongs[0].tracks[0][1] = Track(2)  # ch0 loop:  2 rows @ 6t = 12t
+    gt_pr.subsongs[0].tracks[0][2] = Track(2)  # ch1 loop:  2 rows @ 5t = 10t
+    gt_pr.subsongs[0].tracks[0][2].set_cell(0, Cell("", None, None, (Effect("F", 0x85),)))
+    gt_pr.set_order_list(0, GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=1))
+    gt_pr.set_order_list(1, GoatOrderList([GoatOrderStep(2)], loop_step=0))
+    gt_pr.set_order_list(2, GoatOrderList([], loop_step=0))
+    li_pr = get_loop_info(gt_pr)
+    steps_pr = list(gt_pr._simulate_playback_rows(0, max_loops=2, steady_state_loops=True))
+    first_iter1 = next(s for s in steps_pr if s.loop_iteration == 1)
+    assert li_pr.loop_target == (first_iter1.row_view.order_idx, first_iter1.row_view.row)
+
+    # 8. #139(4): SET_VIRTUAL_TEMPO steady-state tracking, out-of-range JUMP_ORDER/BREAK_ROW order_end,
+    # and RAD out-of-range / cyclic jump chains
+    def _vt_ev(_o: int, r: int) -> list[TimingEvent]:
+        if r == 2:
+            return [TimingEvent(EventKind.SET_VIRTUAL_TEMPO, arg=75, arg2=150)]
+        return []
+
+    vt_out: list[_PlaybackOutcome] = []
+    list(
+        _simulate_with_outcome(
+            TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 4, row_events=_vt_ev, tick_hz=60.0, speeds=(6,)),
+            max_loops=1,
+            outcome_out=vt_out,
+            steady_state_loops=True,
+        )
+    )
+    assert vt_out and vt_out[0].loops is True and vt_out[0].intro_ticks == 12 and vt_out[0].loop_ticks == 24
+
+    for rules, evs in (
+        (
+            LoopRules(jump_out_of_range_restarts=False),
+            lambda _o, r: [TimingEvent(EventKind.JUMP_ORDER, arg=99)] if r == 0 else [],
+        ),
+        (
+            LoopRules(stop_at_order_end=True),
+            lambda _o, r: [TimingEvent(EventKind.BREAK_ROW, arg=0)] if r == 0 else [],
+        ),
+        (
+            LoopRules(jump_out_of_range_restarts=False, stop_at_order_end=False),
+            lambda _o, r: [TimingEvent(EventKind.BREAK_ROW, arg=0)] if r == 0 else [],
+        ),
+    ):
+        o_end: list[_PlaybackOutcome] = []
+        list(
+            _simulate_with_outcome(
+                TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 4, row_events=evs, loop_rules=rules),
+                outcome_out=o_end,
+            )
+        )
+        assert o_end and o_end[0].loops is False and o_end[0].termination_reason == "order_end"
+
+    # RAD out-of-range jump target and mid-song jump cycle
+    rad_oor = RADSong()
+    rad_oor.append_order_pattern(1)
+    rad_oor.order_jumps[1] = -1
+    assert get_loop_info(rad_oor).termination_reason == "order_end"
+
+    rad_cyc = RADSong()
+    rad_cyc.append_order_pattern(1)
+    rad_cyc.append_order_pattern(2)
+    rad_cyc.set_order_jump(1, 2)
+    rad_cyc.set_order_jump(2, 1)  # pure jump cycle with no playable order!
+    assert get_loop_info(rad_cyc).termination_reason == "order_end"

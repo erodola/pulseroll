@@ -727,11 +727,16 @@ class A2MSong(Song):
         loop_start: list[int] = [0] * n_ch
         loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
         visited_pass1: dict[
-            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int] | None], tuple[float, int]
+            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None],
+            tuple[float, int],
         ] = {}
         visited_orders: set[int] = set()
-        visited_loop: set[tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int] | None]] = set()
-        loop_anchor: tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int] | None] | None = None
+        visited_loop: set[
+            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None]
+        ] = set()
+        loop_anchor: (
+            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None] | None
+        ) = None
         loop_iter = 0
 
         def _finish_non_loop(reason: TerminationReason) -> None:
@@ -790,7 +795,12 @@ class A2MSong(Song):
                     elif code == "E" and val > 0:
                         tempo = val
 
-            state_key = (order, row, loop_sig, (speed, tempo) if steady_state_loops else None)
+            state_key = (
+                order,
+                row,
+                loop_sig,
+                (speed, tempo, tuple(loop_start)) if steady_state_loops else None,
+            )
             if loop_iter == 0:
                 if state_key in visited_pass1:
                     intro_sec, intro_t = visited_pass1[state_key]
@@ -943,7 +953,10 @@ class A2MSong(Song):
         max_steps: int = 250_000,
         start_order: int | None = None,
     ) -> Iterator[PlaybackRowView]:
-        """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``."""
+        """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``.
+
+        Pass ``start_order`` to override ``subsong.start_order``.
+        """
         sub_idx, sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         start_ord = self._validate_start_order(sub, start_order)

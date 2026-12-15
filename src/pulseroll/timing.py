@@ -79,6 +79,7 @@ class TimingSetup:
     loop_rules: LoopRules = LoopRules()
     tick_duration: Callable[[float, tuple[int, int]], float] | None = None
     row_duration: Callable[[int, int, int, float, tuple[int, int]], float] | None = None
+    state_key: Callable[[], object] | None = None
 
 
 class PlayedRow(NamedTuple):
@@ -210,7 +211,7 @@ def _simulate_with_outcome(
             int,
             tuple[tuple[int, int, int], ...],
             tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
         ],
         tuple[float, int],
     ] = {}
@@ -222,7 +223,7 @@ def _simulate_with_outcome(
             int,
             tuple[tuple[int, int, int], ...],
             tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
         ]
         | None
     ) = None
@@ -232,7 +233,7 @@ def _simulate_with_outcome(
             int,
             tuple[tuple[int, int, int], ...],
             tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
         ]
     ] = set()
 
@@ -288,7 +289,11 @@ def _simulate_with_outcome(
         _check_step_limit(visit_idx, step_limit)
 
         loops_key = tuple(sorted((ch, r, cnt) for (ch, r), cnt in loop_count.items() if cnt > 0))
-        loop_starts_key = () if rules.reset_loops_on_order_change else tuple(sorted(loop_start.items()))
+        loop_starts_key = (
+            tuple(sorted(loop_start.items()))
+            if (steady_state_loops or not rules.reset_loops_on_order_change)
+            else ()
+        )
         events = setup.row_events(order_idx, row)
 
         # Apply row timing-state updates before cycle detection so songs that set
@@ -322,8 +327,9 @@ def _simulate_with_outcome(
                 new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
                 virtual_tempo = (new_num, new_den)
 
+        extra_state = setup.state_key() if (steady_state_loops and setup.state_key is not None) else None
         timing_sig = (
-            (active_speeds, groove_step % len(active_speeds), round(tick_hz, 9), virtual_tempo)
+            (active_speeds, groove_step % len(active_speeds), round(tick_hz, 9), virtual_tempo, extra_state)
             if steady_state_loops
             else None
         )
@@ -494,7 +500,6 @@ def _simulate_with_outcome(
             order_idx += 1
             row = 0
             jumped = False
-            last_cycle_cause = "order_wrap"
             if rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()
