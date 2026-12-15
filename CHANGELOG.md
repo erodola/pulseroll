@@ -4,6 +4,15 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-15
+
+Structured dict/JSON export, pure-Python Standard MIDI File (SMF Type 1) export, and a lightweight zero-dependency read-only inspection CLI (`#86`, `#89`).
+
+### Added
+- **Structured dict & JSON export (`#86`)**: Added `Song.to_dict()`, `Song.to_json()`, `song_to_dict()`, `song_to_json()`, and `DICT_SCHEMA_VERSION` (`"1.0"`) in `pulseroll.export`, exporting schema-versioned, deterministic, RFC 8259 JSON-compatible representations of song metadata, chips, subsongs, order matrices, tracks, instruments, wavetables, samples, and optional simulated timing (`LoopInfo`) and note events (`NoteEvent`) across all 10 formats (including recursive `VT2Song.second_chip` export) while preserving sparse `Track` storage and lazy `_pending` sample/wavetable buffers.
+- **Standard MIDI File (SMF Type 1) export (`#86`)**: Added `Song.to_midi()`, `Song.save_midi()`, `song_to_midi()`, and `save_song_midi()` in `pulseroll.midi` (plus `include_second_chip` support on `VT2Song`), implemented in pure Python stdlib on top of `Song.iter_note_events()` so tempo changes, grooves, virtual tempo, transposes, note cuts/delays, and loop horizons translate faithfully to MIDI ticks. Emits one named MIDI track per chip channel (avoiding GM percussion channel 9), optional Program Change (`0xCn`), Volume CC7 (`0xBn 07`, including YM2608 FM attenuation normalization on BambooTracker) or Note-On velocity fallback, and optional fine-pitch Pitch Bend (`0xEn`).
+- **Lightweight read-only inspection CLI (`#89`)**: Added `pulseroll.cli` (`python -m pulseroll` and `[project.scripts]` console script `pulseroll`) with six stdlib-only subcommands — `probe`, `info`, `timing`, `instruments`, `tracks`, and `diff` — supporting machine-readable `--json` output, recursive directory probing, order/channel ASCII filtering, and clean exit codes (`0` ok, `1` diff/unmatched, `2` error).
+
 ## [1.2.4] - 2026-12-15
 
 Surgical follow-up fixes for `v1.2.3` skip-parsers, Furnace 2-slot timing `state_key`, VT2 TurboSound dual-chip edge cases, stream-sniffing edge cases, and docs/shim polish (`#148`, `#149`).

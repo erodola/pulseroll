@@ -17,6 +17,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader, editor, view, and ASCII dump.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove playback timing & analysis** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, pattern loops, full-simulation `iter_note_events()` timeline, `get_loop_info()`, `find_unreachable_orders()`, and `discover_subsongs()`).
+- **Structured export & zero-dependency CLI** (schema-versioned `to_dict()` / `to_json()`, pure-Python SMF Type 1 `to_midi()` / `save_midi()` built on `iter_note_events()`, and the read-only `pulseroll` / `python -m pulseroll` inspection CLI).
 - **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through, standalone patch I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`), transparent compressed-container loading (`.gz`, `.bz2`, `.xz`, `.lzma`, single-module `.zip`), and 100% byte-for-byte save stability.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge), strict bounds/anti-DoS hardening, PEP 561 `py.typed` typing annotations, and a frozen `v1.x` SemVer API.
 
@@ -125,6 +126,30 @@ info = probe_instrument("lead.fui")
 patch = load_instrument("lead.fui")
 slot = song.import_instrument(patch)
 song.export_instrument(slot).save("exported.fui")
+```
+
+### 5. Structured JSON Export, Standard MIDI Export & Inspection CLI
+
+```python
+from pulseroll import load_song
+
+song = load_song("track.fur")
+
+# Schema-versioned, lazy-preserving dict / JSON export
+json_text = song.to_json(indent=2, include_timing=True, include_note_events=True)
+
+# Pure-Python Standard MIDI File (SMF Type 1) export built on iter_note_events()
+song.save_midi("track.mid", max_loops=2)
+```
+
+```bash
+# Zero-dependency read-only CLI (`pulseroll` or `python -m pulseroll`)
+pulseroll probe modules/ -r
+pulseroll info track.fur --json
+pulseroll timing track.fur --discover
+pulseroll instruments track.fur --scope reachable
+pulseroll tracks track.fur --order 0 --channel 0
+pulseroll diff before.fur after.fur
 ```
 
 ## Performance, Memory & Laziness

@@ -787,6 +787,90 @@ class VT2Song(Song):
             same_clock=(self._int_freq == chip2._int_freq),
         )
 
+    def to_midi(
+        self,
+        *,
+        subsong: int | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+        ticks_per_beat: int = 480,
+        bpm: float = 120.0,
+        velocity: int = 100,
+        include_volume_cc: bool = True,
+        include_program_changes: bool = True,
+        include_pitch_bend: bool = False,
+        include_empty_channels: bool = False,
+        include_second_chip: bool = True,
+    ) -> bytes:
+        """Export this VT2 song as a Standard MIDI File (SMF Type 1) byte buffer.
+
+        On TurboSound dual-chip modules, ``include_second_chip=True`` (default) exports
+        both Chip 1 (channels ``0..2``) and Chip 2 (channels ``3..5``).
+        """
+        from ...midi import song_to_midi
+
+        return song_to_midi(
+            self,
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            ticks_per_beat=ticks_per_beat,
+            bpm=bpm,
+            velocity=velocity,
+            include_volume_cc=include_volume_cc,
+            include_program_changes=include_program_changes,
+            include_pitch_bend=include_pitch_bend,
+            include_empty_channels=include_empty_channels,
+            include_second_chip=include_second_chip,
+        )
+
+    def save_midi(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        subsong: int | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+        ticks_per_beat: int = 480,
+        bpm: float = 120.0,
+        velocity: int = 100,
+        include_volume_cc: bool = True,
+        include_program_changes: bool = True,
+        include_pitch_bend: bool = False,
+        include_empty_channels: bool = False,
+        include_second_chip: bool = True,
+    ) -> None:
+        """Write this VT2 song as a Standard MIDI File (SMF Type 1) to ``target``."""
+        from ...midi import save_song_midi
+
+        save_song_midi(
+            self,
+            target,
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            ticks_per_beat=ticks_per_beat,
+            bpm=bpm,
+            velocity=velocity,
+            include_volume_cc=include_volume_cc,
+            include_program_changes=include_program_changes,
+            include_pitch_bend=include_pitch_bend,
+            include_empty_channels=include_empty_channels,
+            include_second_chip=include_second_chip,
+        )
+
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         tone_porta = any(
             fx is not None and fx.code.upper().startswith("3") and fx.param is not None and fx.param > 0

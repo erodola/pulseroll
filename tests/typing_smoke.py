@@ -36,6 +36,7 @@ from pulseroll import (
     BambooTrackerSong,
     Cell,
     CellView,
+    DICT_SCHEMA_VERSION,
     DMFC64Params,
     DMFFMOperator,
     DMFFMParams,
@@ -118,6 +119,10 @@ from pulseroll import (
     load_instrument,
     load_instrument_from_bytes,
     probe_instrument,
+    save_song_midi,
+    song_to_dict,
+    song_to_json,
+    song_to_midi,
     probe_instrument_bytes,
 )
 
@@ -294,6 +299,26 @@ def check_core_types() -> None:
         list[DiscoveredSubsong],
     )
     assert_type(discovered[0].duration_seconds, float)
+
+    # Structured dict/JSON & Standard MIDI export + CLI (v1.3.0)
+    assert_type(DICT_SCHEMA_VERSION, str)
+    exported_dict = assert_type(fur.to_dict(include_timing=True, include_note_events=True), dict[str, Any])
+    assert_type(song_to_dict(fur, include_tracks=False), dict[str, Any])
+    assert_type(fur.to_json(indent=2, sort_keys=True), str)
+    assert_type(song_to_json(fur), str)
+    midi_bytes = assert_type(fur.to_midi(max_loops=1, include_pitch_bend=True), bytes)
+    assert_type(song_to_midi(fur), bytes)
+    assert_type(vt2.to_midi(include_second_chip=True), bytes)
+    midi_buf = io.BytesIO()
+    fur.save_midi(midi_buf)
+    save_song_midi(fur, io.BytesIO())
+    vt2.save_midi(io.BytesIO(), include_second_chip=False)
+    assert exported_dict["schema_version"] == DICT_SCHEMA_VERSION
+    assert midi_bytes.startswith(b"MThd")
+    assert midi_buf.getvalue() == fur.to_midi()
+    from pulseroll.cli import main as cli_main
+
+    assert_type(cli_main(["--version"]), int)
 
     _ = (
         A2MFMRegEntry,

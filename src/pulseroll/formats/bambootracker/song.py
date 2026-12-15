@@ -17,6 +17,7 @@ from .effects import BTM_GLOBAL_EFFECTS, _btm_tempo_tick_hz, decode_btm_effect, 
 from .instruments import (
     BTM_FM3_EXPANDED_CHANNEL_NAMES,
     BTM_MIXER_UNSPECIFIED,
+    BTM_SONG_FM3_EXPANDED,
     BTM_SONG_STANDARD,
     BTM_STANDARD_CHANNEL_NAMES,
     DEFAULT_BTM_PATTERN_ROWS,
@@ -254,6 +255,22 @@ class BambooTrackerSong(Song):
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "YM2608"
+
+    def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
+        del scale
+        sub = self.subsongs[subsong_idx]
+        n_fm = 9 if (isinstance(sub, BTMSubsong) and sub.song_type == BTM_SONG_FM3_EXPANDED) else 6
+        if channel < n_fm:
+            # YM2608 FM channel volume is attenuation (0x00 loudest .. 0x7F silent).
+            return max(0, min(127, 127 - min(127, max(0, volume))))
+        if channel < n_fm + 3:
+            # SSG channels use 0..15 amplitude.
+            return max(0, min(127, round((min(15, max(0, volume)) / 15.0) * 127.0)))
+        if channel < n_fm + 9:
+            # Rhythm channels use 0..31 amplitude.
+            return max(0, min(127, round((min(31, max(0, volume)) / 31.0) * 127.0)))
+        # ADPCM channel uses 0..255 amplitude.
+        return max(0, min(127, round((min(255, max(0, volume)) / 255.0) * 127.0)))
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None

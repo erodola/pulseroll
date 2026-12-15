@@ -237,3 +237,70 @@ a2m = A2MSong(n_rows=8)
 a2m_slot = a2m.import_instrument(load_instrument_from_bytes(sbi.to_bytes()))
 assert a2m.instruments[a2m_slot].name == "OPL Piano"
 ```
+
+## Structured Dict / JSON Export
+
+Every `Song` exposes `to_dict()` and `to_json()` (also available as top-level `song_to_dict()` /
+`song_to_json()`), producing a deterministic, schema-versioned (`DICT_SCHEMA_VERSION == "1.0"`),
+strictly RFC 8259 JSON-compatible snapshot of metadata, chips, subsongs, order matrices, tracks,
+instruments, wavetables, samples, and optional simulated timing/note events.
+
+By default, sparse tracks remain unmaterialized and lazy `SampleBuffer` / `Wavetable` payloads stay
+undecoded (`include_buffers=False`, emitting metadata and raw byte lengths only). Pass
+`include_buffers=True` to include decoded PCM/wavetable sample lists and base64 raw blocks (still
+without mutating lazy `_pending` state).
+
+```python
+from pulseroll import DICT_SCHEMA_VERSION, load_song
+
+song = load_song("demo.fur")
+snapshot = song.to_dict(include_timing=True, include_note_events=True)
+assert snapshot["schema_version"] == DICT_SCHEMA_VERSION
+
+json_text = song.to_json(indent=2, sort_keys=True, include_timing=True)
+```
+
+## Standard MIDI File (SMF Type 1) Export
+
+Export any song across all 10 formats to Standard MIDI File (Type 1) bytes or directly to a file or
+writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_midi()` /
+`save_song_midi()`), using pure Python stdlib with zero external dependencies.
+
+MIDI output is built directly on `Song.iter_note_events()`, preserving tempo changes, grooves,
+virtual tempo, transposes, note cuts/delays, and loop horizons. Each chip channel is exported on its
+own named MIDI track (avoiding GM percussion channel 9), with optional Program Change (`0xCn`),
+Volume CC7 (`0xBn 07`), and fine-pitch Pitch Bend (`0xEn`) messages. Dual-chip `VT2Song` TurboSound
+modules export both Chip 1 and Chip 2 by default (`include_second_chip=True`).
+
+```python
+from pulseroll import load_song
+
+song = load_song("demo.fur")
+midi_bytes = song.to_midi(max_loops=2, include_pitch_bend=True)
+song.save_midi("demo.mid", max_loops=2)
+```
+
+## Read-Only Inspection CLI
+
+`pulseroll` ships a lightweight zero-dependency read-only inspection CLI invokable either as
+`pulseroll` (installed console script) or `python -m pulseroll`:
+
+```bash
+# Fast bounded format/chip/header probe across files or directories (-r for recursive)
+pulseroll probe path/to/modules/ -r --json
+
+# Full song summary (format, metadata, chips, subsongs, instruments, load warnings)
+pulseroll info track.fur --json
+
+# Exact per-subsong timing, loop points, reachability, and hidden subsong discovery
+pulseroll timing track.fur --discover --json
+
+# List instruments, wavetables, and samples with usage summary
+pulseroll instruments track.fur --scope reachable --json
+
+# Render pattern/track rows as readable ASCII (full or filtered by order/channel)
+pulseroll tracks track.fur --order 0 --channel 0
+
+# Structural diff between two modules (exit 0 identical, 1 different, 2 error)
+pulseroll diff original.fur edited.fur --json
+```

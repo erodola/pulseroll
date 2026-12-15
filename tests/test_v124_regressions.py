@@ -314,4 +314,4 @@ def test_v124_dense_track_peek_fast() -> None:
     cells[2].note = ""
     cells[2].instrument = None
     assert tr._peek_fast(2) is None
-    assert pr.__version__ == "1.2.4"
+    assert tuple(int(p) for p in pr.__version__.split(".")[:3]) >= (1, 2, 4)
