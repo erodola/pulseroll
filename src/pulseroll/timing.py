@@ -94,7 +94,7 @@ class PlayedRow(NamedTuple):
     jumped: bool
 
 
-#: Literal union of pass-1 playback termination causes reported in :class:`~pulseroll.LoopInfo`.
+#: Literal union of pass-1 playback termination causes reported in :class:`~pulseroll.analysis.LoopInfo`.
 TerminationReason = Literal["backward_jump", "order_wrap", "halt", "order_end", "empty"]
 
 
@@ -142,6 +142,7 @@ def _simulate_with_outcome(
     max_loops: int = 1,
     max_steps: int = 250_000,
     outcome_out: list[_PlaybackOutcome] | None = None,
+    steady_state_loops: bool = False,
 ) -> Iterator[tuple[PlayedRow, int]]:
     """Yield ``(PlayedRow, loop_iteration)`` tuples and record pass-1 :class:`_PlaybackOutcome`.
 
@@ -203,11 +204,37 @@ def _simulate_with_outcome(
 
     loop_start: dict[int, int] = {}
     loop_count: dict[tuple[int, int], int] = {}
-    visited_pass1: dict[tuple[int, int, tuple[tuple[int, int, int], ...]], tuple[float, int]] = {}
+    visited_pass1: dict[
+        tuple[
+            int,
+            int,
+            tuple[tuple[int, int, int], ...],
+            tuple[tuple[int, int], ...],
+            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+        ],
+        tuple[float, int],
+    ] = {}
     visited_orders: set[int] = set()
     loop_iter = 0
-    loop_anchor: tuple[int, int, tuple[tuple[int, int, int], ...]] | None = None
-    visited_loop: set[tuple[int, int, tuple[tuple[int, int, int], ...]]] = set()
+    loop_anchor: (
+        tuple[
+            int,
+            int,
+            tuple[tuple[int, int, int], ...],
+            tuple[tuple[int, int], ...],
+            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+        ]
+        | None
+    ) = None
+    visited_loop: set[
+        tuple[
+            int,
+            int,
+            tuple[tuple[int, int, int], ...],
+            tuple[tuple[int, int], ...],
+            tuple[tuple[int, ...], int, float, tuple[int, int]] | None,
+        ]
+    ] = set()
 
     tick_fn = setup.tick_duration or _default_tick_seconds
     row_fn = setup.row_duration
@@ -258,8 +285,49 @@ def _simulate_with_outcome(
         if row >= n_rows:
             row = 0
 
+        _check_step_limit(visit_idx, step_limit)
+
         loops_key = tuple(sorted((ch, r, cnt) for (ch, r), cnt in loop_count.items() if cnt > 0))
-        state_key = (order_idx, row, loops_key)
+        loop_starts_key = () if rules.reset_loops_on_order_change else tuple(sorted(loop_start.items()))
+        events = setup.row_events(order_idx, row)
+
+        # Apply row timing-state updates before cycle detection so songs that set
+        # initial speed/tempo/groove on row 0 do not double-pass, while mid-loop
+        # speed/tempo/groove changes resolve to the true steady-state loop period.
+        for ev in events:
+            kind = ev.kind
+            if kind is EventKind.SET_SPEED:
+                if ev.arg >= 1:
+                    if ev.arg2 < 0:
+                        active_speeds = (ev.arg,)
+                        groove_step = 0
+                    else:
+                        slot = ev.arg2
+                        if slot >= 256:
+                            raise ValueError(f"TimingEvent SET_SPEED slot {slot} exceeds maximum (255).")
+                        lst = list(active_speeds)
+                        if slot >= len(lst):
+                            lst.extend([lst[-1]] * (slot - len(lst) + 1))
+                        lst[slot] = ev.arg
+                        active_speeds = tuple(lst)
+            elif kind is EventKind.SET_GROOVE:
+                if 0 <= ev.arg < len(setup.grooves) and setup.grooves[ev.arg]:
+                    active_speeds = tuple(max(1, s) for s in setup.grooves[ev.arg])
+                    groove_step = 0
+            elif kind is EventKind.SET_TICK_HZ:
+                if math.isfinite(ev.float_arg) and ev.float_arg > 0.0:
+                    tick_hz = ev.float_arg
+            elif kind is EventKind.SET_VIRTUAL_TEMPO:
+                new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
+                new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
+                virtual_tempo = (new_num, new_den)
+
+        timing_sig = (
+            (active_speeds, groove_step % len(active_speeds), round(tick_hz, 9), virtual_tempo)
+            if steady_state_loops
+            else None
+        )
+        state_key = (order_idx, row, loops_key, loop_starts_key, timing_sig)
         if loop_iter == 0:
             if state_key in visited_pass1:
                 intro_sec, intro_t = visited_pass1[state_key]
@@ -296,10 +364,6 @@ def _simulate_with_outcome(
             else:
                 visited_loop.add(state_key)
 
-        _check_step_limit(visit_idx, step_limit)
-
-        events = setup.row_events(order_idx, row)
-
         jump_target: int | None = None
         break_target: int | None = None
         halt = False
@@ -310,32 +374,7 @@ def _simulate_with_outcome(
 
         for ev in events:
             kind = ev.kind
-            if kind is EventKind.SET_SPEED:
-                if ev.arg >= 1:
-                    if ev.arg2 < 0:
-                        active_speeds = (ev.arg,)
-                        groove_step = 0
-                    else:
-                        slot = ev.arg2
-                        if slot >= 256:
-                            raise ValueError(f"TimingEvent SET_SPEED slot {slot} exceeds maximum (255).")
-                        lst = list(active_speeds)
-                        if slot >= len(lst):
-                            lst.extend([lst[-1]] * (slot - len(lst) + 1))
-                        lst[slot] = ev.arg
-                        active_speeds = tuple(lst)
-            elif kind is EventKind.SET_GROOVE:
-                if 0 <= ev.arg < len(setup.grooves) and setup.grooves[ev.arg]:
-                    active_speeds = tuple(max(1, s) for s in setup.grooves[ev.arg])
-                    groove_step = 0
-            elif kind is EventKind.SET_TICK_HZ:
-                if math.isfinite(ev.float_arg) and ev.float_arg > 0.0:
-                    tick_hz = ev.float_arg
-            elif kind is EventKind.SET_VIRTUAL_TEMPO:
-                new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
-                new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
-                virtual_tempo = (new_num, new_den)
-            elif kind is EventKind.JUMP_ORDER:
+            if kind is EventKind.JUMP_ORDER:
                 jump_target = ev.arg
             elif kind is EventKind.BREAK_ROW:
                 break_target = max(0, ev.arg)
@@ -414,17 +453,26 @@ def _simulate_with_outcome(
             next_row = break_target if break_target is not None else 0
             wrapped = False
             if next_order < 0 or next_order >= n_orders:
-                if rules.stop_at_order_end and next_order >= n_orders:
-                    _finish_non_loop("order_end")
-                    return
-                if rules.jump_out_of_range_restarts:
-                    next_order = restart_order
-                    next_row = break_target if (jump_target is None and break_target is not None) else 0
-                    wrapped = True
+                if jump_target is not None:
+                    if rules.jump_out_of_range_restarts:
+                        next_order = restart_order
+                        next_row = 0
+                        wrapped = True
+                    else:
+                        _finish_non_loop("order_end")
+                        return
                 else:
-                    _finish_non_loop("order_end")
-                    return
-            if (next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
+                    if rules.stop_at_order_end and next_order >= n_orders:
+                        _finish_non_loop("order_end")
+                        return
+                    if rules.jump_out_of_range_restarts:
+                        next_order = restart_order
+                        next_row = break_target if break_target is not None else 0
+                        wrapped = True
+                    else:
+                        _finish_non_loop("order_end")
+                        return
+            if (jump_target is not None or next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()
             order_idx = next_order
@@ -446,6 +494,7 @@ def _simulate_with_outcome(
             order_idx += 1
             row = 0
             jumped = False
+            last_cycle_cause = "order_wrap"
             if rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()

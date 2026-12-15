@@ -142,11 +142,16 @@ class _AHXBaseSong(Song):
             elif code == "E" and fx.param is not None:
                 hi = (fx.param >> 4) & 0x0F
                 lo = fx.param & 0x0F
-                if hi == 0xC:
+                if hi == 0xC and lo > 0:
                     cut = lo
                 elif hi == 0xD:
                     delay = lo
-        return _CellNoteControls(note_delay=delay, note_cut=cut, tone_portamento=tone_porta)
+        return _CellNoteControls(
+            note_delay=delay,
+            note_cut=cut,
+            tone_portamento=tone_porta,
+            delay_defers_cut_release=False,
+        )
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]
@@ -170,6 +175,11 @@ class _AHXBaseSong(Song):
                 pos_jump_hi_state=pos_jump_hi_state,
             )
 
+        # Standard subsong 0 (or any subsong whose restart_order lies within its own range)
+        # wraps to ht_Restart (restart_order) at the end of the position list. Non-zero subsongs
+        # whose restart_order points into an earlier subsong stop cleanly at n_orders instead of
+        # spilling into subsong 0.
+        stop_at_end = sub.start_order > 0 and sub.restart_order < sub.start_order
         return TimingSetup(
             n_orders=sub.n_orders,
             n_rows_for_order=lambda _o: trkl,
@@ -182,7 +192,7 @@ class _AHXBaseSong(Song):
                 reset_loops_on_order_change=True,
                 jump_out_of_range_restarts=True,
                 halt_stops_immediately=True,
-                stop_at_order_end=True,
+                stop_at_order_end=stop_at_end,
             ),
         )
 

@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-15
+
+Audit fixes for `v1.2.0` note-event timeline, steady-state loop simulation, custom format simulators (GoatTracker 2, RAD, A2M, AHX/HVL, VT2 TurboSound), hidden-subsong discovery, and documentation/CI hygiene (`#128`, `#129`, `#130`, `#131`, `#132`, `#133`).
+
+### Added
+- Exposed keyword-only `start_order: int | None = None` across `Song.iter_note_events()`, `Song.iter_playback_rows()`, `Song.get_duration()`, and `get_loop_info()` so hidden subsongs discovered by `discover_subsongs()` can be simulated and timed directly (`#132`).
+- Added `LegatoMode` (`"merge"` | `"split"`), `legato_mode` keyword argument on `Song.iter_note_events()`, `"legato"` in `NoteEndReason`, and `NoteEvent.is_legato` so melody-preserving consumers can emit slurred target pitches while preserving default `"merge"` behavior (`#129`).
+- Added `include_second_chip: bool = True` on `VT2Song.iter_note_events()` to stream TurboSound dual-chip modules cleanly across Chip 1 (channels `0..2`, `"AY-3-8910 #1"`) and Chip 2 (channels `3..5`, `"AY-3-8910 #2"`) (`#132`).
+
+### Fixed
+- **Core timing & loop cycle detection (`#128`)**: Included active timing state (`active_speeds`, `groove_step`, `tick_hz`, `virtual_tempo`, and RAD/A2M speed/tempo) in steady-state cycle detection (evaluated after row timing updates), cleared `loop_start`/`loop_count` on same-order `JUMP_ORDER`, enabled `ht_Restart` wrapping on AHX/HVL subsong 0 and prioritized `jump_out_of_range_restarts` on explicit `JUMP_ORDER`, and fixed stale `termination_reason="backward_jump"` on sequential order closure.
+- **Note timeline & format controls (`#129`)**: Deferred same-row cuts/releases by note delay on row-deferring formats (`delay_defers_cut_release`), suppressed 0-tick phantom notes on same-tick `EC00`/`FC00`/`S00`/`L00`, prevented sticky `legato_on` from leaking across loop boundaries, resolved 4-slot echo-buffer notes (`echo`, `^0`..`^3`) in 0CC/Dn-FamiTracker and BambooTracker, and fixed GT2 `300`, FTM `Qxy`/`Rxy`, Furnace `E7xx`, and AHX/HVL `EC0`.
+- **GoatTracker 2 simulator (`#130`)**: Replaced per-channel pass heuristics with exact multi-channel state-machine cycle detection handling halting+looping channel mixes, asymmetric intros, and coprime LCM loops; enabled 1-/2-channel SFX subtunes with empty channel order lists; honored `subsong.start_order`; and guarded negative `loop_step`.
+- **RAD & A2M simulators (`#131`)**: Guarded negative `order_jumps` targets and `n_rows == 0` in `A2MSong`, removed dead `"order_wrap"` branch in `A2MSong`, added multi-hop jump-chain resolution in `RADSong`, and honored `subsong.start_order` in both formats.
+- **Subsong discovery (`#132`)**: Always unioned sibling declared subsongs sharing an `OrderMatrix` (AHX/HVL) even when `subsong=k` is passed explicitly, stopped hidden-candidate simulation before absorbing already-covered orders, and skipped blank leading separator orders when `include_empty=False`.
+- **Docs, hygiene & CI (`#133`)**: Renamed internal `iter_song_note_events` to `_iter_song_note_events`, fixed all 8 dead Sphinx cross-references and stale export count, documented `subsong=None` and `max_steps` semantics in `docs/timing.md`, and upgraded `.github/workflows/lint.yml` to `mypy --strict tests/typing_smoke.py`.
+
 ## [1.2.0] - 2026-12-15
 
 Full-simulation note-event timeline (`Song.iter_note_events()` / `NoteEvent`) and exact loop-point timing / unreachable-order / hidden-subsong discovery (`get_loop_info()`, `find_unreachable_orders()`, `discover_subsongs()`) across all 10 chip-tracker formats (`#85`, `#92`).

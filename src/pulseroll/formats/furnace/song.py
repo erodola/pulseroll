@@ -198,7 +198,7 @@ class FurnaceSong(Song):
                 delay = val
             elif code == "EC":
                 cut = val
-            elif code == "FC":
+            elif code in ("FC", "E7"):
                 release = val
             elif code == "EA":
                 legato_set = val != 0

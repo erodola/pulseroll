@@ -7,7 +7,7 @@ It models chip-tracker structures natively — per-channel order matrices, lazy 
 - [Usage guide](usage.md): probing, loading, inspection, ASCII dumps, uniform editing, per-format quick reference, lazy PCM, and diffing.
 - [Supported formats](formats.md): format scope, 10-format summary table, and specification notes.
 - [Timing model](timing.md): frame-clock, groove, polyrhythmic tempo, and playback simulation rules.
-- [API reference](api/index.rst): all 171 public exports, format subpackages, and the `v1.x` SemVer stability policy.
+- [API reference](api/index.rst): all public exports, format subpackages, and the `v1.x` SemVer stability policy.
 
 The source code and issue tracker live on [GitHub](https://github.com/erodola/pulseroll), and release history is tracked in the [changelog](https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md).
 

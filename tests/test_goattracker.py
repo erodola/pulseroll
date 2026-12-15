@@ -379,13 +379,17 @@ def test_goattracker_v061_audit_regressions() -> None:
     s_asym.set_effect(0, 0, 2, "F84")
     assert s_asym.get_duration() == pytest.approx(10 / 50.0)
 
-    # 4. Partial empty order list stops immediately (0.0s) and never touches phantom pattern 0
+    # 4. Partial empty order list plays active channels cleanly and never touches phantom pattern 0
     s_emp = GoatTrackerSong(n_rows=4, pal=True)
     s_emp.instruments = [GoatInstrument(name="P0"), GoatInstrument(name="P1")]
     s_emp.set_note(0, 0, 0, "C-4", instrument=0)
     s_emp.set_note(0, 0, 1, "E-4", instrument=1)
     s_emp.set_order_list(0, GoatOrderList(steps=[], loop_step=0))  # ch0 empty -> pattern 0 unreferenced!
-    assert s_emp.get_duration() == 0.0
+    assert s_emp.get_duration() == pytest.approx(24 / 50.0)
+    s_all_emp = GoatTrackerSong(n_rows=4, pal=True)
+    for ch in range(3):
+        s_all_emp.set_order_list(ch, GoatOrderList(steps=[], loop_step=0))
+    assert s_all_emp.get_duration() == 0.0
     assert s_emp.get_used_instruments(scope="order") == [1]
     s_emp.clear_channel_notes(0)  # must NOT wipe pattern 0!
     assert s_emp.get_track(0, 0) is not None and s_emp.get_track(0, 0).peek_cell(0).note == "C-4"  # type: ignore[union-attr]

@@ -28,16 +28,19 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
   - `halt_stops_immediately`: Terminates simulation on a `HALT` event.
   - `stop_at_order_end`: Stops when natural progression or pattern break reaches `n_orders` instead of wrapping to an unvisited `restart_order` (used by AHX and HivelyTracker).
 - **`EventKind`**: `SET_SPEED`, `SET_GROOVE`, `SET_TICK_HZ`, `SET_VIRTUAL_TEMPO`, `JUMP_ORDER`, `BREAK_ROW`, `HALT`, `ROW_DELAY`, `FINE_ROW_DELAY`, `LOOP_START`, and `LOOP_END`.
-- **Cycle termination**: Simulation records `(order_idx, row, active_loop_counters)` and stops cleanly at the first revisit, with a `max_steps` runaway guard (default `250_000`).
+- **Cycle termination**: `simulate()`, `iter_playback_rows()`, and `get_duration()` compute first-pass playback up to the first revisit of `(order_idx, row, active_loop_counters)` (preserving `v1.x` compatibility), while `get_loop_info()` and `iter_note_events()` additionally track steady-state timing state (`active_speeds`, `groove_step`, `tick_hz`, `virtual_tempo`, and RAD/A2M speed/tempo) so `intro_seconds` captures any transient pre-steady-state prefix and `loop_seconds` matches the exact repeating loop period across `max_loops > 1` (with a `max_steps` runaway guard, default `250_000`).
 
 ---
 
 ## Note-Event Timeline (`Song.iter_note_events()`)
 
-`Song.iter_note_events(subsong=None, *, max_loops=1, max_seconds=None, max_steps=250_000)` builds directly on the format's playback simulator and yields frozen `NoteEvent` objects in chronological `(start_seconds, channel)` order:
+`Song.iter_note_events(subsong=None, *, max_loops=1, max_seconds=None, max_steps=250_000, start_order=None, legato_mode="merge")` builds directly on the format's playback simulator and yields frozen `NoteEvent` objects in chronological `(start_seconds, channel)` order:
 
-- Captures `start_seconds`, `duration_seconds` (`end_seconds`), `start_tick`, `duration_ticks`, coordinates `(order_idx, row, channel)`, `chip`, transposed `note` and `midi_note`, resolved `instrument`/`volume` memory, triggering `effects`, `subsong`, `loop_iteration`, and `end_reason` (`"next_note"`, `"key_off"`, `"note_cut"`, `"release"`, `"song_end"`, or `"max_seconds"`).
-- Handles sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `&3x`), delayed releases (`FCxx`, `Lxx`), legato/tone-portamento continuations (`03xx`/`3xx`/`5xx`/`EAxx`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, and GoatTracker 2 sticky per-channel transposes.
+- Captures `start_seconds`, `duration_seconds` (`end_seconds`), `start_tick`, `duration_ticks`, coordinates `(order_idx, row, channel)`, `chip`, transposed `note` and `midi_note`, resolved `instrument`/`volume` memory, triggering `effects`, `subsong`, `loop_iteration`, `is_legato`, and `end_reason` (`"next_note"`, `"legato"`, `"key_off"`, `"note_cut"`, `"release"`, `"song_end"`, or `"max_seconds"`).
+- Handles sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `EDx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `ECx`, `&3x`), delayed releases (`FCxx`, `E7xx`, `Lxx`, `0Sxx`), legato/tone-portamento continuations (`03xx`/`05xx`/`3xx`/`5xx`/`Gxx`/`3xxx`/`EAxx`, including FamiTracker sticky `3xx` and GoatTracker 2 `300`), 4-slot echo-buffer notes (`echo`/`^0..^3`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, and GoatTracker 2 sticky per-channel transposes.
+- `subsong=None` defaults to `song.current_subsong`; pass `start_order` to render any hidden subsong discovered by `discover_subsongs()`.
+- `legato_mode="merge"` (default) keeps legato/tone-portamento continuations merged into the sounding note; `legato_mode="split"` closes the preceding note with `end_reason="legato"` and emits each slurred target pitch with `is_legato=True`.
+- On TurboSound dual-chip `VT2Song` modules, `VT2Song.iter_note_events(include_second_chip=True)` merges Chip 1 (channels `0..2`, `"AY-3-8910 #1"`) and Chip 2 (channels `3..5`, `"AY-3-8910 #2"`) chronologically; pass `include_second_chip=False` for Chip 1 alone.
 - Supports multi-loop rollout (`max_loops > 1`) and exact duration clamping (`max_seconds`), while agreeing with `get_duration()` at `max_loops=1`.
 
 ```python
@@ -59,9 +62,9 @@ assert events[0].end_reason == "key_off"
 
 `pulseroll` provides three analysis helpers built on the exact same timing simulator:
 
-- **`get_loop_info(song, subsong=None)`** returns a `LoopInfo` with `intro_seconds`, `loop_seconds`, `total_seconds` (matching `get_duration()`), `loops`, `loop_target` (`(order_idx, row)` or `None`), `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, or `"empty"`), and tick/order counts.
-- **`find_unreachable_orders(song, subsong=None)`** returns contiguous `UnreachableOrderSpan` entries for playable order indices never visited from declared entry points (excluding RAD/A2M order-jump marker slots).
-- **`discover_subsongs(song, subsong=None, *, include_empty=False)`** traces declared entry points (`is_declared=True`) plus every uncovered hidden unreachable order component (`is_declared=False`) along with its `LoopInfo` and `duration_seconds`.
+- **`get_loop_info(song, subsong=None, *, max_steps=250_000, start_order=None)`** analyzes one subsong (`subsong=None` defaults to `song.current_subsong`) and returns a `LoopInfo` with `intro_seconds`, `loop_seconds`, `total_seconds` (matching `get_duration()`), `loops`, `loop_target` (`(order_idx, row)` or `None`), `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, or `"empty"`), and tick/order counts.
+- **`find_unreachable_orders(song, subsong=None, *, max_steps=250_000)`** scans **all** subsongs when `subsong=None` (or the specified subsong when an integer is given, always unioning sibling declared subsongs on shared `OrderMatrix` formats such as AHX/HVL) and returns contiguous `UnreachableOrderSpan` entries for playable order indices never visited from declared entry points (excluding RAD/A2M order-jump marker slots).
+- **`discover_subsongs(song, subsong=None, *, include_empty=False, max_steps=250_000)`** scans **all** subsongs when `subsong=None` (or the specified subsong when given), tracing declared entry points (`is_declared=True`) plus every uncovered hidden unreachable order component (`is_declared=False`) without absorbing already-covered orders, along with its `LoopInfo` and `duration_seconds`.
 
 ```python
 from pulseroll import FurnaceSong, discover_subsongs, find_unreachable_orders, get_loop_info
@@ -118,7 +121,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - `Bxx`: Position jump to `hundreds * 100 + BCD(xx)`. Backward or self jumps to already-visited orders loop cleanly in `get_loop_info()` and `iter_note_events(max_loops=...)` while stopping pass-1 playback at the cycle revisit.
   - `Dxx`: Pattern break to `BCD(xx)` of the next order (clamped to row 0 if `> track_length`), overriding any earlier `Bxx` on the same row.
   - `Fxx`: Sets row speed (`1..255`). `F00` halts playback immediately (`0` row ticks).
-- **Multi-subsong end**: Reaching `order_idx == n_orders` terminates the active subsong cleanly (`stop_at_order_end=True`) without wrapping into subsong 0.
+- **Restart & multi-subsong end**: Subsong 0 (or any subsong whose `restart_order >= start_order`) wraps to `restart_order` (`ht_Restart`) at the end of the position list; non-zero subsongs whose `restart_order < start_order` terminate cleanly at `n_orders` (`stop_at_order_end=True`) without spilling into subsong 0.
 
 ### DefleMask (`.dmf`)
 

@@ -99,6 +99,7 @@ def _simulate_for_loop_info(
         max_steps=max_steps,
         include_cells=False,
         outcome_out=outcome_out,
+        steady_state_loops=True,
     ):
         if first_order is None:
             first_order = step.row_view.order_idx
@@ -145,23 +146,104 @@ def _order_has_content(song: Song, sub_idx: int, order_idx: int) -> tuple[bool, 
     return has_any, has_note
 
 
+def _simulate_hidden_candidate(
+    song: Song,
+    sub_idx: int,
+    *,
+    start_order: int,
+    covered: set[int],
+    max_steps: int,
+) -> tuple[LoopInfo, int | None]:
+    """Simulate a hidden-subsong candidate, stopping cleanly before absorbing already-covered orders."""
+    outcome_out: list[_PlaybackOutcome] = []
+    first_order: int | None = None
+    kept_orders: set[int] = set()
+    kept_rows = 0
+    kept_ticks = 0
+    last_end_sec = 0.0
+    hit_covered = False
+
+    for step in song._simulate_playback_rows(
+        sub_idx,
+        start_order=start_order,
+        max_loops=1,
+        max_steps=max_steps,
+        include_cells=False,
+        outcome_out=outcome_out,
+        steady_state_loops=True,
+    ):
+        rv = step.row_view
+        if rv.order_idx in covered:
+            hit_covered = True
+            break
+        if first_order is None:
+            first_order = rv.order_idx
+        kept_orders.add(rv.order_idx)
+        kept_rows += 1
+        kept_ticks += rv.ticks
+        last_end_sec = rv.end_sec
+
+    if hit_covered:
+        return (
+            LoopInfo(
+                subsong=sub_idx,
+                loops=False,
+                intro_seconds=last_end_sec,
+                loop_seconds=0.0,
+                total_seconds=last_end_sec,
+                loop_target=None,
+                termination_reason="empty" if kept_rows == 0 else "order_end",
+                visited_rows=kept_rows,
+                visited_orders=tuple(sorted(kept_orders)),
+                intro_ticks=kept_ticks,
+                loop_ticks=0,
+                total_ticks=kept_ticks,
+            ),
+            first_order,
+        )
+
+    if outcome_out:
+        return _outcome_to_loop_info(sub_idx, outcome_out[0]), first_order
+    return (
+        LoopInfo(
+            subsong=sub_idx,
+            loops=False,
+            intro_seconds=0.0,
+            loop_seconds=0.0,
+            total_seconds=0.0,
+            loop_target=None,
+            termination_reason="empty",
+        ),
+        first_order,
+    )
+
+
+def _shared_matrix_peers(song: Song, sub_idx: int) -> list[int]:
+    """Return all declared subsong indices in ``song`` sharing the exact same ``OrderMatrix`` as ``sub_idx``."""
+    target_oid = id(song.subsongs[sub_idx].orders)
+    return [i for i, sub in enumerate(song.subsongs) if id(sub.orders) == target_oid]
+
+
 def get_loop_info(
     song: Song,
     subsong: int | None = None,
     *,
     max_steps: int = 250_000,
+    start_order: int | None = None,
 ) -> LoopInfo:
     """Compute exact intro duration, loop duration, loop target, and termination reason for ``song``.
 
-    :param song: Loaded :class:`~pulseroll.Song` instance (any of the 10 supported formats).
-    :param subsong: 0-based subsong index (defaults to ``song.current_subsong``, i.e. ``0``).
+    :param song: Loaded :class:`~pulseroll.song.Song` instance (any of the 10 supported formats).
+    :param subsong: 0-based subsong index (defaults to ``song.current_subsong``).
     :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
+    :param start_order: Optional 0-based order index overriding ``subsong.start_order``.
     """
     if not isinstance(song, Song):
         raise TypeError(f"Expected Song, got {type(song).__name__}.")
     steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
-    sub_idx, _sub = song._resolve_subsong(subsong)
-    info, _ = _simulate_for_loop_info(song, sub_idx, start_order=None, max_steps=steps_limit)
+    sub_idx, sub = song._resolve_subsong(subsong)
+    start_ord = song._validate_start_order(sub, start_order)
+    info, _ = _simulate_for_loop_info(song, sub_idx, start_order=start_ord, max_steps=steps_limit)
     return info
 
 
@@ -186,11 +268,17 @@ def find_unreachable_orders(
 ) -> list[UnreachableOrderSpan]:
     """Find contiguous spans of order indices never reached by playback from declared entry points.
 
-    When ``subsong`` is ``None``, checks all subsongs in ``song`` (unioning reachability
-    across subsongs that share a single :class:`~pulseroll.OrderMatrix`, such as AHX and
-    HivelyTracker); when an integer is provided, checks only that subsong. Order-list jump
-    markers (such as RAD and A2M ``0x80 | target`` slots) are excluded from unreachable
-    pattern spans.
+    When ``subsong`` is ``None``, checks all subsongs in ``song``; when an integer
+    is provided, checks that subsong's order matrix. On formats where multiple declared
+    subsongs share a single :class:`~pulseroll.types.OrderMatrix` (such as AHX and
+    HivelyTracker), reachability is always unioned across all declared subsongs sharing
+    that matrix so sibling declared subsongs are never falsely flagged as unreachable.
+    Order-list jump markers (such as RAD and A2M ``0x80 | target`` slots) are excluded
+    from unreachable pattern spans.
+
+    :param song: Loaded :class:`~pulseroll.song.Song` instance.
+    :param subsong: Optional 0-based subsong index to restrict scanning; ``None`` scans all subsongs.
+    :param max_steps: Maximum visited rows safety bound per simulation before raising :exc:`RuntimeError`.
     """
     if not isinstance(song, Song):
         raise TypeError(f"Expected Song, got {type(song).__name__}.")
@@ -201,14 +289,16 @@ def find_unreachable_orders(
         sub_indices = [song._resolve_subsong(subsong)[0]]
 
     spans: list[UnreachableOrderSpan] = []
-    for rep_idx, group_indices in _group_subsongs_by_orders(song, sub_indices):
+    for rep_idx, _group_indices in _group_subsongs_by_orders(song, sub_indices):
         sub = song.subsongs[rep_idx]
         n_orders = song._effective_n_orders(sub)
         if n_orders <= 0:
             continue
+        # Always union reachability across every declared subsong sharing this OrderMatrix.
+        peer_indices = _shared_matrix_peers(song, rep_idx)
         reachable: set[int] = set()
         jump_slots: set[int] = set()
-        for s_idx in group_indices:
+        for s_idx in peer_indices:
             info, _ = _simulate_for_loop_info(song, s_idx, start_order=None, max_steps=steps_limit)
             reachable.update(info.visited_orders)
             jump_slots.update(song._order_jump_slots(s_idx))
@@ -257,15 +347,17 @@ def discover_subsongs(
     Traces each declared entry point first (``is_declared=True``), then simulates
     every remaining uncovered playable order index to identify disconnected hidden
     subsongs or alternate tracks (``is_declared=False``) together with their exact
-    :class:`LoopInfo` durations. When ``subsong`` is ``None`` and multiple declared
-    subsongs share one :class:`~pulseroll.OrderMatrix` (e.g. AHX and HivelyTracker),
-    all declared subsongs contribute to the covered set before scanning for hidden
-    components once per unique order matrix.
+    :class:`LoopInfo` durations. Hidden-candidate simulations stop cleanly before
+    absorbing orders already owned by declared or previously discovered subsongs.
+    When multiple declared subsongs share one :class:`~pulseroll.types.OrderMatrix`
+    (e.g. AHX and HivelyTracker), all sibling declared subsongs contribute to the
+    covered set so they are never misclassified as hidden tracks.
 
-    :param song: Loaded :class:`~pulseroll.Song` instance.
+    :param song: Loaded :class:`~pulseroll.song.Song` instance.
     :param subsong: Optional 0-based subsong index to restrict scanning; ``None`` scans all subsongs.
     :param include_empty: When ``False`` (default), skips unreachable components whose newly
-        covered orders contain no non-empty pattern cells at all (e.g. blank trailing padding).
+        covered orders contain no non-empty pattern cells at all (e.g. blank trailing padding
+        or blank separator patterns).
     :param max_steps: Maximum visited rows safety bound per simulation before raising :exc:`RuntimeError`.
     """
     if not isinstance(song, Song):
@@ -283,8 +375,10 @@ def discover_subsongs(
         n_orders = song._effective_n_orders(rep_sub)
         covered: set[int] = set()
         jump_slots: set[int] = set()
+        group_set = set(group_indices)
 
-        for s_idx in group_indices:
+        # Always account for all sibling declared subsongs sharing this OrderMatrix.
+        for s_idx in _shared_matrix_peers(song, rep_idx):
             sub = song.subsongs[s_idx]
             jump_slots.update(song._order_jump_slots(s_idx))
             decl_info, first_ord = _simulate_for_loop_info(song, s_idx, start_order=None, max_steps=steps_limit)
@@ -293,17 +387,18 @@ def discover_subsongs(
                 if first_ord is not None
                 else (sub.start_order if 0 <= sub.start_order < n_orders else 0)
             )
-            decl_has_notes = any(_order_has_content(song, s_idx, o)[1] for o in decl_info.visited_orders)
-            discovered.append(
-                DiscoveredSubsong(
-                    subsong=s_idx,
-                    start_order=decl_start,
-                    orders=decl_info.visited_orders,
-                    is_declared=True,
-                    has_notes=decl_has_notes,
-                    loop_info=decl_info,
+            if s_idx in group_set:
+                decl_has_notes = any(_order_has_content(song, s_idx, o)[1] for o in decl_info.visited_orders)
+                discovered.append(
+                    DiscoveredSubsong(
+                        subsong=s_idx,
+                        start_order=decl_start,
+                        orders=decl_info.visited_orders,
+                        is_declared=True,
+                        has_notes=decl_has_notes,
+                        loop_info=decl_info,
+                    )
                 )
-            )
             if n_orders > 0:
                 covered.add(decl_start)
             covered.update(decl_info.visited_orders)
@@ -311,8 +406,16 @@ def discover_subsongs(
         for candidate in range(n_orders):
             if candidate in covered or candidate in jump_slots:
                 continue
-            cand_info, cand_first = _simulate_for_loop_info(
-                song, rep_idx, start_order=candidate, max_steps=steps_limit
+            if not include_empty_flag and not _order_has_content(song, rep_idx, candidate)[0]:
+                # Skip leading blank separator/padding orders so they do not inflate hidden tracks.
+                covered.add(candidate)
+                continue
+            cand_info, cand_first = _simulate_hidden_candidate(
+                song,
+                rep_idx,
+                start_order=candidate,
+                covered=covered,
+                max_steps=steps_limit,
             )
             new_orders = tuple(o for o in cand_info.visited_orders if o not in covered)
             covered.add(candidate)

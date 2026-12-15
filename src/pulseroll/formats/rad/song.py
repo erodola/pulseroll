@@ -596,6 +596,7 @@ class RADSong(Song):
         max_steps: int = 250_000,
         include_cells: bool = False,
         outcome_out: list[_PlaybackOutcome] | None = None,
+        steady_state_loops: bool = False,
     ) -> Iterator[_SimulatedStep]:
         sub = self.subsongs[subsong_idx]
         n_orders = sub.n_orders
@@ -624,12 +625,13 @@ class RADSong(Song):
 
         hz = self._compute_tick_hz()
         speed = self._speed
-        visited_pass1: dict[tuple[int, int], tuple[float, int]] = {}
+        visited_pass1: dict[tuple[int, int, int | None], tuple[float, int]] = {}
         visited_orders: set[int] = set()
-        visited_loop: set[tuple[int, int]] = set()
-        loop_anchor: tuple[int, int] | None = None
+        visited_loop: set[tuple[int, int, int | None]] = set()
+        loop_anchor: tuple[int, int, int | None] | None = None
         loop_iter = 0
-        order = 0 if start_order is None else (start_order if 0 <= start_order < n_orders else 0)
+        raw_start = sub.start_order if start_order is None else start_order
+        init_ord = raw_start if 0 <= raw_start < n_orders else 0
         row = 0
         time_sec = 0.0
         total_ticks = 0
@@ -655,19 +657,47 @@ class RADSong(Song):
                     )
                 )
 
-        # Resolve an initial order-list jump marker (0x80 | target) before entering the row loop
-        if order in self.order_jumps:
-            target = self.order_jumps[order]
-            if not (0 <= target < n_orders):
-                _finish_non_loop("empty")
-                return
-            order = target
-            if order in self.order_jumps:
-                _finish_non_loop("empty")
-                return
+        def _resolve_order(start_o: int) -> tuple[int | None, bool]:
+            """Resolve multi-hop ``0x80 | target`` order-list jump chains with cycle protection."""
+            cur = start_o
+            seen_jumps: set[int] = set()
+            used_jump = False
+            while True:
+                if cur < 0 or cur >= n_orders:
+                    return None, used_jump
+                if cur not in self.order_jumps:
+                    return cur, used_jump
+                if cur in seen_jumps:
+                    return None, used_jump
+                seen_jumps.add(cur)
+                used_jump = True
+                cur = self.order_jumps[cur]
+
+        first_opt, _ = _resolve_order(init_ord)
+        if first_opt is None:
+            _finish_non_loop("empty")
+            return
+        order = first_opt
 
         while True:
-            state_key = (order, row)
+            _check_step_limit(visit_idx, max_steps)
+
+            line_jump: int | None = None
+            for ch in range(RAD_N_CHANNELS):
+                pat_idx = sub.orders.get(order, ch)
+                tr = sub.get_track(ch, pat_idx)
+                if tr is None or row >= tr.n_rows:
+                    continue
+                for fx in tr.peek_cell(row).effects:
+                    if fx is None or fx.param is None:
+                        continue
+                    code = fx.code.upper()
+                    if code == "F" and 1 <= fx.param <= 99:
+                        speed = fx.param
+                    elif code == "D" and 0 <= fx.param < RAD_PATTERN_ROWS:
+                        line_jump = fx.param
+
+            state_key = (order, row, speed if steady_state_loops else None)
             if loop_iter == 0:
                 if state_key in visited_pass1:
                     intro_sec, intro_t = visited_pass1[state_key]
@@ -704,23 +734,6 @@ class RADSong(Song):
                 else:
                     visited_loop.add(state_key)
 
-            _check_step_limit(visit_idx, max_steps)
-
-            line_jump: int | None = None
-            for ch in range(RAD_N_CHANNELS):
-                pat_idx = sub.orders.get(order, ch)
-                tr = sub.get_track(ch, pat_idx)
-                if tr is None or row >= tr.n_rows:
-                    continue
-                for fx in tr.peek_cell(row).effects:
-                    if fx is None or fx.param is None:
-                        continue
-                    code = fx.code.upper()
-                    if code == "F" and 1 <= fx.param <= 99:
-                        speed = fx.param
-                    elif code == "D" and 0 <= fx.param < RAD_PATTERN_ROWS:
-                        line_jump = fx.param
-
             row_dur = speed / hz
             end_sec = time_sec + row_dur
             yield _SimulatedStep(
@@ -749,17 +762,14 @@ class RADSong(Song):
                 if order >= n_orders:
                     order = 0
                     wrapped = True
-                if order in self.order_jumps:
-                    target = self.order_jumps[order]
-                    if not (0 <= target < n_orders):
-                        _finish_non_loop("order_end")
-                        break
-                    order = target
-                    if order in self.order_jumps:
-                        _finish_non_loop("order_end")
-                        break
+                nxt_opt, used_jump = _resolve_order(order)
+                if nxt_opt is None:
+                    _finish_non_loop("order_end")
+                    break
+                order = nxt_opt
+                if used_jump:
                     last_cycle_cause = "backward_jump"
-                elif wrapped:
+                elif wrapped or line_jump is None:
                     last_cycle_cause = "order_wrap"
 
     def iter_playback_rows(
@@ -768,13 +778,15 @@ class RADSong(Song):
         subsong: int | None = None,
         include_cells: bool = False,
         max_steps: int = 250_000,
+        start_order: int | None = None,
     ) -> Iterator[PlaybackRowView]:
         """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``."""
-        sub_idx, _sub = self._resolve_subsong(subsong)
+        sub_idx, sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
+        start_ord = self._validate_start_order(sub, start_order)
         for step in self._simulate_playback_rows(
             sub_idx,
-            start_order=None,
+            start_order=start_ord,
             max_loops=1,
             max_steps=steps_limit,
             include_cells=want_cells,

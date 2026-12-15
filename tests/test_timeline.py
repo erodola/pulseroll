@@ -9,10 +9,16 @@ import pytest
 from pulseroll import (
     DMF_SYSTEM_NES_VRC7,
     EXP_FDS,
+    EXP_MMC5,
+    EXP_N163,
+    EXP_S5B,
+    EXP_VRC6,
+    EXP_VRC7,
     FTM_INST_HOLD,
     A2MSong,
     AHXSong,
     BambooTrackerSong,
+    Cell,
     DMFSong,
     Effect,
     FTMSong,
@@ -25,7 +31,9 @@ from pulseroll import (
     NoteEvent,
     RADSong,
     Song,
+    Track,
     VT2Song,
+    get_loop_info,
     load_song,
     probe_file,
 )
@@ -295,13 +303,13 @@ def test_iter_note_events_real_fixtures_agreement() -> None:
             continue
         song = load_song(path)
         for s_idx in range(song.n_subsongs):
-            dur = song.get_duration(subsong=s_idx)
+            loop_info = get_loop_info(song, subsong=s_idx)
             events = list(song.iter_note_events(subsong=s_idx))
             prev_start = -1.0
             for ev in events:
                 assert ev.start_seconds >= prev_start - 1e-12
                 assert ev.duration_seconds >= 0.0
-                assert ev.end_seconds <= dur + 1e-9
+                assert ev.end_seconds <= loop_info.total_seconds + 1e-9
                 assert ev.subsong == s_idx
                 prev_start = ev.start_seconds
             checked += 1
@@ -448,3 +456,201 @@ def test_audit_regressions_timeline_all_formats() -> None:
     gt_poly.set_note(0, 0, 1, "E-4", instrument=0)
     poly_iters = {e.loop_iteration for e in gt_poly.iter_note_events(max_loops=3)}
     assert poly_iters == {0, 1, 2}
+
+
+def test_v121_timeline_delay_cut_legato_echo_and_format_controls() -> None:
+    # 1. #129(1a): Suppressed delayed row (ED06 >= speed 6) must NOT fire EC02
+    fur_sup = FurnaceSong(n_rows=4)
+    fur_sup.subsong.speeds = [6]
+    fur_sup.subsong.effect_columns[0] = 2
+    fur_sup.set_note(0, 0, 0, "C-4", instrument=0)
+    fur_sup.set_note(0, 1, 0, "E-4", instrument=0, effect="ED06", column=0)
+    fur_sup.set_effect(0, 1, 0, "EC02", column=1)
+    assert [(e.note, e.start_tick, e.duration_ticks, e.end_reason) for e in fur_sup.iter_note_events()] == [
+        ("C-4", 0, 24, "song_end"),
+    ]
+
+    # 2. #129(1b): FTM staccato G02 + S01 defers S01 to tick 2+1=3 (cuts E-4, NOT prior C-4!)
+    ftm_stac = FTMSong(n_rows=4)
+    ftm_stac.subsong.speeds = [6]
+    ftm_stac.subsong.effect_columns[0] = 2
+    ftm_stac.set_note(0, 0, 0, "C-4", instrument=0)
+    ftm_stac.set_note(0, 1, 0, "E-4", instrument=0, effect="G02", column=0)
+    ftm_stac.set_effect(0, 1, 0, "S01", column=1)
+    assert [(e.note, e.start_tick, e.duration_ticks, e.end_reason) for e in ftm_stac.iter_note_events()] == [
+        ("C-4", 0, 8, "next_note"),
+        ("E-4", 8, 1, "note_cut"),
+    ]
+
+    # 3. #129(1c): Same-tick EC00 / FC00 / S00 / L00 must NOT emit 0-tick phantom notes
+    fur0 = FurnaceSong(n_rows=4)
+    fur0.subsong.speeds = [6]
+    fur0.set_note(0, 0, 0, "C-4", instrument=0, effect="EC00")
+    assert list(fur0.iter_note_events()) == []
+
+    # Same-tick EC00 on row 1 cuts prior C-4 cleanly without emitting a 0-tick E-4
+    fur0b = FurnaceSong(n_rows=4)
+    fur0b.subsong.speeds = [6]
+    fur0b.set_note(0, 0, 0, "C-4", instrument=0)
+    fur0b.set_note(0, 1, 0, "E-4", instrument=0, effect="EC00")
+    assert [(e.note, e.start_tick, e.duration_ticks, e.end_reason) for e in fur0b.iter_note_events()] == [
+        ("C-4", 0, 6, "note_cut"),
+    ]
+
+    # 4. #129(2a): Sticky legato_on must NOT leak across loop boundaries
+    ftm_leak = FTMSong(n_rows=16, speed=6, tempo=150)
+    ftm_leak.set_note(0, 0, 0, "C-4", instrument=0)
+    ftm_leak.set_note(0, 6, 0, "cut")
+    ftm_leak.set_note(0, 12, 0, "A-4")
+    ftm_leak.set_note(0, 14, 0, "B-4", effect="304")  # sticky porta ON right before wrap
+    leak_evs = list(ftm_leak.iter_note_events(max_loops=2))
+    assert any(e.loop_iteration == 1 and e.row == 0 and e.note == "C-4" for e in leak_evs)
+
+    # 5. #129(2b): legato_mode="split" preserves target melody pitches with end_reason="legato" and is_legato=True
+    fur_mel = FurnaceSong(n_rows=4)
+    fur_mel.subsong.speeds = [6]
+    fur_mel.set_note(0, 0, 0, "C-4", instrument=0)
+    fur_mel.set_note(0, 1, 0, "E-4", effect="0304")
+    fur_mel.set_note(0, 2, 0, "G-4", effect="0304")
+    fur_mel.set_note(0, 3, 0, "off")
+    assert [e.note for e in fur_mel.iter_note_events(legato_mode="merge")] == ["C-4"]
+    split_evs = list(fur_mel.iter_note_events(legato_mode="split"))
+    assert [(e.note, e.is_legato, e.end_reason, e.duration_ticks) for e in split_evs] == [
+        ("C-4", False, "legato", 6),
+        ("E-4", True, "legato", 6),
+        ("G-4", True, "key_off", 6),
+    ]
+    with pytest.raises(ValueError, match="legato_mode"):
+        list(fur_mel.iter_note_events(legato_mode="invalid"))  # type: ignore[arg-type]
+
+    # 6. #129(3): Echo-buffer notes on repo fixtures btm_v161_standard.btm and zerocc_echo_s5b.0cc
+    btm_fix = load_song(FIXTURES_DIR / "btm_v161_standard.btm")
+    btm_ch0 = [(e.row, e.note, e.midi_note) for e in btm_fix.iter_note_events() if e.channel == 0]
+    assert btm_ch0 == [(0, "C-4", 60), (8, "C-4", 60), (0, "E-4", 64)]
+
+    occ_fix = load_song(FIXTURES_DIR / "zerocc_echo_s5b.0cc")
+    assert list(occ_fix.iter_note_events()) == []
+
+    # Echo buffer slot ^1 recalls the second-most-recent pitch note
+    ftm_echo = FTMSong(n_rows=4)
+    ftm_echo.set_note(0, 0, 0, "C-4", instrument=0)
+    ftm_echo.set_note(0, 1, 0, "E-4", instrument=0)
+    ftm_echo.set_note(0, 2, 0, "^1")
+    assert [(e.note, e.midi_note) for e in ftm_echo.iter_note_events()] == [
+        ("C-4", 60),
+        ("E-4", 64),
+        ("C-4", 60),
+    ]
+
+    # 7. #129(4): GT2 300 tied note, FTM Qxy/Rxy cancelling sticky 3xx, Furnace E7xx, AHX/HVL EC0 no-op
+    gt300 = GoatTrackerSong(n_rows=4)
+    gt300.set_note(0, 0, 0, "C-4", instrument=0)
+    gt300.set_note(0, 1, 0, "E-4", effect="300")
+    gt300.set_note(0, 2, 0, "G-4", effect="310")
+    assert [e.note for e in gt300.iter_note_events()] == ["C-4"]
+    assert [e.note for e in gt300.iter_note_events(legato_mode="split")] == ["C-4", "E-4", "G-4"]
+
+    ftm_qr = FTMSong(n_rows=6)
+    ftm_qr.set_note(0, 0, 0, "C-4", instrument=0)
+    ftm_qr.set_note(0, 1, 0, "D-4", effect="304")
+    ftm_qr.set_note(0, 2, 0, "E-4", effect="Q12")  # cancels sticky 3xx -> retriggers!
+    ftm_qr.set_note(0, 3, 0, "F-4", effect="304")
+    ftm_qr.set_note(0, 4, 0, "G-4", effect="R12")  # cancels sticky 3xx -> retriggers!
+    assert [e.note for e in ftm_qr.iter_note_events()] == ["C-4", "E-4", "G-4"]
+
+    fur_e7 = FurnaceSong(n_rows=4)
+    fur_e7.subsong.speeds = [6]
+    fur_e7.set_note(0, 0, 0, "C-4", instrument=0, effect="E703")
+    e7_evs = list(fur_e7.iter_note_events())
+    assert len(e7_evs) == 1 and e7_evs[0].duration_ticks == 3 and e7_evs[0].end_reason == "release"
+
+    ahx_ec0 = AHXSong(n_rows=4)
+    ahx_ec0.orders.set(0, 0, 1)
+    ahx_ec0.set_note(0, 0, 0, "C-4", instrument=0, effect="EC0")  # EC0 is a no-op in AHX/HVL!
+    ec0_evs = list(ahx_ec0.iter_note_events())
+    assert len(ec0_evs) == 1 and ec0_evs[0].duration_ticks == 24 and ec0_evs[0].end_reason == "song_end"
+
+    # 8. #132(4): VT2 TurboSound dual-chip merges Chip 1 (ch 0..2) and Chip 2 (ch 3..5)
+    ts = load_song(FIXTURES_DIR / "vt2_turbosound_dual.vt2")
+    assert isinstance(ts, VT2Song) and ts.is_turbosound
+    ts_evs = list(ts.iter_note_events())
+    assert [(e.channel, e.chip, e.note) for e in ts_evs] == [
+        (0, "AY-3-8910 #1", "C-4"),
+        (3, "AY-3-8910 #2", "G-4"),
+    ]
+    ts_ch1_only = list(ts.iter_note_events(include_second_chip=False))
+    assert [(e.channel, e.chip, e.note) for e in ts_ch1_only] == [(0, "AY-3-8910 #1", "C-4")]
+
+    # 9. #133(3): Note-less rows carrying EA01/vol/inst memory, release/macro_release cells,
+    # max_seconds edge paths, isolated DMF/BTM controls, and all FTM expansion chip names
+    fur_mem = FurnaceSong(n_rows=6)
+    fur_mem.subsong.speeds = [6]
+    fur_mem.subsong.tick_hz = 60.0
+    fur_mem.set_cell(0, 0, 0, instrument=3, volume=12, effects=["EA01"])  # note-less state memory
+    fur_mem.set_note(0, 1, 0, "C-4")                                   # inherits inst=3, vol=12
+    fur_mem.set_note(0, 2, 0, "E-4")                                   # continues because EA01 was on row 0
+    fur_mem.set_note(0, 3, 0, "release")
+    fur_mem.set_note(0, 4, 0, "G-4")
+    fur_mem.set_note(0, 5, 0, "macro_release")
+    mem_evs = list(fur_mem.iter_note_events())
+    assert [(e.note, e.instrument, e.volume, e.end_reason) for e in mem_evs] == [
+        ("C-4", 3, 12, "release"),
+        ("G-4", 3, 12, "release"),
+    ]
+
+    # max_seconds hitting row_start >= sec_limit AND suppressing a delayed sub-row note
+    fur_ms = FurnaceSong(n_rows=4)
+    fur_ms.subsong.tick_hz = 60.0
+    fur_ms.subsong.speeds = [6]  # 0.1s per row
+    fur_ms.set_note(0, 0, 0, "C-4", instrument=0)
+    fur_ms.set_note(0, 0, 1, "E-4", instrument=0, effect="ED04")  # starts at 4/60 = 0.0667s
+    fur_ms.set_note(0, 1, 0, "G-4", instrument=0)                 # starts at 0.1s
+    cap_evs = list(fur_ms.iter_note_events(max_seconds=0.05))
+    assert [(e.note, e.end_reason) for e in cap_evs] == [("C-4", "max_seconds")]
+    cap_row1 = list(fur_ms.iter_note_events(max_seconds=0.1))
+    assert [e.note for e in cap_row1] == ["C-4", "E-4"]
+
+    # DMF EDxx/ECxx/03xx & BambooTracker 03xx in isolation
+    dmf_ctl = DMFSong(n_rows=4, tick_time_1=6, tick_time_2=6)
+    dmf_ctl.subsong.effect_columns[0] = 2
+    dmf_ctl.set_note(0, 0, 0, "C-4", instrument=0, effect="ED01", column=0)
+    dmf_ctl.set_effect(0, 0, 0, "EC03", column=1)  # deferred to tick 1+3=4 -> dur 3
+    dmf_ctl.set_note(0, 1, 0, "D-4", instrument=0)
+    dmf_ctl.set_note(0, 2, 0, "E-4", effect="0304")
+    assert [(e.note, e.start_tick, e.duration_ticks, e.end_reason) for e in dmf_ctl.iter_note_events()] == [
+        ("C-4", 1, 3, "note_cut"),
+        ("D-4", 6, 18, "song_end"),
+    ]
+
+    btm_p = BambooTrackerSong(n_rows=4)
+    btm_p.set_note(0, 0, 0, "C-4", instrument=0)
+    btm_p.set_note(0, 1, 0, "E-4", effect="0304")
+    assert [e.note for e in btm_p.iter_note_events()] == ["C-4"]
+
+    # All FTM expansion chip attributions (VRC6, MMC5, N163, VRC7, S5B)
+    for exp_flag, expected_chip in (
+        (EXP_VRC6, "VRC6"),
+        (EXP_MMC5, "MMC5"),
+        (EXP_N163, "N163"),
+        (EXP_VRC7, "VRC7"),
+        (EXP_S5B, "S5B"),
+    ):
+        s_exp = FTMSong(expansion=exp_flag, n163_channels=2 if exp_flag == EXP_N163 else 0, n_rows=4)
+        s_exp.set_note(0, 0, 5, "C-4", instrument=0)
+        evs_exp = list(s_exp.iter_note_events())
+        assert len(evs_exp) == 1 and evs_exp[0].chip == expected_chip
+
+    # GoatTracker halting+looping mix (#130 item 1)
+    gt_mix = GoatTrackerSong()
+    gt_mix.subsongs[0].tracks[0][0] = Track(2)
+    gt_mix.subsongs[0].tracks[0][1] = Track(20)
+    gt_mix.subsongs[0].tracks[0][2] = Track(2)
+    gt_mix.subsongs[0].tracks[0][0].set_cell(0, Cell("C-4", 1))
+    gt_mix.subsongs[0].tracks[0][1].set_cell(0, Cell("G-4", 1))
+    gt_mix.order_lists[0][0].steps, gt_mix.order_lists[0][0].loop_step = [GoatOrderStep(0)], 0
+    gt_mix.order_lists[0][1].steps, gt_mix.order_lists[0][1].loop_step = [GoatOrderStep(1)], 1
+    gt_mix.order_lists[0][2].steps, gt_mix.order_lists[0][2].loop_step = [GoatOrderStep(2)], 1
+    for ml in (1, 2, 3, 5):
+        mix_evs = list(gt_mix.iter_note_events(max_loops=ml))
+        assert sorted({e.loop_iteration for e in mix_evs}) == list(range(ml))
+        assert len(mix_evs) == 11 + ml  # 10 intro C-4 + 1 G-4 + ml steady-state C-4 loops

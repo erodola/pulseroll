@@ -24,7 +24,7 @@ from ._validation import (
     validate_optional_int,
 )
 from .effects import Effect, EffectInfo, parse_effect_text
-from .timeline import NoteEvent, _CellNoteControls, _SimulatedStep, iter_song_note_events
+from .timeline import LegatoMode, NoteEvent, _CellNoteControls, _iter_song_note_events, _SimulatedStep
 from .timing import (
     TimingEvent,
     TimingSetup,
@@ -1074,6 +1074,7 @@ class Song(ABC):
         max_steps: int = 250_000,
         include_cells: bool = False,
         outcome_out: list[_PlaybackOutcome] | None = None,
+        steady_state_loops: bool = False,
     ) -> Iterator[_SimulatedStep]:
         """Internal unified playback simulation hook supporting custom start order, multi-loop, and outcome tracking."""
         sub = self.subsongs[subsong_idx]
@@ -1081,7 +1082,11 @@ class Song(ABC):
         if start_order is not None:
             setup = _dc_replace(setup, start_order=start_order)
         for played, loop_iter in _simulate_with_outcome(
-            setup, max_loops=max_loops, max_steps=max_steps, outcome_out=outcome_out
+            setup,
+            max_loops=max_loops,
+            max_steps=max_steps,
+            outcome_out=outcome_out,
+            steady_state_loops=steady_state_loops,
         ):
             cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if include_cells else ()
             yield _SimulatedStep(
@@ -1099,19 +1104,31 @@ class Song(ABC):
                 loop_iteration=loop_iter,
             )
 
+    def _validate_start_order(self, sub: Subsong, start_order: int | None) -> int | None:
+        start_ord = validate_optional_int(start_order, min_value=0, name="start_order")
+        if start_ord is not None:
+            eff_orders = self._effective_n_orders(sub)
+            if eff_orders > 0 and start_ord >= eff_orders:
+                raise ValueError(f"start_order {start_ord} out of range 0..{eff_orders - 1}.")
+            if eff_orders == 0 and start_ord > 0:
+                raise ValueError(f"start_order {start_ord} out of range for empty order list.")
+        return start_ord
+
     def iter_playback_rows(
         self,
         *,
         subsong: int | None = None,
         include_cells: bool = False,
         max_steps: int = 250_000,
+        start_order: int | None = None,
     ) -> Iterator[PlaybackRowView]:
         """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
-        idx, _sub = self._resolve_subsong(subsong)
+        idx, sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
+        start_ord = self._validate_start_order(sub, start_order)
         for step in self._simulate_playback_rows(
             idx,
-            start_order=None,
+            start_order=start_ord,
             max_loops=1,
             max_steps=steps_limit,
             include_cells=want_cells,
@@ -1125,34 +1142,54 @@ class Song(ABC):
         max_loops: int = 1,
         max_seconds: float | None = None,
         max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
     ) -> Iterator[NoteEvent]:
-        """Simulate full playback and yield :class:`NoteEvent` instances in chronological order.
+        """Simulate full playback and yield :class:`~pulseroll.timeline.NoteEvent` instances in chronological order.
 
         Reuses the format's exact timing simulator (:meth:`iter_playback_rows` /
         :meth:`get_duration`), incorporating grooves, tempo/speed/tick-rate changes,
         order jumps, pattern breaks, pattern loops, note delays, note cuts, delayed
-        releases, channel/order transposes, legato/portamento continuations, and
-        key-off events across all 10 formats.
+        releases, echo-buffer notes, channel/order transposes, legato/portamento
+        continuations, and key-off events across all 10 formats.
 
         :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
-        :param max_loops: Number of loop iterations to simulate (default ``1``, matching
-            :meth:`get_duration`; ignored if the song halts before looping).
+        :param max_loops: Number of steady-state loop iterations to simulate (default ``1``,
+            matching :meth:`get_duration`; ignored if the song halts before looping).
         :param max_seconds: Optional playback horizon in seconds; active notes are
             truncated cleanly at ``max_seconds``.
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
+        :param start_order: Optional 0-based order index overriding ``subsong.start_order``
+            (useful for rendering hidden subsongs returned by :func:`~pulseroll.analysis.discover_subsongs`).
+        :param legato_mode: ``"merge"`` (default) keeps legato/tone-portamento continuations
+            merged into the sounding note; ``"split"`` closes the preceding note with
+            ``end_reason="legato"`` and emits each slurred target pitch with ``is_legato=True``.
         """
-        return iter_song_note_events(
+        return _iter_song_note_events(
             self,
             subsong=subsong,
             max_loops=max_loops,
             max_seconds=max_seconds,
             max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
         )
 
-    def get_duration(self, *, subsong: int | None = None, max_steps: int = 250_000) -> float:
+    def get_duration(
+        self,
+        *,
+        subsong: int | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+    ) -> float:
         """Compute total playback duration of ``subsong`` in seconds up to halt or first loop."""
         end = 0.0
-        for row in self.iter_playback_rows(subsong=subsong, include_cells=False, max_steps=max_steps):
+        for row in self.iter_playback_rows(
+            subsong=subsong,
+            include_cells=False,
+            max_steps=max_steps,
+            start_order=start_order,
+        ):
             end = row.end_sec
         return end
 
