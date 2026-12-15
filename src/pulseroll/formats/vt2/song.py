@@ -8,8 +8,10 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_optional_int
 from ...effects import Effect
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, Subsong, Track
+from ...views import CellView
 from .codec import (
     DEFAULT_VT2_CHIP_FREQ,
     DEFAULT_VT2_INT_FREQ,
@@ -399,6 +401,17 @@ class VT2Song(Song):
         if fx.code == "00" and (fx.param is None or fx.param == 0):
             return None
         return fx
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx, channel
+        return "AY-3-8910"
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        tone_porta = any(
+            fx is not None and fx.code.upper().startswith("3") and fx.param is not None and fx.param > 0
+            for fx in cell.effects
+        )
+        return _CellNoteControls(tone_portamento=tone_porta)
 
     def _timing_setup(self, subsong: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong)

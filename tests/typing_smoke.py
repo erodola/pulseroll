@@ -47,6 +47,7 @@ from pulseroll import (
     DMFSystemInfo,
     DMFWavetable,
     DMF_SYSTEM_GENESIS,
+    DiscoveredSubsong,
     Effect,
     EffectInfo,
     EffectView,
@@ -74,7 +75,10 @@ from pulseroll import (
     HVLSong,
     IBKBank,
     InstrumentProbeResult,
+    LoopInfo,
     LoopRules,
+    NoteEndReason,
+    NoteEvent,
     OrderMatrix,
     PListEntry,
     PlaybackRowView,
@@ -93,10 +97,12 @@ from pulseroll import (
     SongView,
     Subsong,
     SubsongView,
+    TerminationReason,
     TimingEvent,
     TimingSetup,
     Track,
     TruncatedDataError,
+    UnreachableOrderSpan,
     UnsupportedFormatError,
     VT2Ornament,
     VT2Sample,
@@ -105,6 +111,9 @@ from pulseroll import (
     Wavetable,
     detect_instrument_format,
     detect_instrument_format_from_bytes,
+    discover_subsongs,
+    find_unreachable_orders,
+    get_loop_info,
     load_instrument,
     load_instrument_from_bytes,
     probe_instrument,
@@ -258,6 +267,16 @@ def check_core_types() -> None:
     assert_type(btm.export_instrument(0), BTMInstrument)
     _ = (_loaded_patch, _loaded_patch_s)
 
+    # Full-simulation note-event timeline & loop/subsong analysis (v1.2.0)
+    ev_list = assert_type(list(fur.iter_note_events(max_loops=2, max_seconds=1.0)), list[NoteEvent])
+    if ev_list:
+        assert_type(ev_list[0].end_seconds, float)
+    linfo = assert_type(get_loop_info(fur), LoopInfo)
+    assert_type(linfo.intro_seconds, float)
+    assert_type(find_unreachable_orders(fur), list[UnreachableOrderSpan])
+    discovered = assert_type(discover_subsongs(fur), list[DiscoveredSubsong])
+    assert_type(discovered[0].duration_seconds, float)
+
     _ = (
         A2MFMRegEntry,
         A2MFMRegTable,
@@ -284,6 +303,7 @@ def check_core_types() -> None:
         FurnaceSubsong,
         FurnaceWavetable,
         LoopRules,
+        NoteEndReason,
         PlaybackRowView,
         PlayedRow,
         RowView,
@@ -291,6 +311,7 @@ def check_core_types() -> None:
         SongDifference,
         SongView,
         SubsongView,
+        TerminationReason,
         TimingEvent,
         TimingSetup,
         Wavetable,

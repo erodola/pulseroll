@@ -32,6 +32,56 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 
 ---
 
+## Note-Event Timeline (`Song.iter_note_events()`)
+
+`Song.iter_note_events(subsong=None, *, max_loops=1, max_seconds=None, max_steps=250_000)` builds directly on the format's playback simulator and yields frozen `NoteEvent` objects in chronological `(start_seconds, channel)` order:
+
+- Captures `start_seconds`, `duration_seconds` (`end_seconds`), `start_tick`, `duration_ticks`, coordinates `(order_idx, row, channel)`, `chip`, transposed `note` and `midi_note`, resolved `instrument`/`volume` memory, triggering `effects`, `subsong`, `loop_iteration`, and `end_reason` (`"next_note"`, `"key_off"`, `"note_cut"`, `"release"`, `"song_end"`, or `"max_seconds"`).
+- Handles sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `&3x`), delayed releases (`FCxx`, `Lxx`), legato/tone-portamento continuations (`03xx`/`3xx`/`5xx`/`EAxx`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, and GoatTracker 2 sticky per-channel transposes.
+- Supports multi-loop rollout (`max_loops > 1`) and exact duration clamping (`max_seconds`), while agreeing with `get_duration()` at `max_loops=1`.
+
+```python
+from pulseroll import FurnaceSong
+
+song = FurnaceSong(n_rows=8)
+song.set_note(0, 0, 0, "C-4", instrument=0, volume=15)
+song.set_note(0, 4, 0, "off")
+
+events = list(song.iter_note_events(max_loops=1))
+assert len(events) == 1
+assert events[0].note == "C-4" and events[0].midi_note == 60
+assert events[0].end_reason == "key_off"
+```
+
+---
+
+## Exact Loop Timing & Hidden Subsong Discovery
+
+`pulseroll` provides three analysis helpers built on the exact same timing simulator:
+
+- **`get_loop_info(song, subsong=None)`** returns a `LoopInfo` with `intro_seconds`, `loop_seconds`, `total_seconds` (matching `get_duration()`), `loops`, `loop_target` (`(order_idx, row)` or `None`), `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, or `"empty"`), and tick/order counts.
+- **`find_unreachable_orders(song, subsong=None)`** returns contiguous `UnreachableOrderSpan` entries for playable order indices never visited from declared entry points (excluding RAD/A2M order-jump marker slots).
+- **`discover_subsongs(song, subsong=None, *, include_empty=False)`** traces declared entry points (`is_declared=True`) plus every uncovered hidden unreachable order component (`is_declared=False`) along with its `LoopInfo` and `duration_seconds`.
+
+```python
+from pulseroll import FurnaceSong, discover_subsongs, find_unreachable_orders, get_loop_info
+
+song = FurnaceSong(n_rows=8)
+song.subsong.orders.append_order([1] * song.n_channels)
+song.subsong.orders.append_order([2] * song.n_channels)
+song.set_note(0, 0, 0, "C-4", instrument=0)
+song.set_effect(1, 7, 0, "0B01")  # intro on order 0, loop on order 1
+song.set_note(2, 0, 0, "G-4", instrument=0)  # unreachable hidden track on order 2
+
+loop_info = get_loop_info(song)
+assert loop_info.loops and loop_info.loop_target == (1, 0)
+assert find_unreachable_orders(song)[0].orders == (2,)
+discovered = discover_subsongs(song)
+assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (False, 2)]
+```
+
+---
+
 ## Format-Specific Timing Rules
 
 ### Furnace (`.fur`)
@@ -65,7 +115,7 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 - **Clock**: Base tick rate is `50.0 * speed_multiplier` Hz (`speed_multiplier` in `1..4`, giving 50 / 100 / 150 / 200 Hz). Initial speed is 6 ticks per row.
 - **BCD flow control & effects**:
   - `0xx` (`1 <= (xx & 0x0F) <= 9`): Sets the hundreds digit for a subsequent `Bxx` jump (persists across rows in the same order until consumed by `Bxx` or `Dxx`).
-  - `Bxx`: Position jump to `hundreds * 100 + BCD(xx)`. Backward or self jumps (`target <= current_order`) terminate playback cleanly.
+  - `Bxx`: Position jump to `hundreds * 100 + BCD(xx)`. Backward or self jumps to already-visited orders loop cleanly in `get_loop_info()` and `iter_note_events(max_loops=...)` while stopping pass-1 playback at the cycle revisit.
   - `Dxx`: Pattern break to `BCD(xx)` of the next order (clamped to row 0 if `> track_length`), overriding any earlier `Bxx` on the same row.
   - `Fxx`: Sets row speed (`1..255`). `F00` halts playback immediately (`0` row ticks).
 - **Multi-subsong end**: Reaching `order_idx == n_orders` terminates the active subsong cleanly (`stop_at_order_end=True`) without wrapping into subsong 0.

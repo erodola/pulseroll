@@ -88,12 +88,9 @@ def extract_ahx_timing_events(
             pattern_break_triggered = True
             # Later Bxx replaces earlier jump target while preserving any earlier Dyy row target.
             events = [e for e in events if e.kind not in (EventKind.JUMP_ORDER, EventKind.BREAK_ROW)]
-            if target <= current_order:
-                events.append(TimingEvent(EventKind.HALT))
-            else:
-                events.append(TimingEvent(EventKind.JUMP_ORDER, arg=target))
-                if pos_jump_note is not None:
-                    events.append(TimingEvent(EventKind.BREAK_ROW, arg=pos_jump_note))
+            events.append(TimingEvent(EventKind.JUMP_ORDER, arg=target))
+            if pos_jump_note is not None:
+                events.append(TimingEvent(EventKind.BREAK_ROW, arg=pos_jump_note))
         elif code == "D":
             row_target = _bcd(val)
             if row_target > track_length:

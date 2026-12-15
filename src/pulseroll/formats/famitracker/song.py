@@ -9,8 +9,10 @@ from ... import _io
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import RawBlock, Subsong
+from ...views import CellView
 from .blocks import (
     CANONICAL_FTM_VERSION,
     EXP_N163,
@@ -296,6 +298,54 @@ class FTMSong(Song):
         if fx is None:
             raise ValueError("Cannot decode an empty effect.")
         return decode_ftm_effect(fx, speed_split_point=self.speed_split_point, channel_id=channel_id)
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx
+        if 0 <= channel < len(self.channel_ids):
+            cid = self.channel_ids[channel]
+            if cid <= 4:
+                return "2A03"
+            if 5 <= cid <= 7:
+                return "VRC6"
+            if 8 <= cid <= 9:
+                return "MMC5"
+            if cid == 19:
+                return "FDS"
+            if 11 <= cid <= 18:
+                return "N163"
+            if 20 <= cid <= 25:
+                return "VRC7"
+            if 26 <= cid <= 28:
+                return "S5B"
+        return "2A03"
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        delay: int | None = None
+        cut: int | None = None
+        release: int | None = None
+        legato_set: bool | None = None
+        for fx in cell.effects:
+            if fx is None or fx.param is None:
+                continue
+            code = fx.code.upper()
+            if code == "G":
+                delay = fx.param
+            elif code == "S":
+                cut = fx.param
+            elif code == "L":
+                release = fx.param
+            elif code == "3":
+                # FamiTracker 3xx automatic portamento is sticky until 300 / #07 / 1xx / 2xx.
+                legato_set = fx.param > 0
+            elif code in ("#07", "1", "2"):
+                legato_set = False
+        return _CellNoteControls(
+            note_delay=delay,
+            note_cut=cut,
+            note_release=release,
+            legato_set=legato_set,
+            hold_instrument=(cell.instrument == FTM_INST_HOLD),
+        )
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]

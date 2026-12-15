@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
+Full-simulation note-event timeline (`Song.iter_note_events()` / `NoteEvent`) and exact loop-point timing / unreachable-order / hidden-subsong discovery (`get_loop_info()`, `find_unreachable_orders()`, `discover_subsongs()`) across all 10 chip-tracker formats (`#85`, `#92`).
+
+### Added
+- **Full-simulation note-event timeline (`#85`)**:
+  - Added frozen `NoteEvent` dataclass (`start_seconds`, `duration_seconds`, `end_seconds`, `start_tick`, `duration_ticks`, `order_idx`, `row`, `channel`, `note`, `midi_note`, `instrument`, `volume`, `effects`, `chip`, `subsong`, `loop_iteration`, `end_reason`), `NoteEndReason`, and `Song.iter_note_events(subsong=None, *, max_loops=1, max_seconds=None, max_steps=250_000)`.
+  - Streams events in exact chronological `(start_seconds, channel)` order using the same timing engine as `get_duration()`, handling sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `EDx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `ECx`, `&3x`), delayed releases (`FCxx`, `Lxx`, `0Sxx`), legato/tone-portamento continuations (`03xx`/`05xx`/`3xx`/`5xx`/`Gxx`/`EAxx`, including FamiTracker sticky `3xx` and VT2 `3xxx`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, GoatTracker 2 sticky per-channel transposes, multi-loop rollouts, and `max_seconds` truncation across all 10 formats.
+- **Exact loop-point timing & unreachable-pattern / subsong discovery (`#92`)**:
+  - Added `LoopInfo`, `TerminationReason`, and `get_loop_info(song, subsong=None, *, max_steps=250_000)` reporting `intro_seconds`, `loop_seconds`, `total_seconds`, `loops`, `loop_target`, `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, `"empty"`), visited rows/orders, and tick counts across all 10 formats.
+  - Added `UnreachableOrderSpan`, `DiscoveredSubsong`, `find_unreachable_orders(song, subsong=None)`, and `discover_subsongs(song, subsong=None, *, include_empty=False)` to locate unreachable order spans (excluding RAD/A2M jump-marker slots and grouping shared AHX/HVL order matrices) and hidden disconnected subsongs with their exact playback durations.
+
 ## [1.1.0] - 2026-12-15
 
 Standalone chip instrument & patch file I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`) and transparent compressed-container loading (`.gz`, `.bz2`, `.xz`/`.lzma`, single-module `.zip`) (`#84`, `#87`, `#114`, `#115`, `#116`).

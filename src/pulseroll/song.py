@@ -8,6 +8,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import replace as _dc_replace
 from typing import Any, BinaryIO, ClassVar, Literal, TypeVar
 
 from . import _diff, _io
@@ -23,7 +24,14 @@ from ._validation import (
     validate_optional_int,
 )
 from .effects import Effect, EffectInfo, parse_effect_text
-from .timing import TimingEvent, TimingSetup, _validate_playback_options, simulate
+from .timeline import NoteEvent, _CellNoteControls, _SimulatedStep, iter_song_note_events
+from .timing import (
+    TimingEvent,
+    TimingSetup,
+    _PlaybackOutcome,
+    _simulate_with_outcome,
+    _validate_playback_options,
+)
 from .types import _EMPTY_CELL, Cell, OrderMatrix, Subsong, Track
 from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
 
@@ -1042,6 +1050,55 @@ class Song(ABC):
             restart_order=sub.restart_order,
         )
 
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        """Return the sound chip name owning ``channel`` in ``subsong_idx``, or ``None``."""
+        del subsong_idx, channel
+        return self.system or None
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        """Extract format-specific note delay, note cut, release, and legato controls from ``cell``."""
+        del cell
+        return _CellNoteControls()
+
+    def _order_jump_slots(self, subsong_idx: int) -> frozenset[int]:
+        """Return order indices that hold order-list jump markers rather than playable patterns."""
+        del subsong_idx
+        return frozenset()
+
+    def _simulate_playback_rows(
+        self,
+        subsong_idx: int,
+        *,
+        start_order: int | None = None,
+        max_loops: int = 1,
+        max_steps: int = 250_000,
+        include_cells: bool = False,
+        outcome_out: list[_PlaybackOutcome] | None = None,
+    ) -> Iterator[_SimulatedStep]:
+        """Internal unified playback simulation hook supporting custom start order, multi-loop, and outcome tracking."""
+        sub = self.subsongs[subsong_idx]
+        setup = self._timing_setup(subsong_idx)
+        if start_order is not None:
+            setup = _dc_replace(setup, start_order=start_order)
+        for played, loop_iter in _simulate_with_outcome(
+            setup, max_loops=max_loops, max_steps=max_steps, outcome_out=outcome_out
+        ):
+            cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if include_cells else ()
+            yield _SimulatedStep(
+                row_view=PlaybackRowView(
+                    visit_idx=played.visit_idx,
+                    subsong_idx=subsong_idx,
+                    order_idx=played.order_idx,
+                    row=played.row,
+                    start_sec=played.start_sec,
+                    end_sec=played.end_sec,
+                    ticks=played.ticks,
+                    tick_hz=played.tick_hz,
+                    cells=cells,
+                ),
+                loop_iteration=loop_iter,
+            )
+
     def iter_playback_rows(
         self,
         *,
@@ -1050,22 +1107,47 @@ class Song(ABC):
         max_steps: int = 250_000,
     ) -> Iterator[PlaybackRowView]:
         """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
-        idx, sub = self._resolve_subsong(subsong)
+        idx, _sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
-        setup = self._timing_setup(idx)
-        for played in simulate(setup, max_steps=steps_limit):
-            cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if want_cells else ()
-            yield PlaybackRowView(
-                visit_idx=played.visit_idx,
-                subsong_idx=idx,
-                order_idx=played.order_idx,
-                row=played.row,
-                start_sec=played.start_sec,
-                end_sec=played.end_sec,
-                ticks=played.ticks,
-                tick_hz=played.tick_hz,
-                cells=cells,
-            )
+        for step in self._simulate_playback_rows(
+            idx,
+            start_order=None,
+            max_loops=1,
+            max_steps=steps_limit,
+            include_cells=want_cells,
+        ):
+            yield step.row_view
+
+    def iter_note_events(
+        self,
+        subsong: int | None = None,
+        *,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+    ) -> Iterator[NoteEvent]:
+        """Simulate full playback and yield :class:`NoteEvent` instances in chronological order.
+
+        Reuses the format's exact timing simulator (:meth:`iter_playback_rows` /
+        :meth:`get_duration`), incorporating grooves, tempo/speed/tick-rate changes,
+        order jumps, pattern breaks, pattern loops, note delays, note cuts, delayed
+        releases, channel/order transposes, legato/portamento continuations, and
+        key-off events across all 10 formats.
+
+        :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
+        :param max_loops: Number of loop iterations to simulate (default ``1``, matching
+            :meth:`get_duration`; ignored if the song halts before looping).
+        :param max_seconds: Optional playback horizon in seconds; active notes are
+            truncated cleanly at ``max_seconds``.
+        :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
+        """
+        return iter_song_note_events(
+            self,
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+        )
 
     def get_duration(self, *, subsong: int | None = None, max_steps: int = 250_000) -> float:
         """Compute total playback duration of ``subsong`` in seconds up to halt or first loop."""

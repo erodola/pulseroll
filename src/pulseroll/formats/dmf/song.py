@@ -8,8 +8,10 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Subsong
+from ...views import CellView
 from .codec import (
     CANONICAL_DMF_VERSION,
     _compute_dmf_timing,
@@ -205,6 +207,66 @@ class DMFSong(Song):
         if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
             raise ValueError(f"DefleMask effect code must be 2 uppercase hex digits or '..', got {fx.code!r}.")
         return fx
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx
+        sid = self.system_id
+        if sid == 0x02:  # Genesis: FM 1..6, PSG 1..3 + Noise
+            return "SN76489" if channel >= 6 else "YM2612"
+        if sid == 0x42:  # Genesis Ext. Ch3: FM 1..6 (Ch3 split into 4 ops = 9 FM ch), PSG 1..3 + Noise
+            return "SN76489" if channel >= 9 else "YM2612"
+        if sid == 0x03:
+            return "SN76489"
+        if sid == 0x43:  # SMS + OPLL: PSG 1..3 + Noise (0..3), YM2413 FM 1..9 (4..12)
+            return "YM2413" if channel >= 4 else "SN76489"
+        if sid == 0x04:
+            return "Game Boy"
+        if sid == 0x05:
+            return "HuC6280"
+        if sid == 0x06:
+            return "2A03"
+        if sid == 0x46:  # NES + VRC7: 2A03 (0..4), VRC7 FM 1..6 (5..10)
+            return "VRC7" if channel >= 5 else "2A03"
+        if sid == 0x86:  # NES + FDS: 2A03 (0..4), FDS (5)
+            return "FDS" if channel >= 5 else "2A03"
+        if sid in (0x07, 0x47):
+            return "SID"
+        if sid == 0x08:  # Arcade: YM2151 FM 1..8 (0..7), SegaPCM 1..5 (8..12)
+            return "SegaPCM" if channel >= 8 else "YM2151"
+        if sid in (0x09, 0x49):
+            return "YM2610"
+        if sid == 0x0A:  # MSX2: AY-3-8910 PSG 1..3 (0..2), Konami SCC 1..5 (3..7)
+            return "SCC" if channel >= 3 else "AY-3-8910"
+        if sid == 0x01:
+            return "YMU759"
+        return self.system or None
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        delay: int | None = None
+        cut: int | None = None
+        tone_porta = False
+        legato_set: bool | None = None
+        for fx in cell.effects:
+            if fx is None or fx.code == "..":
+                continue
+            code = fx.code.upper()
+            val = 0 if fx.param is None else fx.param
+            if code == "ED":
+                delay = val
+            elif code == "EC":
+                cut = val
+            elif code == "EA":
+                legato_set = val != 0
+            elif code == "03":
+                tone_porta = val > 0
+            elif code == "05":
+                tone_porta = True
+        return _CellNoteControls(
+            note_delay=delay,
+            note_cut=cut,
+            tone_portamento=tone_porta,
+            legato_set=legato_set,
+        )
 
     def _timing_setup(self, subsong: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong)
