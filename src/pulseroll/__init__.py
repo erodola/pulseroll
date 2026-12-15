@@ -9,6 +9,7 @@ from .errors import (
     TruncatedDataError,
     UnsupportedFormatError,
 )
+from .export import DICT_SCHEMA_VERSION, song_to_dict, song_to_json
 from .formats.a2m import (
     A2M_CANONICAL_VERSION,
     A2M_CHANNEL_NAMES,
@@ -158,6 +159,7 @@ from .instruments import (
     probe_instrument_bytes,
 )
 from .loader import load_song, load_song_from_bytes
+from .midi import save_song_midi, song_to_midi
 from .pcm import (
     SampleBuffer,
     Wavetable,
@@ -245,6 +247,7 @@ __all__ = [
     "DEFAULT_GT_PAL_HZ",
     "DEFAULT_VT2_CHIP_FREQ",
     "DEFAULT_VT2_INT_FREQ",
+    "DICT_SCHEMA_VERSION",
     "DMFC64Params",
     "DMFFMOperator",
     "DMFFMParams",
@@ -387,8 +390,12 @@ __all__ = [
     "probe_file",
     "probe_instrument",
     "probe_instrument_bytes",
+    "save_song_midi",
     "simulate",
+    "song_to_dict",
+    "song_to_json",
+    "song_to_midi",
     "split_xy",
 ]
 
-__version__ = "1.2.4"
+__version__ = "1.3.0"

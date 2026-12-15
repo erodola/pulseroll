@@ -1083,6 +1083,15 @@ class Song(ABC):
         del subsong_idx, channel
         return self.system or None
 
+    def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
+        """Normalize a format-native cell volume to MIDI 0..127 (override for attenuation-based channels)."""
+        del subsong_idx, channel
+        if volume <= 0:
+            return 0
+        if volume >= scale:
+            return 127
+        return max(0, min(127, round((volume / scale) * 127.0)))
+
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         """Extract format-specific note delay, note cut, release, and legato controls from ``cell``."""
         del cell
@@ -1666,6 +1675,164 @@ class Song(ABC):
                 padded = [cols[ch].ljust(col_widths[ch]) for ch in range(n_channels)]
                 lines.append(f"{r:02X} | " + " | ".join(padded))
         return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------
+    # Structured export (dict / JSON / Standard MIDI File)
+    # ------------------------------------------------------------------
+
+    def to_dict(
+        self,
+        *,
+        subsong: int | None = None,
+        include_tracks: bool = True,
+        include_empty_cells: bool = False,
+        include_buffers: bool = False,
+        include_timing: bool = False,
+        include_note_events: bool = False,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        legato_mode: LegatoMode = "merge",
+    ) -> dict[str, Any]:
+        """Serialize this song into a schema-versioned, JSON-compatible dictionary.
+
+        Delegates to :func:`~pulseroll.export.song_to_dict`.
+        """
+        from .export import song_to_dict
+
+        return song_to_dict(
+            self,
+            subsong=subsong,
+            include_tracks=include_tracks,
+            include_empty_cells=include_empty_cells,
+            include_buffers=include_buffers,
+            include_timing=include_timing,
+            include_note_events=include_note_events,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            legato_mode=legato_mode,
+        )
+
+    def to_json(
+        self,
+        *,
+        indent: int | str | None = None,
+        sort_keys: bool = False,
+        subsong: int | None = None,
+        include_tracks: bool = True,
+        include_empty_cells: bool = False,
+        include_buffers: bool = False,
+        include_timing: bool = False,
+        include_note_events: bool = False,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        legato_mode: LegatoMode = "merge",
+    ) -> str:
+        """Serialize this song into a deterministic RFC 8259 JSON string.
+
+        Delegates to :func:`~pulseroll.export.song_to_json`.
+        """
+        from .export import song_to_json
+
+        return song_to_json(
+            self,
+            indent=indent,
+            sort_keys=sort_keys,
+            subsong=subsong,
+            include_tracks=include_tracks,
+            include_empty_cells=include_empty_cells,
+            include_buffers=include_buffers,
+            include_timing=include_timing,
+            include_note_events=include_note_events,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            legato_mode=legato_mode,
+        )
+
+    def to_midi(
+        self,
+        *,
+        subsong: int | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+        ticks_per_beat: int = 480,
+        bpm: float = 120.0,
+        velocity: int = 100,
+        include_volume_cc: bool = True,
+        include_program_changes: bool = True,
+        include_pitch_bend: bool = False,
+        include_empty_channels: bool = False,
+    ) -> bytes:
+        """Export this song as a Standard MIDI File (SMF Type 1) byte buffer.
+
+        Delegates to :func:`~pulseroll.midi.song_to_midi`.
+        """
+        from .midi import song_to_midi
+
+        return song_to_midi(
+            self,
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            ticks_per_beat=ticks_per_beat,
+            bpm=bpm,
+            velocity=velocity,
+            include_volume_cc=include_volume_cc,
+            include_program_changes=include_program_changes,
+            include_pitch_bend=include_pitch_bend,
+            include_empty_channels=include_empty_channels,
+        )
+
+    def save_midi(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        subsong: int | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+        ticks_per_beat: int = 480,
+        bpm: float = 120.0,
+        velocity: int = 100,
+        include_volume_cc: bool = True,
+        include_program_changes: bool = True,
+        include_pitch_bend: bool = False,
+        include_empty_channels: bool = False,
+    ) -> None:
+        """Write this song as a Standard MIDI File (SMF Type 1) to ``target``.
+
+        Delegates to :func:`~pulseroll.midi.save_song_midi`.
+        """
+        from .midi import save_song_midi
+
+        save_song_midi(
+            self,
+            target,
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            ticks_per_beat=ticks_per_beat,
+            bpm=bpm,
+            velocity=velocity,
+            include_volume_cc=include_volume_cc,
+            include_program_changes=include_program_changes,
+            include_pitch_bend=include_pitch_bend,
+            include_empty_channels=include_empty_channels,
+        )
 
     # ------------------------------------------------------------------
     # Copy & binary I/O

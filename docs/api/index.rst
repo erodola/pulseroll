@@ -58,6 +58,18 @@ Timing Engine & Analysis
 .. automodule:: pulseroll.analysis
    :members:
 
+Export & Inspection CLI
+-----------------------
+
+.. automodule:: pulseroll.export
+   :members:
+
+.. automodule:: pulseroll.midi
+   :members:
+
+.. automodule:: pulseroll.cli
+   :members:
+
 PCM & Wavetables
 ----------------
 
