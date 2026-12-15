@@ -164,7 +164,13 @@ def test_109_2_furnace_patn_8fx_incremental_budget_aborts_early() -> None:
         pat_blocks.append((0x07, b"PATN" + struct.pack("<I", len(payload)) + payload))
     fur = _build_inf2_container(pat_blocks, n_rows=256, fx_cols=8)
 
+    # Verify fast rejection without tracemalloc overhead
     t0 = time.monotonic()
+    with pytest.raises(FormatError, match="PATN cells exceeds memory budget"):
+        FurnaceSong.from_bytes(fur)
+    assert time.monotonic() - t0 < 5.0
+
+    # Verify bounded peak heap under tracemalloc
     tracemalloc.start()
     try:
         with pytest.raises(FormatError, match="PATN cells exceeds memory budget"):
@@ -172,7 +178,6 @@ def test_109_2_furnace_patn_8fx_incremental_budget_aborts_early() -> None:
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert time.monotonic() - t0 < 5.0
     assert peak < 96 * 1024 * 1024
 
 
