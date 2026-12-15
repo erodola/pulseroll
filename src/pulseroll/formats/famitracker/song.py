@@ -35,6 +35,7 @@ class FTMSong(Song):
     """FamiTracker / 0CC-FamiTracker / Dn-FamiTracker (``.ftm``, ``.0cc``, ``.dnm``) module."""
 
     FORMAT_NAME = "ftm"
+    FILE_EXTENSIONS = (".ftm", ".0cc", ".dnm")
     MAX_EFFECT_COLUMNS = 4
     EFFECT_CODE_WIDTH = 1
     ALLOW_MISSING_EFFECT_PARAM = False

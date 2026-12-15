@@ -61,3 +61,19 @@ Exceptions
 .. automodule:: pulseroll.errors
    :members:
    :show-inheritance:
+
+API Stability & Versioning Policy
+---------------------------------
+
+Starting with ``v1.0.0``, ``pulseroll`` follows Semantic Versioning (``MAJOR.MINOR.PATCH``):
+
+- **Covered by the public API contract**: all symbols listed in ``pulseroll.__all__``,
+  all symbols listed in each ``pulseroll.formats.<format>.__all__``, documented public
+  attributes and methods on :class:`~pulseroll.song.Song` subclasses, dataclasses, views,
+  and the :exc:`~pulseroll.errors.PulserollError` exception hierarchy.
+- **Private / excluded from SemVer**: any ``_``-prefixed module (such as ``_io``,
+  ``_binary``, ``_validation``, ``_diff``), ``_``-prefixed attribute or method, and
+  internal helper signatures.
+- **Deprecations**: deprecated public APIs emit :class:`DeprecationWarning` for at least
+  one minor release before removal in the next major (``v2.0.0``) release.
+

@@ -673,17 +673,19 @@ class _RADOrderMatrix(OrderMatrix):
         *,
         transposes: Sequence[int] | None = None,
     ) -> None:
+        old_len = len(self._rows)
         super().insert_order(order_idx, row, transposes=transposes)
         if self._order_jumps is not None and self._order_jumps:
             updated: dict[int, int] = {}
             for k, t in self._order_jumps.items():
                 nk = k + 1 if k >= order_idx else k
-                nt = t + 1 if t >= order_idx else t
+                nt = min(RAD_MAX_ORDERS - 1, t + 1) if order_idx <= t < old_len else t
                 updated[nk] = nt
             self._order_jumps.clear()
             self._order_jumps.update(updated)
 
     def remove_order(self, order_idx: int) -> None:
+        old_len = len(self._rows)
         super().remove_order(order_idx)
         if self._order_jumps is not None and self._order_jumps:
             new_len = len(self._rows)
@@ -692,16 +694,27 @@ class _RADOrderMatrix(OrderMatrix):
                 if k == order_idx:
                     continue
                 nk = k - 1 if k > order_idx else k
-                if t > order_idx:
+                if t >= old_len:
+                    nt = t
+                elif t > order_idx:
                     nt = t - 1
                 elif t == order_idx:
                     nt = min(t, new_len - 1)
                 else:
                     nt = t
-                if 0 <= nt < new_len:
+                if 0 <= nt < RAD_MAX_ORDERS:
                     updated[nk] = nt
             self._order_jumps.clear()
             self._order_jumps.update(updated)
+
+    def duplicate_order(self, order_idx: int, *, insert_at: int | None = None) -> int:
+        old_len = len(self._rows)
+        src_jump = self._order_jumps.get(order_idx) if self._order_jumps is not None else None
+        dst = super().duplicate_order(order_idx, insert_at=insert_at)
+        if self._order_jumps is not None and src_jump is not None:
+            nt = min(RAD_MAX_ORDERS - 1, src_jump + 1) if dst <= src_jump < old_len else src_jump
+            self._order_jumps[dst] = nt
+        return dst
 
     def copy(self) -> OrderMatrix:
         if not self._rows:

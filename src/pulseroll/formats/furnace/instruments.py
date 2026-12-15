@@ -248,7 +248,7 @@ class FurnaceInstrument:
     nes_dpcm: NESFeature | None = None
     raw_features: list[RawFeatureBlock] = field(default_factory=list)
     legacy_raw: RawBlock | None = None
-    _legacy_snapshot: tuple[str, int] | None = field(default=None, repr=False, compare=False)
+    _legacy_snapshot: tuple[str, int] | None = field(default=None, init=False, repr=False, compare=False)
 
 
 def _decode_furnace_wave(raw: bytes) -> list[int]:
@@ -536,7 +536,10 @@ def _write_fm_feature(fm: FMFeature) -> bytes:
     return w.to_bytes()
 
 
-def _parse_macro_feature(r: BinaryReader) -> list[FurnaceMacro]:
+_MAX_INS2_MACROS_PER_FEATURE = 64
+
+
+def _parse_macro_feature(r: BinaryReader, *, budget: list[int] | None = None) -> list[FurnaceMacro]:
     hdr_len = r.read_u16le()
     if hdr_len < 8:
         raise FormatError(f"Invalid macro header length {hdr_len} (expected >= 8).")
@@ -545,7 +548,16 @@ def _parse_macro_feature(r: BinaryReader) -> list[FurnaceMacro]:
         code = r.read_u8()
         if code == 0xFF:
             break
+        if len(macros) >= _MAX_INS2_MACROS_PER_FEATURE:
+            raise FormatError(
+                f"Furnace INS2 macro count exceeds maximum ({_MAX_INS2_MACROS_PER_FEATURE})."
+            )
         length = r.read_u8()
+        if budget is not None:
+            mcost = 256 + length * 32
+            if mcost > budget[0]:
+                raise FormatError("Cumulative Furnace decoded payload for INS2 macros exceeds memory budget.")
+            budget[0] -= mcost
         loop = r.read_u8()
         release = r.read_u8()
         mode = r.read_u8()
@@ -901,7 +913,7 @@ def parse_ins2_block(r: BinaryReader, *, budget: list[int] | None = None) -> Fur
             raise FormatError(f"Furnace INS2 feature count exceeds maximum ({_MAX_INS2_FEATURES}).")
         feat_len = r.read_u16le()
         if budget is not None:
-            cost = feat_len + 128
+            cost = feat_len + 256
             if cost > budget[0]:
                 raise FormatError("Cumulative Furnace decoded payload for INS2 features exceeds memory budget.")
             budget[0] -= cost
@@ -911,9 +923,9 @@ def parse_ins2_block(r: BinaryReader, *, budget: list[int] | None = None) -> Fur
         elif code == b"FM":
             inst.fm = _parse_fm_feature(fr)
         elif code == b"MA":
-            inst.macros = _parse_macro_feature(fr)
+            inst.macros = _parse_macro_feature(fr, budget=budget)
         elif code in (b"O1", b"O2", b"O3", b"O4"):
-            inst.op_macros[code[1] - ord("1")] = _parse_macro_feature(fr)
+            inst.op_macros[code[1] - ord("1")] = _parse_macro_feature(fr, budget=budget)
         elif code == b"64":
             inst.c64 = _parse_c64_feature(fr)
         elif code == b"GB":
@@ -947,13 +959,14 @@ def parse_legacy_inst_block(r: BinaryReader) -> FurnaceInstrument:
     ins_type = r.read_u8()
     _reserved = r.read_u8()
     name = r.read_cstr()
-    return FurnaceInstrument(
+    inst = FurnaceInstrument(
         name=name,
         type=ins_type,
         format_version=fmt_ver,
         legacy_raw=RawBlock.capture(b"INST", raw_bytes, expected_len=len(raw_bytes)),
-        _legacy_snapshot=(name, ins_type),
     )
+    inst._legacy_snapshot = (name, ins_type)
+    return inst
 
 
 def _has_modern_features(inst: FurnaceInstrument) -> bool:
@@ -978,8 +991,7 @@ def _has_modern_features(inst: FurnaceInstrument) -> bool:
 
 def _patch_legacy_inst_bytes(raw: bytes, name: str, ins_type: int) -> bytes:
     """Update only ``ins_type`` and ``name`` in a legacy ``INST`` payload while preserving synthesis bytes."""
-    if not (0 <= ins_type <= 255):
-        raise FormatError(f"Legacy Furnace INST type must be 0..255, got {ins_type}.")
+    ins_type = validate_format_int(ins_type, min_value=0, max_value=255, name="Legacy Furnace INST type")
     if len(raw) < 5:
         raise FormatError("Truncated legacy Furnace INST payload.")
     nul_pos = raw.find(b"\x00", 4)
@@ -1004,9 +1016,12 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
         and not _has_modern_features(inst)
     ):
         assert inst.legacy_raw.payload is not None
-        if inst._legacy_snapshot is None or (inst.name, inst.type) == inst._legacy_snapshot:
+        legacy_type = validate_format_int(inst.type, min_value=0, max_value=255, name="Legacy Furnace INST type")
+        if not isinstance(inst.name, str):
+            raise FormatError(f"Expected str for legacy Furnace INST name, got {type(inst.name).__name__}.")
+        if inst._legacy_snapshot is None or (inst.name, legacy_type) == inst._legacy_snapshot:
             return b"INST", inst.legacy_raw.payload
-        return b"INST", _patch_legacy_inst_bytes(inst.legacy_raw.payload, inst.name, inst.type)
+        return b"INST", _patch_legacy_inst_bytes(inst.legacy_raw.payload, inst.name, legacy_type)
 
     fmt_ver = validate_format_int(inst.format_version, min_value=0, max_value=0xFFFF, name="FurnaceInstrument.format_version")
     inst_type = validate_format_int(inst.type, min_value=0, max_value=0xFFFF, name="FurnaceInstrument.type")

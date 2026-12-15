@@ -52,6 +52,7 @@ class Song(ABC):
     """
 
     FORMAT_NAME: str = "generic"
+    FILE_EXTENSIONS: tuple[str, ...] = ()
     MAX_EFFECT_COLUMNS: int = 8
     EFFECT_CODE_WIDTH: int = 1
     ALLOW_MISSING_EFFECT_PARAM: bool = False

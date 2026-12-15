@@ -536,7 +536,8 @@ _ZEROCC_INDICATOR_BLOCKS = frozenset({b"GROOVES", b"PARAMS_EXTRA", b"BOOKMARKS",
 
 
 def _check_save_int(val: object, min_v: int, max_v: int, name: str) -> int:
-    return validate_format_int(val, min_value=min_v, max_value=max_v, name=f"FamiTracker {name}")
+    label = name if name.startswith("FamiTracker ") else f"FamiTracker {name}"
+    return validate_format_int(val, min_value=min_v, max_value=max_v, name=label)
 
 
 def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:

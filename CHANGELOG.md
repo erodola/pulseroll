@@ -4,6 +4,28 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-15
+
+Pre-`v1.0.0` public API freeze, cross-format consistency audit, Sphinx leak cleanup, and final `v0.9.8` red-team & I/O memory hardening (`#82`, `#101`, `#109`, `#110`).
+
+### Public API Freeze & Documentation (`#82`, `#101`)
+- **Promoted `RawBlock` to `pulseroll.types` and `pulseroll.__all__`** (171 top-level exports, zero leaks of private `pulseroll._*` modules in signatures or Sphinx HTML output).
+- **Removed `_legacy_snapshot` from `FurnaceInstrument.__init__`** (`init=False`) and added docstrings to all 6 `pulseroll.formats.ahx.codec` public probe/validation functions (`is_valid_ahx`, `is_damaged_ahx`, `is_valid_hvl`, `is_damaged_hvl`, `probe_ahx`, `probe_hvl`) so they render in `api/ahx.html`.
+- **Standardized `FILE_EXTENSIONS: tuple[str, ...]`** on `Song` and all 10 format subclasses (`FurnaceSong`, `FTMSong`, `AHXSong`, `HVLSong`, `DMFSong`, `VT2Song`, `GoatTrackerSong`, `BambooTrackerSong`, `RADSong`, `A2MSong`).
+- **Actionable raw-`bytes` path guard**: passing raw module `bytes` containing NUL bytes to path-based entry points (`load_song`, `probe_file`, `detect_format`) now raises a clear `ValueError` directing callers to `load_song_from_bytes()`, `probe_bytes()`, `detect_format_from_bytes()`, or `io.BytesIO()`.
+- **Documented `v1.x` API Stability & Versioning Policy** in `docs/api/index.rst` and signed off the pre-`v1.0.0` API freeze checklist on `#82`.
+
+### Security & Hardening (`#109`)
+- **Furnace `INS2` `MA` macro amplification & staggered block-overlap bypasses**: capped decoded macros per feature (`_MAX_INS2_MACROS_PER_FEATURE = 64`), charged incremental per-macro budgets (`256 + 32 * length`), bumped per-`INS2`-feature cost to `feat_len + 256`, and added an `O(log N)` `_BlockRangeTracker` rejecting overlapping `[ptr, end)` byte intervals across all Furnace pointer tables (`FLAG`, `SNG2`/`SONG`, `INS2`/`INST`, `WAVE`, `SMP2`/`SMPL`, `PATN`/`PATR`, `CFLG`, `CMNT`, `GROV`, `ADI2`/`ADIR`, and `unknown_elements`).
+- **Furnace `PATN`/`PATR` 8-effect incremental budget**: charged `256 + 128 * n_effects` per non-empty cell directly inside `_decode_patn()` / `_decode_patr()` so over-budget 8-effect patterns abort immediately.
+- **A2M LZH `dist >= 64` CPU cliff**: removed the `period <= 64` restriction on slice replication (`elif take > period:`) in `a2m.compression.decompress_lzh()`.
+
+### Fixed (`#110`)
+- **`_io.peek_progressive()` probing memory regressions**: avoided CPython `FileIO.read(262_144)` pre-allocation on small/medium regular files (`4 KiB < st_size <= 256 KiB`) by reading exact remaining bytes + 1-byte EOF probe (`ftm.probe_path` back to `0.042 ms / 18.9 KiB`), and added `seek(0, os.SEEK_END)` size checking on seekable streams so oversized `BytesIO` inputs return in O(1) RAM.
+- **`_A2MOrderMatrix` & `_RADOrderMatrix` jump-sync edge cases**: preserved out-of-range stop-jumps (`target >= old_len`, up to `127`) in `remove_order()`, prevented `127 -> 128` overflow in `insert_order()`, and cloned jump entries in `duplicate_order()`.
+- **Legacy Furnace `INST` save validation**: validated `inst.type` (`validate_format_int`, rejecting `str`/`bool`) and `inst.name` before the `legacy_raw` snapshot fast path in `serialize_instrument_block()` and `_patch_legacy_inst_bytes()`.
+- **Minor nits**: enforced `DEFAULT_MAX_DECOMPRESSED_BYTES` on uncompressed `.fur` files in both `probe_file()` and `_decompress_container()`, eliminated duplicate `"FamiTracker FamiTracker "` prefixes in `_check_save_int()`, and rejected duplicate `GROOVE  ` sections in BambooTracker `probe_btm()` and `load_btm_into()`.
+
 ## [0.9.8] - 2026-12-14
 
 Red-team resource-amplification hardening, `v0.9.7` probe/load parity polish, 785-module real-world corpus & external oracle verification, and 6-persona adversarial QA release across all 10 supported formats (`#80`, `#81`, `#106`, `#107`).

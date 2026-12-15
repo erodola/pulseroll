@@ -168,7 +168,7 @@ from .probe import (
 )
 from .song import UNSET, Song
 from .timing import EventKind, LoopRules, PlayedRow, TimingEvent, TimingSetup, simulate
-from .types import Cell, OrderMatrix, Subsong, Track
+from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from .views import (
     CellView,
     EffectView,
@@ -309,6 +309,7 @@ __all__ = [
     "RADOPLOperator",
     "RADRiff",
     "RADSong",
+    "RawBlock",
     "RawFeatureBlock",
     "RowView",
     "SNESFeature",
@@ -352,4 +353,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "0.9.8"
+__version__ = "0.9.9"
