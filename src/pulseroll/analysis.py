@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ._validation import validate_bool, validate_int
+from ._validation import ECHO_NOTE_SLOTS, NON_TRIGGER_SPECIAL_NOTES, validate_bool, validate_int
 from .song import Song
-from .timing import TerminationReason, _PlaybackOutcome
+from .timing import TerminationReason, _LoopTracker, _PlaybackOutcome
 
 __all__ = [
     "DiscoveredSubsong",
@@ -17,7 +17,7 @@ __all__ = [
     "get_loop_info",
 ]
 
-_NON_TRIGGER_NOTES = frozenset({"", "off", "cut", "release", "macro_release", "keyon", "echo", "^0", "^1", "^2", "^3"})
+_NON_TRIGGER_NOTES = frozenset({""}) | NON_TRIGGER_SPECIAL_NOTES | frozenset(ECHO_NOTE_SLOTS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,41 +90,35 @@ def _simulate_for_loop_info(
     start_order: int | None,
     max_steps: int,
 ) -> tuple[LoopInfo, int | None]:
-    outcome_out: list[_PlaybackOutcome] = []
-    first_order: int | None = None
-    for step in song._simulate_playback_rows(
+    raw_outcome = song._simulate_outcome(
         sub_idx,
         start_order=start_order,
-        max_loops=1,
         max_steps=max_steps,
-        include_cells=False,
-        outcome_out=outcome_out,
         steady_state_loops=True,
-    ):
-        if first_order is None:
-            first_order = step.row_view.order_idx
-    if outcome_out:
-        combined = song._combine_loop_outcome(sub_idx, outcome_out[0], start_order=start_order, max_steps=max_steps)
-        return _outcome_to_loop_info(sub_idx, combined), first_order
-    return (
-        LoopInfo(
-            subsong=sub_idx,
-            loops=False,
-            intro_seconds=0.0,
-            loop_seconds=0.0,
-            total_seconds=0.0,
-            loop_target=None,
-            termination_reason="empty",
-        ),
-        first_order,
     )
+    combined = song._combine_loop_outcome(
+        sub_idx,
+        raw_outcome,
+        start_order=start_order,
+        max_steps=max_steps,
+    )
+    return _outcome_to_loop_info(sub_idx, combined), raw_outcome.first_order
 
 
-def _order_has_content(song: Song, sub_idx: int, order_idx: int) -> tuple[bool, bool]:
+def _order_has_content(
+    song: Song,
+    sub_idx: int,
+    order_idx: int,
+    cache: dict[tuple[int, int], tuple[bool, bool]] | None = None,
+) -> tuple[bool, bool]:
     """Return ``(has_any_cell, has_note_trigger)`` for ``order_idx`` without materializing empty cells."""
+    if cache is not None:
+        key = (sub_idx, order_idx)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
     sub = song.subsongs[sub_idx]
     has_any = False
-    has_note = False
     for ch in range(sub.n_channels):
         tid = song._channel_order_track(sub, order_idx, ch)
         if tid is None:
@@ -132,19 +126,16 @@ def _order_has_content(song: Song, sub_idx: int, order_idx: int) -> tuple[bool, 
         tr = sub.get_track(ch, tid)
         if tr is None:
             continue
-        if tr._cells is not None:
-            for cell in tr._cells:
-                if not cell.is_empty():
-                    has_any = True
-                    if cell.note not in _NON_TRIGGER_NOTES:
-                        return True, True
-        elif tr._sparse is not None:
-            for cell in tr._sparse.values():
-                if not cell.is_empty():
-                    has_any = True
-                    if cell.note not in _NON_TRIGGER_NOTES:
-                        return True, True
-    return has_any, has_note
+        for _, cell in tr.iter_nonempty():
+            has_any = True
+            if cell.note not in _NON_TRIGGER_NOTES:
+                if cache is not None:
+                    cache[(sub_idx, order_idx)] = (True, True)
+                return True, True
+    res = (has_any, False)
+    if cache is not None:
+        cache[(sub_idx, order_idx)] = res
+    return res
 
 
 def _simulate_hidden_candidate(
@@ -156,7 +147,7 @@ def _simulate_hidden_candidate(
     max_steps: int,
 ) -> tuple[LoopInfo, int | None]:
     """Simulate a hidden-subsong candidate, stopping cleanly before absorbing already-covered orders."""
-    outcome_out: list[_PlaybackOutcome] = []
+    tracker = _LoopTracker(max_loops=1)
     first_order: int | None = None
     kept_orders: set[int] = set()
     kept_rows = 0
@@ -170,8 +161,8 @@ def _simulate_hidden_candidate(
         max_loops=1,
         max_steps=max_steps,
         include_cells=False,
-        outcome_out=outcome_out,
         steady_state_loops=True,
+        tracker=tracker,
     ):
         rv = step.row_view
         if rv.order_idx in covered:
@@ -179,7 +170,12 @@ def _simulate_hidden_candidate(
             break
         if first_order is None:
             first_order = rv.order_idx
-        kept_orders.add(rv.order_idx)
+        if step.step_orders:
+            for so in step.step_orders:
+                if so not in covered:
+                    kept_orders.add(so)
+        else:
+            kept_orders.add(rv.order_idx)
         kept_rows += 1
         kept_ticks += rv.ticks
         last_end_sec = rv.end_sec
@@ -203,8 +199,13 @@ def _simulate_hidden_candidate(
             first_order,
         )
 
-    if outcome_out:
-        combined = song._combine_loop_outcome(sub_idx, outcome_out[0], start_order=start_order, max_steps=max_steps)
+    if tracker.outcome is not None:
+        combined = song._combine_loop_outcome(
+            sub_idx,
+            tracker.outcome,
+            start_order=start_order,
+            max_steps=max_steps,
+        )
         return _outcome_to_loop_info(sub_idx, combined), first_order
     return (
         LoopInfo(
@@ -220,10 +221,17 @@ def _simulate_hidden_candidate(
     )
 
 
-def _shared_matrix_peers(song: Song, sub_idx: int) -> list[int]:
-    """Return all declared subsong indices in ``song`` sharing the exact same ``OrderMatrix`` as ``sub_idx``."""
-    target_oid = id(song.subsongs[sub_idx].orders)
-    return [i for i, sub in enumerate(song.subsongs) if id(sub.orders) == target_oid]
+def _build_shared_matrix_peer_map(song: Song) -> dict[int, list[int]]:
+    """Map ``id(subsong.orders) -> list[subsong_idx]`` once in O(M) time."""
+    peers: dict[int, list[int]] = {}
+    for i, sub in enumerate(song.subsongs):
+        oid = id(sub.orders)
+        bucket = peers.get(oid)
+        if bucket is None:
+            peers[oid] = [i]
+        else:
+            bucket.append(i)
+    return peers
 
 
 def get_loop_info(
@@ -290,6 +298,8 @@ def find_unreachable_orders(
     else:
         sub_indices = [song._resolve_subsong(subsong)[0]]
 
+    peer_map = _build_shared_matrix_peer_map(song)
+    content_cache: dict[tuple[int, int], tuple[bool, bool]] = {}
     spans: list[UnreachableOrderSpan] = []
     for rep_idx, _group_indices in _group_subsongs_by_orders(song, sub_indices):
         sub = song.subsongs[rep_idx]
@@ -297,7 +307,7 @@ def find_unreachable_orders(
         if n_orders <= 0:
             continue
         # Always union reachability across every declared subsong sharing this OrderMatrix.
-        peer_indices = _shared_matrix_peers(song, rep_idx)
+        peer_indices = peer_map[id(sub.orders)]
         reachable: set[int] = set()
         jump_slots: set[int] = set()
         for s_idx in peer_indices:
@@ -313,7 +323,7 @@ def find_unreachable_orders(
             if o == run[-1] + 1:
                 run.append(o)
             else:
-                has_notes = any(_order_has_content(song, rep_idx, idx)[1] for idx in run)
+                has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
                 spans.append(
                     UnreachableOrderSpan(
                         subsong=rep_idx,
@@ -324,7 +334,7 @@ def find_unreachable_orders(
                     )
                 )
                 run = [o]
-        has_notes = any(_order_has_content(song, rep_idx, idx)[1] for idx in run)
+        has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
         spans.append(
             UnreachableOrderSpan(
                 subsong=rep_idx,
@@ -371,6 +381,8 @@ def discover_subsongs(
     else:
         sub_indices = [song._resolve_subsong(subsong)[0]]
 
+    peer_map = _build_shared_matrix_peer_map(song)
+    content_cache: dict[tuple[int, int], tuple[bool, bool]] = {}
     discovered: list[DiscoveredSubsong] = []
     for rep_idx, group_indices in _group_subsongs_by_orders(song, sub_indices):
         rep_sub = song.subsongs[rep_idx]
@@ -380,7 +392,7 @@ def discover_subsongs(
         group_set = set(group_indices)
 
         # Always account for all sibling declared subsongs sharing this OrderMatrix.
-        for s_idx in _shared_matrix_peers(song, rep_idx):
+        for s_idx in peer_map[id(rep_sub.orders)]:
             sub = song.subsongs[s_idx]
             jump_slots.update(song._order_jump_slots(s_idx))
             decl_info, first_ord = _simulate_for_loop_info(song, s_idx, start_order=None, max_steps=steps_limit)
@@ -390,7 +402,10 @@ def discover_subsongs(
                 else (sub.start_order if 0 <= sub.start_order < n_orders else 0)
             )
             if s_idx in group_set:
-                decl_has_notes = any(_order_has_content(song, s_idx, o)[1] for o in decl_info.visited_orders)
+                decl_has_notes = (
+                    any(_order_has_content(song, s_idx, o, content_cache)[1] for o in decl_info.visited_orders)
+                    or song._extra_subsong_has_notes(s_idx, start_order=None)
+                )
                 discovered.append(
                     DiscoveredSubsong(
                         subsong=s_idx,
@@ -408,7 +423,7 @@ def discover_subsongs(
         for candidate in range(n_orders):
             if candidate in covered or candidate in jump_slots:
                 continue
-            if not include_empty_flag and not _order_has_content(song, rep_idx, candidate)[0]:
+            if not include_empty_flag and not _order_has_content(song, rep_idx, candidate, content_cache)[0]:
                 # Skip leading blank separator/padding orders without marking them covered,
                 # so a later hidden subsong jumping back into a blank rest bar is not truncated.
                 continue
@@ -426,11 +441,11 @@ def discover_subsongs(
             if not cand_info.visited_orders:
                 continue
 
-            new_has_any = any(_order_has_content(song, rep_idx, o)[0] for o in new_orders)
+            new_has_any = any(_order_has_content(song, rep_idx, o, content_cache)[0] for o in new_orders)
             if not include_empty_flag and not new_has_any:
                 continue
 
-            has_notes = any(_order_has_content(song, rep_idx, o)[1] for o in cand_info.visited_orders)
+            has_notes = any(_order_has_content(song, rep_idx, o, content_cache)[1] for o in cand_info.visited_orders)
             discovered.append(
                 DiscoveredSubsong(
                     subsong=rep_idx,

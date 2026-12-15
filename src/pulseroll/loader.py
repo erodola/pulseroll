@@ -29,7 +29,7 @@ def load_song(
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
     _probe._ensure_builtins_registered()
-    name = _probe._detection_name(source, filename)
+    name = _io.detection_name(source, filename)
     label = name or "<stream>"
 
     data, unwrapped = _containers.read_unwrapped_source(
@@ -41,7 +41,7 @@ def load_song(
     )
     inner_name = (unwrapped.inner_filename or name) if unwrapped is not None else name
 
-    detected = _probe._detect_format_from_data(inner_name, data, _allow_container=False)
+    detected = _probe._detect_format_for_load(inner_name, data)
     if detected is None:
         raise FormatError(f"Unrecognized chip-tracker module format: {label!r}.")
 

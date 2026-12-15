@@ -11,7 +11,7 @@ from ...effects import Effect
 from ...song import Song
 from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import RawBlock
+from ...types import Cell, RawBlock
 from ...views import CellView
 from .blocks import (
     CANONICAL_FUR_VERSION,
@@ -183,7 +183,7 @@ class FurnaceSong(Song):
             offset += chip.channels
         return self.system or None
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         release: int | None = None
@@ -257,6 +257,7 @@ class FurnaceSong(Song):
             start_order=sub.start_order,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
+            state_key=lambda: (state["speed_count"], state["seen_09"]),
         )
 
     def export_instrument(self, index: int) -> FurnaceInstrument:

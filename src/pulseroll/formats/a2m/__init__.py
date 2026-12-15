@@ -94,5 +94,6 @@ def register() -> None:
             check_damaged=is_damaged_a2m,
             probe=probe_a2m,
             factory=A2MSong,
+            binary_prefixes=(b"_A2module_",),
         )
     )

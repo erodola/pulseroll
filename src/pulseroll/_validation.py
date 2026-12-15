@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import sys
@@ -17,7 +18,13 @@ __all__: list[str] = []
 
 NOTE_NAMES: tuple[str, ...] = ("C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-")
 _NOTE_TO_SEMITONE: dict[str, int] = {name: idx for idx, name in enumerate(NOTE_NAMES)}
-SPECIAL_NOTES: frozenset[str] = frozenset({"off", "cut", "release", "macro_release"})
+KEY_OFF_NOTES: frozenset[str] = frozenset({"off"})
+NOTE_CUT_NOTES: frozenset[str] = frozenset({"cut"})
+RELEASE_NOTES: frozenset[str] = frozenset({"release", "macro_release"})
+SUSTAIN_ONLY_NOTES: frozenset[str] = frozenset({"keyon"})
+SPECIAL_NOTES: frozenset[str] = KEY_OFF_NOTES | NOTE_CUT_NOTES | RELEASE_NOTES
+NON_TRIGGER_SPECIAL_NOTES: frozenset[str] = SPECIAL_NOTES | SUSTAIN_ONLY_NOTES
+ECHO_NOTE_SLOTS: dict[str, int] = {"echo": 0, "^0": 0, "^1": 1, "^2": 2, "^3": 3}
 HEX_DIGITS_UPPER: frozenset[str] = frozenset("0123456789ABCDEF")
 I32_MIN: int = -(1 << 31)
 I32_MAX: int = (1 << 31) - 1
@@ -185,12 +192,9 @@ def encode_text_once(
     return raw
 
 
-def parse_note(note: str) -> tuple[int, int] | None:
-    """Parse a pitch note string like ``'C-4'``, ``'F#3'``, or ``'C--1'`` into ``(semitone, octave)``.
-
-    Returns ``None`` if ``note`` is not a standard pitch note.
-    """
-    if not isinstance(note, str) or len(note) < 3:
+@functools.lru_cache(maxsize=512)
+def _parse_note_str(note: str) -> tuple[int, int] | None:
+    if len(note) < 3:
         return None
     semitone = _NOTE_TO_SEMITONE.get(note[:2].upper())
     if semitone is None:
@@ -208,6 +212,22 @@ def parse_note(note: str) -> tuple[int, int] | None:
             return None
         octave = int(octave_str)
     return semitone, octave
+
+
+def parse_note(note: str) -> tuple[int, int] | None:
+    """Parse a pitch note string like ``'C-4'``, ``'F#3'``, or ``'C--1'`` into ``(semitone, octave)``.
+
+    Returns ``None`` if ``note`` is not a standard pitch note.
+    """
+    if not isinstance(note, str):
+        return None
+    return _parse_note_str(note)
+
+
+@functools.lru_cache(maxsize=512)
+def _semitone_to_note_int(idx: int) -> str:
+    octave, semitone = divmod(idx, 12)
+    return f"{NOTE_NAMES[semitone]}{octave}"
 
 
 def format_note(semitone: int, octave: int) -> str:
@@ -229,8 +249,7 @@ def note_to_semitone(note: str) -> int:
 def semitone_to_note(semitone_index: int) -> str:
     """Convert an absolute semitone index (where ``C-0 == 0``) to canonical note text."""
     idx = validate_int(semitone_index, name="semitone_index")
-    octave, semitone = divmod(idx, 12)
-    return f"{NOTE_NAMES[semitone]}{octave}"
+    return _semitone_to_note_int(idx)
 
 
 def validate_note(

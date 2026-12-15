@@ -108,5 +108,6 @@ def register() -> None:
             check_damaged=is_damaged_rad,
             probe=probe_rad,
             factory=RADSong,
+            binary_prefixes=(b"RAD by REALiTY!!",),
         )
     )

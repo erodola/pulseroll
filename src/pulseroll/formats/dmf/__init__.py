@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ...probe import _FormatSpec, _register_format
+from ...probe import _FormatSpec, _is_zlib_header, _register_format
 from .codec import (
     CANONICAL_DMF_VERSION,
     DMF_MAGIC,
@@ -111,5 +111,8 @@ def register() -> None:
             probe=probe_dmf,
             factory=DMFSong,
             header_bounded=True,
+            binary_prefixes=(b".DelekDefleMask.",),
+            needs_extended_head=True,
+            might_match_head=_is_zlib_header,
         )
     )

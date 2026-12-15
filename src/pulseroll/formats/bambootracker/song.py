@@ -10,7 +10,7 @@ from ...effects import Effect
 from ...song import Song
 from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import OrderMatrix
+from ...types import Cell, OrderMatrix
 from ...views import CellView
 from .codec import load_btm_into, serialize_btm
 from .effects import BTM_GLOBAL_EFFECTS, _btm_tempo_tick_hz, decode_btm_effect, extract_btm_timing_events
@@ -255,7 +255,7 @@ class BambooTrackerSong(Song):
         del subsong_idx, channel
         return "YM2608"
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         release: int | None = None

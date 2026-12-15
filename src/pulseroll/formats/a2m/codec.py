@@ -783,20 +783,151 @@ def is_damaged_a2m(data: bytes) -> bool:
     return data.startswith(A2M_MAGIC)
 
 
+_ZERO_14 = bytes(14)
+_ZERO_13 = bytes(13)
+_ZERO_11 = bytes(11)
+_ZERO_DIS_COLS = bytes(A2M_DIS_FMREG_COLS)
+
+
+def _probe_a2m_songdata(ffver: int, unpacked: bytes) -> dict[str, object]:
+    """Validate A2M songdata bounds and extract probe metadata without constructing dataclasses."""
+    if ffver <= 8:
+        min_old = 11_716 if ffver <= 4 else _OLD_SONGDATA_SIZE
+        if len(unpacked) < min_old:
+            raise TruncatedDataError(
+                f"A2M v{ffver} songdata block is truncated: got {len(unpacked)} bytes, expected at least {min_old}."
+            )
+        title = _read_pascal_str(unpacked, 0, 42)
+        author = _read_pascal_str(unpacked, 43, 42)
+
+        n_instruments = 0
+        for i in range(249, -1, -1):
+            ioff = 8336 + i * 13
+            has_body = (
+                (unpacked[ioff : ioff + 11] != _ZERO_11 or unpacked[ioff + 12] != 0)
+                if ffver <= 4
+                else (unpacked[ioff : ioff + 13] != _ZERO_13)
+            )
+            if has_body or _read_pascal_str(unpacked, 86 + i * 33, 32) != "":
+                n_instruments = i + 1
+                break
+
+        tempo = unpacked[11714] or 50
+        speed = unpacked[11715] or 6
+        n_channels = 9 if ffver <= 4 else 18
+        return {
+            "title": title,
+            "author": author,
+            "n_instruments": n_instruments,
+            "tempo": tempo,
+            "speed": speed,
+            "patt_len": 64,
+            "n_channels": n_channels,
+            "flag_4op": 0,
+        }
+
+    min_sizes = {
+        9: _NEW_SONGDATA_V9_SIZE,
+        10: _NEW_SONGDATA_V10_SIZE,
+        11: _NEW_SONGDATA_V11_SIZE,
+        12: _NEW_SONGDATA_V12_SIZE,
+        13: _NEW_SONGDATA_V12_SIZE,
+        14: _NEW_SONGDATA_V14_SIZE,
+    }
+    min_expected = min_sizes[ffver]
+    if len(unpacked) < min_expected:
+        raise TruncatedDataError(
+            f"Decompressed A2M v{ffver} songdata ({len(unpacked)} bytes) is shorter than minimum {min_expected} bytes."
+        )
+
+    title = _read_pascal_str(unpacked, 0, 42)
+    author = _read_pascal_str(unpacked, 43, 42)
+    tempo = unpacked[1124509] or 50
+    speed = unpacked[1124510] or 6
+    patt_len = struct.unpack_from("<H", unpacked, 1124512)[0]
+    if not (1 <= patt_len <= A2M_MAX_ROWS):
+        raise FormatError(f"Invalid A2M pattern length {patt_len} (expected 1..{A2M_MAX_ROWS}).")
+    nm_tracks = unpacked[1124514]
+    if not (1 <= nm_tracks <= A2M_MAX_CHANNELS):
+        raise FormatError(f"Invalid A2M channel count {nm_tracks} (expected 1..{A2M_MAX_CHANNELS}).")
+    flag_4op = unpacked[1124517] if ffver >= 10 else 0
+
+    min_keep_insts = 0
+    if ffver >= 12:
+        n_4op = min(unpacked[1137182], _INS_4OP_FLAGS_SIZE - 1, 128)
+        for k in range(n_4op):
+            idx1 = unpacked[1137183 + k]
+            if 1 <= idx1 <= A2M_MAX_INSTRUMENTS - 1:
+                min_keep_insts = max(min_keep_insts, idx1 + 1)
+
+    n_instruments = min_keep_insts
+    for i in range(A2M_MAX_INSTRUMENTS - 1, min_keep_insts - 1, -1):
+        ioff = 11051 + i * 14
+        moff = 14621 + i * _FMREG_TABLE_SIZE
+        nonempty = (
+            unpacked[ioff : ioff + 14] != _ZERO_14
+            or unpacked[moff : moff + _FMREG_TABLE_SIZE] != _ZERO_FMREG_TABLE
+            or _read_pascal_str(unpacked, 86 + i * 43, 42) != ""
+        )
+        if not nonempty and ffver >= 11:
+            doff = 1130042 + i * A2M_DIS_FMREG_COLS
+            nonempty = unpacked[doff : doff + A2M_DIS_FMREG_COLS] != _ZERO_DIS_COLS
+        if nonempty:
+            n_instruments = i + 1
+            break
+
+    return {
+        "title": title,
+        "author": author,
+        "n_instruments": n_instruments,
+        "tempo": tempo,
+        "speed": speed,
+        "patt_len": patt_len,
+        "n_channels": nm_tracks,
+        "flag_4op": flag_4op,
+    }
+
+
+def _validate_block_header(ffver: int, block: bytes, max_output: int) -> None:
+    """Fast O(1) structural header check for compressed A2M pattern blocks during probing."""
+    if ffver in (12, 13, 14):
+        if len(block) < 5:
+            raise TruncatedDataError("Truncated LZH header in A2M module.")
+        size_unpacked = struct.unpack_from("<I", block, 1)[0]
+        if size_unpacked > max_output:
+            raise FormatError(
+                f"LZH declared unpacked size ({size_unpacked} bytes) exceeds limit ({max_output} bytes)."
+            )
+        if size_unpacked > 0 and len(block) <= 5:
+            raise TruncatedDataError("Unexpected end of LZH compressed bitstream.")
+    elif ffver in (1, 5):
+        if len(block) < 2 or len(block) % 2 != 0:
+            raise TruncatedDataError("Truncated Sixpack block in A2M module.")
+    elif ffver in (2, 6):
+        if len(block) < 2:
+            raise TruncatedDataError("Truncated LZW block in A2M module.")
+    elif ffver in (4, 8):
+        if len(block) > max_output:
+            raise FormatError(f"Unpacked A2M block ({len(block)} bytes) exceeds limit ({max_output} bytes).")
+    elif ffver in (9, 10, 11):
+        if len(block) < 2:
+            raise TruncatedDataError("Truncated aPLib block in A2M module.")
+
+
 def probe_a2m(path: str, data: bytes) -> ProbeResult:
     """Structural probe for AdLib Tracker II (``.a2m`` v1–v14) modules."""
     try:
         ffver, npatt, stored_crc, _, active_blocks, _ = _parse_a2m_header(data)
         max_sd = _OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE
         sd_raw = _depack_block(ffver, active_blocks[0], max_sd)
-        sd = _parse_a2m_songdata(ffver, sd_raw)
+        sd = _probe_a2m_songdata(ffver, sd_raw)
         max_pat = (
             _V1_4_PAT_BLOCK_SIZE
             if ffver <= 4
             else (_V5_8_PAT_BLOCK_SIZE if ffver <= 8 else _V9_14_PAT_BLOCK_SIZE)
         )
         for pat_blk in active_blocks[1:]:
-            _depack_block(ffver, pat_blk, max_pat)
+            _validate_block_header(ffver, pat_blk, max_pat)
     except UnsupportedFormatError as exc:
         meta: dict[str, object] = {}
         if len(data) >= 15:
@@ -823,8 +954,6 @@ def probe_a2m(path: str, data: bytes) -> ProbeResult:
 
     tempo = int(sd["tempo"])  # type: ignore[call-overload]
     hz = 18.2 if tempo == 18 else float(tempo)
-    insts = sd["instruments"]
-    assert isinstance(insts, list)
     return ProbeResult(
         path=path,
         detected_format="a2m",
@@ -839,7 +968,7 @@ def probe_a2m(path: str, data: bytes) -> ProbeResult:
             "n_channels": sd["n_channels"],
             "n_rows": sd["patt_len"],
             "n_patterns": npatt,
-            "n_instruments": len(insts),
+            "n_instruments": sd["n_instruments"],
             "tempo": tempo,
             "speed": sd["speed"],
             "tick_hz": hz,

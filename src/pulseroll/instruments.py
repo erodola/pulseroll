@@ -93,18 +93,6 @@ def _known_instrument_extensions() -> tuple[str, ...]:
     return tuple(exts)
 
 
-def _detection_name(source: object, filename: str) -> str:
-    if _io.is_reader(source):
-        return _io.stream_name(source, filename)
-    if isinstance(source, bytes) and b"\x00" in source:
-        _io._validate_path_source(source)
-    if filename:
-        return os.fsdecode(filename)
-    if isinstance(source, (str, bytes, os.PathLike)):
-        return os.fsdecode(source)
-    return ""
-
-
 def _is_probable_instrument_prefix(name: str, data: bytes) -> bool:
     _ensure_builtins_registered()
     for spec in _REGISTRY:
@@ -129,7 +117,7 @@ def _read_instrument_source_bytes(
     """Read an instrument path/stream once, streaming compressed containers within ``max_decompressed_bytes``."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
     _ensure_builtins_registered()
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
     payload, unwrapped = _containers.read_unwrapped_source(
         source,
         filename=name,
@@ -214,18 +202,6 @@ def _detect_from_data(
     return None
 
 
-def _attach_container_meta(
-    res: InstrumentProbeResult,
-    container: str,
-    archive_member: str | None = None,
-) -> InstrumentProbeResult:
-    meta = dict(res.metadata)
-    meta["container"] = container
-    if archive_member is not None:
-        meta["archive_member"] = archive_member
-    return replace(res, metadata=meta)
-
-
 def _probe_data(
     display_path: str,
     data: bytes,
@@ -267,7 +243,7 @@ def _probe_data(
         if res.path != display_path:
             res = replace(res, path=display_path)
         if container_kind is not None:
-            res = _attach_container_meta(res, container_kind, archive_member)
+            res = _containers.attach_container_meta(res, container_kind, archive_member)
         return res
 
     def _run_probe(spec: _InstrumentFormatSpec) -> InstrumentProbeResult:
@@ -325,60 +301,19 @@ def _detect_instrument_stream(
     limit: int,
     restore_position: bool,
 ) -> str | None:
-    read_cap = max(DEFAULT_MAX_DECOMPRESSED_BYTES, limit)
-    if not _io._is_seekable(stream):
-        try:
-            payload, unwrapped, inner_name = _read_instrument_source_bytes(
-                stream, filename=name, max_decompressed_bytes=limit, max_raw_bytes=read_cap
-            )
-        except (FormatError, UnsupportedFormatError):
-            return None
-        del unwrapped
-        return _detect_from_data(inner_name, payload, max_decompressed_bytes=limit, _allow_container=False)
-
-    data, is_complete, exceeded = _io.peek_progressive(
+    insp = _containers.inspect_stream(
         stream,
-        initial_bytes=4096,
-        extended_bytes=65536,
-        should_read_full=lambda head: _containers.detect_container_kind(head, name) is None,
-        max_total_bytes=read_cap,
+        name=name,
+        limit=limit,
+        read_cap=max(DEFAULT_MAX_DECOMPRESSED_BYTES, limit),
+        restore_position=restore_position,
+        classifier=_is_probable_instrument_prefix,
+        known_extensions=_known_instrument_extensions(),
+        item_label="instrument",
     )
-    container_kind = _containers.detect_container_kind(data, name)
-    if container_kind is not None:
-        try:
-            if is_complete:
-                unwrapped = _containers.unwrap_bytes(
-                    data,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    classifier=_is_probable_instrument_prefix,
-                    known_extensions=_known_instrument_extensions(),
-                    item_label="instrument",
-                )
-            else:
-                unwrapped = _containers.unwrap_source(
-                    stream,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    restore_position=restore_position,
-                    classifier=_is_probable_instrument_prefix,
-                    known_extensions=_known_instrument_extensions(),
-                    item_label="instrument",
-                )
-        except (FormatError, UnsupportedFormatError):
-            return None
-        if unwrapped is None:
-            return None
-        return _detect_from_data(
-            unwrapped.inner_filename or name,
-            unwrapped.data,
-            max_decompressed_bytes=limit,
-            _allow_container=False,
-        )
-
-    if exceeded:
+    if insp.error is not None or insp.exceeded:
         return None
-    return _detect_from_data(name, data, max_decompressed_bytes=limit, _allow_container=False)
+    return _detect_from_data(insp.name, insp.data, max_decompressed_bytes=limit, _allow_container=False)
 
 
 def detect_instrument_format(
@@ -393,7 +328,7 @@ def detect_instrument_format(
     hints always take precedence over ``stream.name``.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
 
     if not _io.is_reader(source):
         path = _io._validate_path_source(source)
@@ -422,87 +357,28 @@ def _probe_instrument_stream(
     restore_position: bool,
 ) -> InstrumentProbeResult:
     read_cap = max(DEFAULT_MAX_DECOMPRESSED_BYTES, limit)
-    if not _io._is_seekable(stream):
-        detected_container: list[str] = []
-        try:
-            payload, unwrapped, inner_name = _read_instrument_source_bytes(
-                stream,
-                filename=name,
-                max_decompressed_bytes=limit,
-                max_raw_bytes=read_cap,
-                detected_container=detected_container,
-            )
-        except (FormatError, UnsupportedFormatError) as exc:
-            meta: dict[str, object] = {"container": detected_container[0]} if detected_container else {}
-            return InstrumentProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=(str(exc),),
-                metadata=meta,
-            )
-        res = _probe_data(display, payload, inner_name, max_decompressed_bytes=limit, _allow_container=False)
-        if unwrapped is not None:
-            res = _attach_container_meta(res, unwrapped.container, unwrapped.archive_member)
-        return res
-
-    data, is_complete, exceeded = _io.peek_progressive(
+    insp = _containers.inspect_stream(
         stream,
-        initial_bytes=4096,
-        extended_bytes=65536,
-        should_read_full=lambda head: _containers.detect_container_kind(head, name) is None,
-        max_total_bytes=read_cap,
+        name=name,
+        limit=limit,
+        read_cap=read_cap,
+        restore_position=restore_position,
+        classifier=_is_probable_instrument_prefix,
+        known_extensions=_known_instrument_extensions(),
+        item_label="instrument",
     )
-    container_kind = _containers.detect_container_kind(data, name)
-    if container_kind is not None:
-        try:
-            if is_complete:
-                unwrapped = _containers.unwrap_bytes(
-                    data,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    classifier=_is_probable_instrument_prefix,
-                    known_extensions=_known_instrument_extensions(),
-                    item_label="instrument",
-                )
-            else:
-                unwrapped = _containers.unwrap_source(
-                    stream,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    restore_position=restore_position,
-                    classifier=_is_probable_instrument_prefix,
-                    known_extensions=_known_instrument_extensions(),
-                    item_label="instrument",
-                )
-        except (FormatError, UnsupportedFormatError) as exc:
-            return InstrumentProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=(str(exc),),
-                metadata={"container": container_kind},
-            )
-        if unwrapped is None:
-            return InstrumentProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=("Failed to extract compressed container.",),
-                metadata={"container": container_kind},
-            )
-        res = _probe_data(
-            display, unwrapped.data, unwrapped.inner_filename or name, max_decompressed_bytes=limit, _allow_container=False
+    if insp.error is not None:
+        meta: dict[str, object] = {"container": insp.container_kind} if insp.container_kind else {}
+        return InstrumentProbeResult(
+            path=display,
+            detected_format=None,
+            supported=False,
+            loader=None,
+            warnings=(),
+            errors=(insp.error,),
+            metadata=meta,
         )
-        return _attach_container_meta(res, unwrapped.container, unwrapped.archive_member)
-
-    if exceeded:
+    if insp.exceeded:
         return InstrumentProbeResult(
             path=display,
             detected_format=None,
@@ -512,7 +388,10 @@ def _probe_instrument_stream(
             errors=(f"Instrument file exceeds maximum allowed size ({read_cap} bytes).",),
             metadata={},
         )
-    return _probe_data(display, data, name, max_decompressed_bytes=limit, _allow_container=False)
+    res = _probe_data(display, insp.data, insp.name, max_decompressed_bytes=limit, _allow_container=False)
+    if insp.unwrapped is not None:
+        return _containers.attach_container_meta(res, insp.unwrapped.container, insp.unwrapped.archive_member)
+    return res
 
 
 def probe_instrument(
@@ -526,7 +405,7 @@ def probe_instrument(
     A seekable stream is restored to its original position.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
     if _io.is_reader(source):
         display = _io.stream_name(source, filename)
         return _probe_instrument_stream(source, display=display, name=name, limit=limit, restore_position=True)
@@ -565,7 +444,7 @@ def load_instrument(
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
     _ensure_builtins_registered()
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
     label = name or "<stream>"
 
     data, _unwrapped, inner_name = _read_instrument_source_bytes(

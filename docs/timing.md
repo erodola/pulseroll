@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `RADSong`, and `A2MSong`) override `Song.iter_playback_rows()` directly while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
+Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong` and `A2MSong`) override internal simulation hooks while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
 
 ```python
 from pulseroll import load_song
@@ -21,14 +21,14 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False, start_order=N
 
 ### Core Primitives
 
-- **`TimingSetup`**: Encapsulates `n_orders`, `n_rows_for_order(order_idx)`, `row_events(order_idx, row)`, initial `tick_hz`, `speeds` tuple (single speed or multi-step groove), `grooves` table, `virtual_tempo=(num, den)`, `start_order`, `restart_order`, and `LoopRules`.
+- **`TimingSetup`**: Encapsulates `n_orders`, `n_rows_for_order(order_idx)`, `row_events(order_idx, row)`, initial `tick_hz`, `speeds` tuple (single speed or multi-step groove), `grooves` table, `virtual_tempo=(num, den)`, `start_order`, `restart_order`, `LoopRules`, and optional `state_key` (hashable format-specific timing state for steady-state loop detection) and `order_resolver` (order-list jump-marker resolver used by RAD).
 - **`LoopRules`**: Controls format-specific playback boundaries:
   - `reset_loops_on_order_change`: Clears per-channel loop state when advancing or jumping across orders.
   - `jump_out_of_range_restarts`: Wraps out-of-range order jumps to `restart_order` instead of stopping.
   - `halt_stops_immediately`: Terminates simulation on a `HALT` event.
   - `stop_at_order_end`: Stops when natural progression or pattern break reaches `n_orders` instead of wrapping to an unvisited `restart_order` (used by AHX and HivelyTracker).
 - **`EventKind`**: `SET_SPEED`, `SET_GROOVE`, `SET_TICK_HZ`, `SET_VIRTUAL_TEMPO`, `JUMP_ORDER`, `BREAK_ROW`, `HALT`, `ROW_DELAY`, `FINE_ROW_DELAY`, `LOOP_START`, and `LOOP_END`.
-- **Cycle termination**: `simulate()`, `iter_playback_rows()`, and `get_duration()` compute first-pass playback up to the first revisit of `(order_idx, row, active_loop_counters)` (preserving `v1.x` compatibility), while `get_loop_info()` and `iter_note_events()` additionally track steady-state timing state (`active_speeds`, `groove_step`, `tick_hz`, `virtual_tempo`, and RAD/A2M speed/tempo) so `intro_seconds` captures any transient pre-steady-state prefix and `loop_seconds` matches the exact repeating loop period across `max_loops > 1` (with a `max_steps` runaway guard, default `250_000`).
+- **Cycle termination**: `simulate()`, `iter_playback_rows()`, and `get_duration()` compute first-pass playback up to the first revisit of `(order_idx, row, active_loop_counters)` (preserving `v1.x` compatibility), while `get_loop_info()` and `iter_note_events()` additionally track steady-state timing state (`active_speeds`, `groove_step`, `tick_hz`, `virtual_tempo`, optional `TimingSetup.state_key()`, and A2M speed/tempo) so `intro_seconds` captures any transient pre-steady-state prefix and `loop_seconds` matches the exact repeating loop period across `max_loops > 1` (with a `max_steps` runaway guard, default `250_000`).
 
 ---
 

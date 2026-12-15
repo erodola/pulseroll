@@ -33,6 +33,15 @@ __all__ = [
 ]
 
 
+def _might_be_vt2_head(head: bytes, filename: str = "") -> bool:
+    if b"\x00" in head:
+        return False
+    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if stripped[:8].lower() == b"[module]":
+        return True
+    return not stripped and filename.lower().endswith(".vt2")
+
+
 def register() -> None:
     """Register the Vortex Tracker II (.vt2) format with ``pulseroll.probe``."""
     _register_format(
@@ -44,5 +53,6 @@ def register() -> None:
             check_damaged=is_damaged_vt2,
             probe=probe_vt2,
             factory=VT2Song,
+            might_match_head=_might_be_vt2_head,
         )
     )

@@ -78,5 +78,6 @@ def register() -> None:
             check_damaged=is_damaged_goattracker,
             probe=probe_goattracker,
             factory=GoatTrackerSong,
+            binary_prefixes=(b"GTS!", b"GTS2", b"GTS3", b"GTS4", b"GTS5"),
         )
     )

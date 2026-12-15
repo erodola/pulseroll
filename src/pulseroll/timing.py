@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from ._validation import validate_bool, validate_float, validate_int
 
@@ -65,6 +65,18 @@ class TimingSetup:
     Format handlers translate their native effects into :class:`TimingEvent`
     sequences via ``row_events(order_idx, row)`` while :func:`simulate` executes
     the frame-clock, groove, loop, and cycle-termination state machine.
+
+    Optional hooks:
+
+    - ``state_key``: Zero-argument callback returning a hashable snapshot of any
+      format-specific mutable timing state (such as groove-mode flags or pending
+      high-byte jump registers) included in steady-state loop cycle detection
+      (:func:`~pulseroll.analysis.get_loop_info` and multi-loop
+      :meth:`~pulseroll.song.Song.iter_note_events`).
+    - ``order_resolver``: Optional ``(order_idx) -> (resolved_order_or_none, used_jump)``
+      callback for formats whose order list embeds jump-marker slots (e.g. RAD
+      ``0x80 | target`` markers). Returning ``None`` stops playback cleanly with
+      ``"empty"`` (on initial entry) or ``"order_end"`` (mid-song).
     """
 
     n_orders: int
@@ -80,6 +92,7 @@ class TimingSetup:
     tick_duration: Callable[[float, tuple[int, int]], float] | None = None
     row_duration: Callable[[int, int, int, float, tuple[int, int]], float] | None = None
     state_key: Callable[[], object] | None = None
+    order_resolver: Callable[[int], tuple[int | None, bool]] | None = None
 
 
 class PlayedRow(NamedTuple):
@@ -114,6 +127,172 @@ class _PlaybackOutcome:
     intro_ticks: int
     loop_ticks: int
     total_ticks: int
+    first_order: int | None = None
+
+
+_EMPTY_OUTCOME = _PlaybackOutcome(
+    loops=False,
+    intro_seconds=0.0,
+    loop_seconds=0.0,
+    total_seconds=0.0,
+    loop_target=None,
+    termination_reason="empty",
+    visited_rows=0,
+    visited_orders=(),
+    intro_ticks=0,
+    loop_ticks=0,
+    total_ticks=0,
+)
+
+
+class _LoopTracker:
+    """Shared cycle detector, ``max_loops`` rollout tracker, and pass-1 outcome builder."""
+
+    __slots__ = (
+        "first_order",
+        "loop_anchor",
+        "loop_iter",
+        "max_loops",
+        "outcome",
+        "visited_loop",
+        "visited_orders",
+        "visited_pass1",
+    )
+
+    def __init__(self, max_loops: int = 1) -> None:
+        self.max_loops: int = max_loops
+        self.visited_pass1: dict[Any, tuple[float, int]] = {}
+        self.visited_orders: set[int] = set()
+        self.visited_loop: set[Any] = set()
+        self.loop_anchor: Any = None
+        self.loop_iter: int = 0
+        self.outcome: _PlaybackOutcome | None = None
+        self.first_order: int | None = None
+
+    def record_empty(self) -> _PlaybackOutcome:
+        if self.outcome is None:
+            self.outcome = _EMPTY_OUTCOME
+        return self.outcome
+
+    def record_order(self, order_idx: int) -> None:
+        self.visited_orders.add(order_idx)
+
+    def record_orders(self, orders: Iterable[int]) -> None:
+        self.visited_orders.update(orders)
+
+    def check_state(
+        self,
+        state_key: Any,
+        *,
+        elapsed: float,
+        total_ticks: int,
+        visit_idx: int,
+        loop_target: tuple[int, int],
+        reason: TerminationReason,
+        order_for_visited: int | None = None,
+        orders_for_visited: Iterable[int] | None = None,
+        first_order_candidate: int | None = None,
+    ) -> bool:
+        """Register ``state_key``; return ``False`` when simulation should stop."""
+        if self.loop_iter == 0:
+            prev = self.visited_pass1.get(state_key)
+            if prev is not None:
+                intro_sec, intro_t = prev
+                if self.outcome is None:
+                    self.outcome = _PlaybackOutcome(
+                        loops=True,
+                        intro_seconds=intro_sec,
+                        loop_seconds=max(0.0, elapsed - intro_sec),
+                        total_seconds=elapsed,
+                        loop_target=loop_target,
+                        termination_reason=reason,
+                        visited_rows=visit_idx,
+                        visited_orders=tuple(sorted(self.visited_orders)),
+                        intro_ticks=intro_t,
+                        loop_ticks=max(0, total_ticks - intro_t),
+                        total_ticks=total_ticks,
+                        first_order=self.first_order,
+                    )
+                if self.max_loops <= 1:
+                    return False
+                self.loop_iter = 1
+                self.loop_anchor = state_key
+                self.visited_loop = {state_key}
+                self.visited_pass1.clear()
+                return True
+            self.visited_pass1[state_key] = (elapsed, total_ticks)
+            if self.first_order is None:
+                self.first_order = (
+                    first_order_candidate
+                    if first_order_candidate is not None
+                    else (order_for_visited if order_for_visited is not None else loop_target[0])
+                )
+            if order_for_visited is not None:
+                self.visited_orders.add(order_for_visited)
+            if orders_for_visited is not None:
+                self.visited_orders.update(orders_for_visited)
+            return True
+
+        if state_key == self.loop_anchor or state_key in self.visited_loop:
+            self.loop_iter += 1
+            if self.loop_iter >= self.max_loops:
+                return False
+            self.visited_loop = {state_key}
+            return True
+        self.visited_loop.add(state_key)
+        return True
+
+    def finish_non_loop(
+        self,
+        reason: TerminationReason,
+        *,
+        elapsed: float,
+        total_ticks: int,
+        visit_idx: int,
+    ) -> None:
+        """Record a non-looping pass-1 termination outcome if not already recorded."""
+        if self.outcome is None and self.loop_iter == 0:
+            eff_reason: TerminationReason = "empty" if visit_idx == 0 else reason
+            self.outcome = _PlaybackOutcome(
+                loops=False,
+                intro_seconds=elapsed,
+                loop_seconds=0.0,
+                total_seconds=elapsed,
+                loop_target=None,
+                termination_reason=eff_reason,
+                visited_rows=visit_idx,
+                visited_orders=tuple(sorted(self.visited_orders)),
+                intro_ticks=total_ticks,
+                loop_ticks=0,
+                total_ticks=total_ticks,
+                first_order=self.first_order,
+            )
+
+
+def _resolve_order_jump_chain(
+    order_jumps: Mapping[int, int],
+    n_orders: int,
+    start_o: int,
+    *,
+    max_orders: int | None = None,
+) -> tuple[int | None, bool]:
+    """Resolve multi-hop ``0x80 | target`` order-list jump chains with cycle protection."""
+    if max_orders is not None and (start_o < 0 or start_o >= max_orders):
+        return None, False
+    cur = start_o
+    seen_jumps: set[int] = set()
+    used_jump = False
+    while True:
+        if cur < 0 or cur >= n_orders:
+            return None, used_jump
+        nxt = order_jumps.get(cur)
+        if nxt is None:
+            return cur, used_jump
+        if cur in seen_jumps:
+            return None, used_jump
+        seen_jumps.add(cur)
+        used_jump = True
+        cur = nxt
 
 
 def _validate_playback_options(*, include_cells: object, max_steps: object) -> tuple[bool, int]:
@@ -137,6 +316,146 @@ def _default_tick_seconds(tick_hz: float, virtual_tempo: tuple[int, int]) -> flo
     return (vden / vnum) / tick_hz
 
 
+def _apply_row_timing_events(
+    events: Sequence[TimingEvent],
+    active_speeds: tuple[int, ...],
+    groove_step: int,
+    tick_hz: float,
+    virtual_tempo: tuple[int, int],
+    grooves: tuple[tuple[int, ...], ...],
+) -> tuple[tuple[int, ...], int, float, tuple[int, int], bool]:
+    """Apply speed/groove/tick-rate/virtual-tempo events for one row before cycle detection."""
+    dirty = False
+    for ev in events:
+        kind = ev.kind
+        if kind is EventKind.SET_SPEED:
+            if ev.arg >= 1:
+                if ev.arg2 < 0:
+                    active_speeds = (ev.arg,)
+                    groove_step = 0
+                else:
+                    slot = ev.arg2
+                    if slot >= 256:
+                        raise ValueError(f"TimingEvent SET_SPEED slot {slot} exceeds maximum (255).")
+                    lst = list(active_speeds)
+                    if slot >= len(lst):
+                        lst.extend([lst[-1]] * (slot - len(lst) + 1))
+                    lst[slot] = ev.arg
+                    active_speeds = tuple(lst)
+                dirty = True
+        elif kind is EventKind.SET_GROOVE:
+            if 0 <= ev.arg < len(grooves) and grooves[ev.arg]:
+                active_speeds = tuple(max(1, s) for s in grooves[ev.arg])
+                groove_step = 0
+                dirty = True
+        elif kind is EventKind.SET_TICK_HZ:
+            if math.isfinite(ev.float_arg) and ev.float_arg > 0.0:
+                tick_hz = ev.float_arg
+                dirty = True
+        elif kind is EventKind.SET_VIRTUAL_TEMPO:
+            new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
+            new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
+            virtual_tempo = (new_num, new_den)
+            dirty = True
+    return active_speeds, groove_step, tick_hz, virtual_tempo, dirty
+
+
+def _resolve_next_position(
+    *,
+    order_idx: int,
+    row: int,
+    n_rows: int,
+    n_orders: int,
+    restart_order: int,
+    rules: LoopRules,
+    order_resolver: Callable[[int], tuple[int | None, bool]] | None,
+    pending_halt: bool,
+    loop_jump_row: int | None,
+    jump_target: int | None,
+    break_target: int | None,
+    loop_start: dict[int, int],
+    loop_count: dict[tuple[int, int], int],
+    last_cycle_cause: Literal["order_wrap", "backward_jump"],
+) -> tuple[int | None, int, bool, Literal["order_wrap", "backward_jump"], TerminationReason | None]:
+    """Compute the next ``(order_idx, row, jumped, last_cycle_cause, stop_reason)`` after a played row."""
+    if loop_jump_row is not None:
+        return order_idx, loop_jump_row, True, "backward_jump", None
+
+    if jump_target is not None or break_target is not None:
+        if pending_halt:
+            return None, row, False, last_cycle_cause, "halt"
+        next_order = jump_target if jump_target is not None else order_idx + 1
+        next_row = break_target if break_target is not None else 0
+        wrapped = False
+        if next_order < 0 or next_order >= n_orders:
+            if jump_target is not None:
+                if rules.jump_out_of_range_restarts:
+                    next_order = restart_order
+                    next_row = 0
+                    wrapped = True
+                else:
+                    return None, row, False, last_cycle_cause, "order_end"
+            else:
+                if rules.stop_at_order_end and next_order >= n_orders:
+                    return None, row, False, last_cycle_cause, "order_end"
+                if rules.jump_out_of_range_restarts:
+                    next_order = restart_order
+                    next_row = break_target if break_target is not None else 0
+                    wrapped = True
+                else:
+                    return None, row, False, last_cycle_cause, "order_end"
+
+        used_jump = False
+        if order_resolver is not None:
+            resolved, used_jump = order_resolver(next_order)
+            if resolved is None:
+                return None, row, False, last_cycle_cause, "order_end"
+            next_order = resolved
+
+        if (jump_target is not None or next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
+            if loop_start:
+                loop_start.clear()
+            if loop_count:
+                loop_count.clear()
+
+        if used_jump or jump_target is not None:
+            last_cycle_cause = "backward_jump"
+        elif wrapped:
+            last_cycle_cause = "order_wrap"
+        return next_order, next_row, True, last_cycle_cause, None
+
+    if row + 1 < n_rows:
+        return order_idx, row + 1, False, last_cycle_cause, None
+
+    if pending_halt:
+        return None, row, False, last_cycle_cause, "halt"
+
+    next_order = order_idx + 1
+    if rules.reset_loops_on_order_change:
+        if loop_start:
+            loop_start.clear()
+        if loop_count:
+            loop_count.clear()
+
+    if order_resolver is not None:
+        wrapped = False
+        if next_order >= n_orders:
+            if rules.stop_at_order_end:
+                return None, 0, False, last_cycle_cause, "order_end"
+            next_order = restart_order
+            wrapped = True
+        resolved, used_jump = order_resolver(next_order)
+        if resolved is None:
+            return None, 0, False, last_cycle_cause, "order_end"
+        if used_jump:
+            last_cycle_cause = "backward_jump"
+        elif wrapped:
+            last_cycle_cause = "order_wrap"
+        return resolved, 0, wrapped or used_jump, last_cycle_cause, None
+
+    return next_order, 0, False, last_cycle_cause, None
+
+
 def _simulate_with_outcome(
     setup: TimingSetup,
     *,
@@ -144,6 +463,8 @@ def _simulate_with_outcome(
     max_steps: int = 250_000,
     outcome_out: list[_PlaybackOutcome] | None = None,
     steady_state_loops: bool = False,
+    tracker: _LoopTracker | None = None,
+    yield_rows: bool = True,
 ) -> Iterator[tuple[PlayedRow, int]]:
     """Yield ``(PlayedRow, loop_iteration)`` tuples and record pass-1 :class:`_PlaybackOutcome`.
 
@@ -155,26 +476,16 @@ def _simulate_with_outcome(
     step_limit = validate_int(max_steps, min_value=1, name="max_steps")
     n_orders = validate_int(setup.n_orders, min_value=0, name="n_orders")
 
-    def _emit_outcome(res: _PlaybackOutcome) -> None:
-        if outcome_out is not None and not outcome_out:
-            outcome_out.append(res)
+    trk = tracker if tracker is not None else _LoopTracker(max_loops=loops_limit)
+    trk.max_loops = loops_limit
+
+    def _sync_outcome_out() -> None:
+        if outcome_out is not None and not outcome_out and trk.outcome is not None:
+            outcome_out.append(trk.outcome)
 
     if n_orders == 0:
-        _emit_outcome(
-            _PlaybackOutcome(
-                loops=False,
-                intro_seconds=0.0,
-                loop_seconds=0.0,
-                total_seconds=0.0,
-                loop_target=None,
-                termination_reason="empty",
-                visited_rows=0,
-                visited_orders=(),
-                intro_ticks=0,
-                loop_ticks=0,
-                total_ticks=0,
-            )
-        )
+        trk.record_empty()
+        _sync_outcome_out()
         return
 
     tick_hz = validate_float(setup.tick_hz, min_value=0.001, name="tick_hz")
@@ -193,6 +504,16 @@ def _simulate_with_outcome(
     raw_restart = validate_int(setup.restart_order, min_value=0, name="restart_order")
     order_idx = raw_start if raw_start < n_orders else 0
     restart_order = raw_restart if raw_restart < n_orders else 0
+
+    order_resolver = setup.order_resolver
+    if order_resolver is not None:
+        first_opt, _ = order_resolver(order_idx)
+        if first_opt is None:
+            trk.record_empty()
+            _sync_outcome_out()
+            return
+        order_idx = first_opt
+
     row = 0
     groove_step = 0
     elapsed = 0.0
@@ -205,79 +526,49 @@ def _simulate_with_outcome(
 
     loop_start: dict[int, int] = {}
     loop_count: dict[tuple[int, int], int] = {}
-    visited_pass1: dict[
-        tuple[
-            int,
-            int,
-            tuple[tuple[int, int, int], ...],
-            tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
-        ],
-        tuple[float, int],
-    ] = {}
-    visited_orders: set[int] = set()
-    loop_iter = 0
-    loop_anchor: (
-        tuple[
-            int,
-            int,
-            tuple[tuple[int, int, int], ...],
-            tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
-        ]
-        | None
-    ) = None
-    visited_loop: set[
-        tuple[
-            int,
-            int,
-            tuple[tuple[int, int, int], ...],
-            tuple[tuple[int, int], ...],
-            tuple[tuple[int, ...], int, float, tuple[int, int], object] | None,
-        ]
-    ] = set()
 
     tick_fn = setup.tick_duration or _default_tick_seconds
     row_fn = setup.row_duration
     rules = setup.loop_rules
+    state_key_fn = setup.state_key
+    grooves = setup.grooves
+    n_rows_for_order = setup.n_rows_for_order
+    row_events_fn = setup.row_events
+    track_loop_starts = steady_state_loops or not rules.reset_loops_on_order_change
 
-    def _finish_non_loop(reason: TerminationReason) -> None:
-        if loop_iter == 0:
-            eff_reason: TerminationReason = "empty" if visit_idx == 0 else reason
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=elapsed,
-                    loop_seconds=0.0,
-                    total_seconds=elapsed,
-                    loop_target=None,
-                    termination_reason=eff_reason,
-                    visited_rows=visit_idx,
-                    visited_orders=tuple(sorted(visited_orders)),
-                    intro_ticks=total_ticks,
-                    loop_ticks=0,
-                    total_ticks=total_ticks,
-                )
-            )
+    # Cached derived timing values (recomputed only when speed/tempo/tick_hz change).
+    cached_tick_sec = tick_fn(tick_hz, virtual_tempo)
+    eff_tick_hz = tick_hz * (virtual_tempo[0] / virtual_tempo[1])
+    rounded_hz = round(tick_hz, 9)
+    n_speeds = len(active_speeds)
+    cached_timing_sig: tuple[tuple[int, ...], int, float, tuple[int, int], object] | None = (
+        (active_speeds, 0, rounded_hz, virtual_tempo, None)
+        if (steady_state_loops and state_key_fn is None and n_speeds == 1)
+        else None
+    )
 
     while True:
         if order_idx >= n_orders or order_idx < 0:
             if rules.stop_at_order_end and order_idx >= n_orders:
-                _finish_non_loop("order_end")
+                trk.finish_non_loop("order_end", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
+                _sync_outcome_out()
                 return
             order_idx = restart_order
             row = 0
             jumped = True
             last_cycle_cause = "order_wrap"
             if rules.reset_loops_on_order_change:
-                loop_start.clear()
-                loop_count.clear()
+                if loop_start:
+                    loop_start.clear()
+                if loop_count:
+                    loop_count.clear()
 
-        n_rows = setup.n_rows_for_order(order_idx)
+        n_rows = n_rows_for_order(order_idx)
         if n_rows <= 0:
             consecutive_empty += 1
             if consecutive_empty >= n_orders:
-                _finish_non_loop("empty")
+                trk.finish_non_loop("empty", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
+                _sync_outcome_out()
                 return
             order_idx += 1
             row = 0
@@ -288,87 +579,57 @@ def _simulate_with_outcome(
 
         _check_step_limit(visit_idx, step_limit)
 
-        loops_key = tuple(sorted((ch, r, cnt) for (ch, r), cnt in loop_count.items() if cnt > 0))
-        loop_starts_key = (
-            tuple(sorted(loop_start.items()))
-            if (steady_state_loops or not rules.reset_loops_on_order_change)
-            else ()
-        )
-        events = setup.row_events(order_idx, row)
+        loops_key = () if not loop_count else tuple(sorted((ch, r, cnt) for (ch, r), cnt in loop_count.items() if cnt > 0))
+        loop_starts_key = () if (not loop_start or not track_loop_starts) else tuple(sorted(loop_start.items()))
+        events = row_events_fn(order_idx, row)
 
-        # Apply row timing-state updates before cycle detection so songs that set
-        # initial speed/tempo/groove on row 0 do not double-pass, while mid-loop
-        # speed/tempo/groove changes resolve to the true steady-state loop period.
-        for ev in events:
-            kind = ev.kind
-            if kind is EventKind.SET_SPEED:
-                if ev.arg >= 1:
-                    if ev.arg2 < 0:
-                        active_speeds = (ev.arg,)
-                        groove_step = 0
-                    else:
-                        slot = ev.arg2
-                        if slot >= 256:
-                            raise ValueError(f"TimingEvent SET_SPEED slot {slot} exceeds maximum (255).")
-                        lst = list(active_speeds)
-                        if slot >= len(lst):
-                            lst.extend([lst[-1]] * (slot - len(lst) + 1))
-                        lst[slot] = ev.arg
-                        active_speeds = tuple(lst)
-            elif kind is EventKind.SET_GROOVE:
-                if 0 <= ev.arg < len(setup.grooves) and setup.grooves[ev.arg]:
-                    active_speeds = tuple(max(1, s) for s in setup.grooves[ev.arg])
-                    groove_step = 0
-            elif kind is EventKind.SET_TICK_HZ:
-                if math.isfinite(ev.float_arg) and ev.float_arg > 0.0:
-                    tick_hz = ev.float_arg
-            elif kind is EventKind.SET_VIRTUAL_TEMPO:
-                new_num = ev.arg if ev.arg > 0 else virtual_tempo[0]
-                new_den = ev.arg2 if ev.arg2 > 0 else virtual_tempo[1]
-                virtual_tempo = (new_num, new_den)
-
-        extra_state = setup.state_key() if (steady_state_loops and setup.state_key is not None) else None
-        timing_sig = (
-            (active_speeds, groove_step % len(active_speeds), round(tick_hz, 9), virtual_tempo, extra_state)
-            if steady_state_loops
-            else None
-        )
-        state_key = (order_idx, row, loops_key, loop_starts_key, timing_sig)
-        if loop_iter == 0:
-            if state_key in visited_pass1:
-                intro_sec, intro_t = visited_pass1[state_key]
-                reason: TerminationReason = last_cycle_cause
-                _emit_outcome(
-                    _PlaybackOutcome(
-                        loops=True,
-                        intro_seconds=intro_sec,
-                        loop_seconds=elapsed - intro_sec,
-                        total_seconds=elapsed,
-                        loop_target=(order_idx, row),
-                        termination_reason=reason,
-                        visited_rows=visit_idx,
-                        visited_orders=tuple(sorted(visited_orders)),
-                        intro_ticks=intro_t,
-                        loop_ticks=total_ticks - intro_t,
-                        total_ticks=total_ticks,
-                    )
+        if events:
+            active_speeds, groove_step, tick_hz, virtual_tempo, dirty = _apply_row_timing_events(
+                events,
+                active_speeds,
+                groove_step,
+                tick_hz,
+                virtual_tempo,
+                grooves,
+            )
+            if dirty:
+                cached_tick_sec = tick_fn(tick_hz, virtual_tempo)
+                eff_tick_hz = tick_hz * (virtual_tempo[0] / virtual_tempo[1])
+                rounded_hz = round(tick_hz, 9)
+                n_speeds = len(active_speeds)
+                cached_timing_sig = (
+                    (active_speeds, 0, rounded_hz, virtual_tempo, None)
+                    if (steady_state_loops and state_key_fn is None and n_speeds == 1)
+                    else None
                 )
-                if loops_limit <= 1:
-                    return
-                loop_iter = 1
-                loop_anchor = state_key
-                visited_loop = {state_key}
+
+        if steady_state_loops:
+            if cached_timing_sig is not None:
+                timing_sig: tuple[tuple[int, ...], int, float, tuple[int, int], object] | None = cached_timing_sig
             else:
-                visited_pass1[state_key] = (elapsed, total_ticks)
-                visited_orders.add(order_idx)
+                extra_state = state_key_fn() if state_key_fn is not None else None
+                timing_sig = (
+                    active_speeds,
+                    groove_step % n_speeds,
+                    rounded_hz,
+                    virtual_tempo,
+                    extra_state,
+                )
         else:
-            if state_key == loop_anchor or state_key in visited_loop:
-                loop_iter += 1
-                if loop_iter >= loops_limit:
-                    return
-                visited_loop = {state_key}
-            else:
-                visited_loop.add(state_key)
+            timing_sig = None
+
+        state_key = (order_idx, row, loops_key, loop_starts_key, timing_sig)
+        if not trk.check_state(
+            state_key,
+            elapsed=elapsed,
+            total_ticks=total_ticks,
+            visit_idx=visit_idx,
+            loop_target=(order_idx, row),
+            reason=last_cycle_cause,
+            order_for_visited=order_idx,
+        ):
+            _sync_outcome_out()
+            return
 
         jump_target: int | None = None
         break_target: int | None = None
@@ -378,131 +639,102 @@ def _simulate_with_outcome(
         fine_delay = 0
         loop_jump_row: int | None = None
 
-        for ev in events:
-            kind = ev.kind
-            if kind is EventKind.JUMP_ORDER:
-                jump_target = ev.arg
-            elif kind is EventKind.BREAK_ROW:
-                break_target = max(0, ev.arg)
-            elif kind is EventKind.HALT:
-                halt = True
-                if ev.arg:
-                    halt_before_ticks = True
-            elif kind is EventKind.ROW_DELAY:
-                if ev.arg > 0:
-                    row_delay = max(row_delay, ev.arg)
-            elif kind is EventKind.FINE_ROW_DELAY:
-                if ev.arg > 0:
-                    fine_delay += ev.arg
-            elif kind is EventKind.LOOP_START:
-                loop_start[ev.channel] = row
-            elif kind is EventKind.LOOP_END:
-                if ev.arg > 0 and loop_jump_row is None:
-                    ch = ev.channel
-                    lk = (ch, row)
-                    remaining = loop_count.get(lk, 0)
-                    if remaining == 0:
-                        loop_count[lk] = ev.arg
-                        loop_jump_row = loop_start.get(ch, 0)
-                    elif remaining > 1:
-                        loop_count[lk] = remaining - 1
-                        loop_jump_row = loop_start.get(ch, 0)
-                    else:
-                        loop_count.pop(lk, None)
+        if events:
+            for ev in events:
+                kind = ev.kind
+                if kind is EventKind.JUMP_ORDER:
+                    jump_target = ev.arg
+                elif kind is EventKind.BREAK_ROW:
+                    break_target = max(0, ev.arg)
+                elif kind is EventKind.HALT:
+                    halt = True
+                    if ev.arg:
+                        halt_before_ticks = True
+                elif kind is EventKind.ROW_DELAY:
+                    if ev.arg > 0:
+                        row_delay = max(row_delay, ev.arg)
+                elif kind is EventKind.FINE_ROW_DELAY:
+                    if ev.arg > 0:
+                        fine_delay += ev.arg
+                elif kind is EventKind.LOOP_START:
+                    loop_start[ev.channel] = row
+                elif kind is EventKind.LOOP_END:
+                    if ev.arg > 0 and loop_jump_row is None:
+                        ch = ev.channel
+                        lk = (ch, row)
+                        remaining = loop_count.get(lk, 0)
+                        if remaining == 0:
+                            loop_count[lk] = ev.arg
+                            loop_jump_row = loop_start.get(ch, 0)
+                        elif remaining > 1:
+                            loop_count[lk] = remaining - 1
+                            loop_jump_row = loop_start.get(ch, 0)
+                        else:
+                            loop_count.pop(lk, None)
 
-        base_speed = active_speeds[groove_step % len(active_speeds)]
+        base_speed = active_speeds[0] if n_speeds == 1 else active_speeds[groove_step % n_speeds]
         ticks = 0 if halt_before_ticks else (base_speed * (1 + row_delay) + fine_delay)
         if row_fn is not None:
             dur = row_fn(order_idx, row, ticks, tick_hz, virtual_tempo)
         else:
-            dur = ticks * tick_fn(tick_hz, virtual_tempo)
+            dur = ticks * cached_tick_sec
 
         start_sec = elapsed
         end_sec = elapsed + dur
         elapsed = end_sec
         total_ticks += ticks
 
-        yield (
-            PlayedRow(
-                visit_idx=visit_idx,
-                order_idx=order_idx,
-                row=row,
-                start_sec=start_sec,
-                end_sec=end_sec,
-                ticks=ticks,
-                tick_hz=tick_hz * (virtual_tempo[0] / virtual_tempo[1]),
-                jumped=jumped,
-            ),
-            loop_iter,
-        )
+        if yield_rows:
+            yield (
+                PlayedRow(
+                    visit_idx=visit_idx,
+                    order_idx=order_idx,
+                    row=row,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    ticks=ticks,
+                    tick_hz=eff_tick_hz,
+                    jumped=jumped,
+                ),
+                trk.loop_iter,
+            )
         visit_idx += 1
-        groove_step = (groove_step + 1) % len(active_speeds)
+        if n_speeds > 1:
+            groove_step = (groove_step + 1) % n_speeds
 
         if halt:
             if rules.halt_stops_immediately:
-                _finish_non_loop("halt")
+                trk.finish_non_loop("halt", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
+                _sync_outcome_out()
                 return
             pending_halt = True
 
-        # Resolve next play position
-        if loop_jump_row is not None:
-            row = loop_jump_row
-            jumped = True
-            last_cycle_cause = "backward_jump"
-            continue
-
-        if jump_target is not None or break_target is not None:
-            if pending_halt:
-                _finish_non_loop("halt")
-                return
-            next_order = jump_target if jump_target is not None else order_idx + 1
-            next_row = break_target if break_target is not None else 0
-            wrapped = False
-            if next_order < 0 or next_order >= n_orders:
-                if jump_target is not None:
-                    if rules.jump_out_of_range_restarts:
-                        next_order = restart_order
-                        next_row = 0
-                        wrapped = True
-                    else:
-                        _finish_non_loop("order_end")
-                        return
-                else:
-                    if rules.stop_at_order_end and next_order >= n_orders:
-                        _finish_non_loop("order_end")
-                        return
-                    if rules.jump_out_of_range_restarts:
-                        next_order = restart_order
-                        next_row = break_target if break_target is not None else 0
-                        wrapped = True
-                    else:
-                        _finish_non_loop("order_end")
-                        return
-            if (jump_target is not None or next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
-                loop_start.clear()
-                loop_count.clear()
-            order_idx = next_order
-            row = next_row
-            jumped = True
-            if wrapped and jump_target is None:
-                last_cycle_cause = "order_wrap"
-            elif jump_target is not None:
-                last_cycle_cause = "backward_jump"
-            continue
-
-        if row + 1 < n_rows:
-            row += 1
-            jumped = False
-        else:
-            if pending_halt:
-                _finish_non_loop("halt")
-                return
-            order_idx += 1
-            row = 0
-            jumped = False
-            if rules.reset_loops_on_order_change:
-                loop_start.clear()
-                loop_count.clear()
+        nxt_order, row, jumped, last_cycle_cause, stop_reason = _resolve_next_position(
+            order_idx=order_idx,
+            row=row,
+            n_rows=n_rows,
+            n_orders=n_orders,
+            restart_order=restart_order,
+            rules=rules,
+            order_resolver=order_resolver,
+            pending_halt=pending_halt,
+            loop_jump_row=loop_jump_row,
+            jump_target=jump_target,
+            break_target=break_target,
+            loop_start=loop_start,
+            loop_count=loop_count,
+            last_cycle_cause=last_cycle_cause,
+        )
+        if stop_reason is not None or nxt_order is None:
+            trk.finish_non_loop(
+                stop_reason or "order_end",
+                elapsed=elapsed,
+                total_ticks=total_ticks,
+                visit_idx=visit_idx,
+            )
+            _sync_outcome_out()
+            return
+        order_idx = nxt_order
 
 
 def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[PlayedRow]:

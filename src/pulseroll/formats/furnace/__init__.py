@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ...probe import _FormatSpec, _register_format
+from ...probe import _FormatSpec, _is_zlib_header, _register_format
 from .blocks import FurnaceSubsong, is_damaged_fur, is_valid_fur, probe_fur
 from .chips import CHIP_TABLE, FurnaceChip, chip_channel_count, chip_name
 from .effects import FURNACE_EFFECT_NAMES, decode_furnace_effect
@@ -68,5 +68,8 @@ def register() -> None:
             probe=probe_fur,
             factory=FurnaceSong,
             header_bounded=True,
+            binary_prefixes=(b"-Furnace module-",),
+            needs_extended_head=True,
+            might_match_head=_is_zlib_header,
         )
     )

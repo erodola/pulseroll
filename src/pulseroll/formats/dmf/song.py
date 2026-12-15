@@ -10,7 +10,7 @@ from ...effects import Effect
 from ...song import Song
 from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import Subsong
+from ...types import Cell, Subsong
 from ...views import CellView
 from .codec import (
     CANONICAL_DMF_VERSION,
@@ -241,7 +241,7 @@ class DMFSong(Song):
             return "YMU759"
         return self.system or None
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         tone_porta = False

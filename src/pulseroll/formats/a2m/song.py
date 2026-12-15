@@ -14,13 +14,12 @@ from ...effects import Effect
 from ...song import UNSET, Song
 from ...timeline import _CellNoteControls, _SimulatedStep
 from ...timing import (
-    TerminationReason,
     TimingSetup,
     _check_step_limit,
-    _PlaybackOutcome,
-    _validate_playback_options,
+    _LoopTracker,
+    _resolve_order_jump_chain,
 )
-from ...types import Cell, Subsong, Track
+from ...types import _EMPTY_CELL, Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView
 from .codec import _INS_4OP_FLAGS_SIZE, _RESERVED_DATA_SIZE, _A2MOrderMatrix, load_a2m_into, serialize_a2m
 from .effects import A2M_GLOBAL_EFFECTS, a2m_effect_int_from_code, decode_a2m_effect, validate_a2m_effect
@@ -603,7 +602,7 @@ class A2MSong(Song):
         del subsong_idx, channel
         return "OPL3"
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         tone_porta = False
@@ -642,75 +641,31 @@ class A2MSong(Song):
         max_loops: int = 1,
         max_steps: int = 250_000,
         include_cells: bool = False,
-        outcome_out: list[_PlaybackOutcome] | None = None,
+        include_raw_cells: bool = False,
         steady_state_loops: bool = False,
+        tracker: _LoopTracker | None = None,
+        yield_steps: bool = True,
     ) -> Iterator[_SimulatedStep]:
         sub = self.subsongs[subsong_idx]
         n_orders = sub.n_orders
-
-        def _emit_outcome(res: _PlaybackOutcome) -> None:
-            if outcome_out is not None and not outcome_out:
-                outcome_out.append(res)
+        trk = tracker if tracker is not None else _LoopTracker(max_loops=max_loops)
+        trk.max_loops = max_loops
 
         if n_orders == 0 or sub.n_rows <= 0:
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=0.0,
-                    loop_seconds=0.0,
-                    total_seconds=0.0,
-                    loop_target=None,
-                    termination_reason="empty",
-                    visited_rows=0,
-                    visited_orders=(),
-                    intro_ticks=0,
-                    loop_ticks=0,
-                    total_ticks=0,
-                )
-            )
+            trk.record_empty()
             return
 
         patt_len = sub.n_rows
         n_ch = sub.n_channels
-
-        def _resolve_order(start_o: int) -> tuple[int | None, bool]:
-            """Resolve ``0x80 | target`` jump chains, returning ``(order_or_none, used_jump)``."""
-            if start_o < 0 or start_o >= A2M_MAX_ORDERS:
-                return None, False
-            cur = start_o
-            seen_jumps: set[int] = set()
-            jumped = False
-            while True:
-                if cur < 0 or cur >= n_orders:
-                    # Out-of-range or implicit trailing 0x80 padding marks end of song
-                    return None, jumped
-                if cur not in self.order_jumps:
-                    return cur, jumped
-                if cur in seen_jumps:
-                    return None, jumped
-                seen_jumps.add(cur)
-                jumped = True
-                cur = self.order_jumps[cur]
+        order_jumps = self.order_jumps
+        orders_rows = sub.orders._rows
+        tracks_banks = sub.tracks
 
         raw_start = sub.start_order if start_order is None else start_order
         init_ord = raw_start if 0 <= raw_start < n_orders else 0
-        first_order_opt, _ = _resolve_order(init_ord)
+        first_order_opt, _ = _resolve_order_jump_chain(order_jumps, n_orders, init_ord, max_orders=A2M_MAX_ORDERS)
         if first_order_opt is None:
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=0.0,
-                    loop_seconds=0.0,
-                    total_seconds=0.0,
-                    loop_target=None,
-                    termination_reason="empty",
-                    visited_rows=0,
-                    visited_orders=(),
-                    intro_ticks=0,
-                    loop_ticks=0,
-                    total_ticks=0,
-                )
-            )
+            trk.record_empty()
             return
 
         first_order = first_order_opt
@@ -726,40 +681,15 @@ class A2MSong(Song):
         # Per-channel ZCx / ZDx pattern loop state (defaults to row 0 per pattern, reset on order change)
         loop_start: list[int] = [0] * n_ch
         loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
-        visited_pass1: dict[
-            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None],
-            tuple[float, int],
-        ] = {}
-        visited_orders: set[int] = set()
-        visited_loop: set[
-            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None]
-        ] = set()
-        loop_anchor: (
-            tuple[int, int, tuple[tuple[int, int, int], ...], tuple[int, int, tuple[int, ...]] | None] | None
-        ) = None
-        loop_iter = 0
-
-        def _finish_non_loop(reason: TerminationReason) -> None:
-            if loop_iter == 0:
-                eff_reason: TerminationReason = "empty" if visit_idx == 0 else reason
-                _emit_outcome(
-                    _PlaybackOutcome(
-                        loops=False,
-                        intro_seconds=time_sec,
-                        loop_seconds=0.0,
-                        total_seconds=time_sec,
-                        loop_target=None,
-                        termination_reason=eff_reason,
-                        visited_rows=visit_idx,
-                        visited_orders=tuple(sorted(visited_orders)),
-                        intro_ticks=total_ticks,
-                        loop_ticks=0,
-                        total_ticks=total_ticks,
-                    )
-                )
+        has_active_loop = False
+        cached_order = -1
+        cached_order_tids: list[int] = []
+        cached_order_tracks: list[Track | None] = []
 
         def _no_loop(ch_idx: int, row_idx: int) -> bool:
             """Return True if no earlier channel ``c < ch_idx`` has an active loop at ``row_idx``."""
+            if not has_active_loop:
+                return True
             for c_prev in range(ch_idx):
                 if loop_rem[c_prev].get(row_idx, 0) > 0:
                     return False
@@ -768,32 +698,50 @@ class A2MSong(Song):
         while True:
             _check_step_limit(visit_idx, max_steps)
 
-            loop_sig = tuple(
-                (ch_i, r_i, cnt)
-                for ch_i, d in enumerate(loop_rem)
-                for r_i, cnt in sorted(d.items())
+            if order != cached_order:
+                cached_order = order
+                cached_order_tids = orders_rows[order]
+                cached_order_tracks = [tracks_banks[ch].get(cached_order_tids[ch]) for ch in range(n_ch)]
+
+            loop_sig = (
+                tuple(
+                    (ch_i, r_i, cnt)
+                    for ch_i, d in enumerate(loop_rem)
+                    if d
+                    for r_i, cnt in sorted(d.items())
+                )
+                if has_active_loop
+                else ()
             )
 
-            # Fetch row cells once across all channels
-            row_raw_cells: list[Cell] = []
+            # Fetch row cells once across all channels (zero validation, zero empty Cell() allocation)
+            row_raw_cells: list[Cell] = [_EMPTY_CELL] * n_ch
+            fx_ch_indices: list[int] = []
             for ch in range(n_ch):
-                pat_idx = sub.orders.get(order, ch)
-                tr = sub.get_track(ch, pat_idx)
-                cell = tr.peek_cell(row) if (tr is not None and row < tr.n_rows) else Cell()
-                row_raw_cells.append(cell)
+                tr = cached_order_tracks[ch]
+                if tr is None:
+                    continue
+                cell = tr._peek_fast(row)
+                if cell is not None:
+                    row_raw_cells[ch] = cell
+                    if cell.effects:
+                        fx_ch_indices.append(ch)
 
             # Apply row speed/tempo changes (Fxx/Exx) before cycle detection so row-0 init does not double-pass
-            for col in range(2):
-                for ch in range(n_ch):
-                    fx = row_raw_cells[ch].get_effect(col)
-                    if fx is None or fx.param is None:
-                        continue
-                    code = fx.code.upper() if (fx.code.isascii() and fx.code.isalpha()) else fx.code
-                    val = fx.param
-                    if code == "F" and val > 0:
-                        speed = val
-                    elif code == "E" and val > 0:
-                        tempo = val
+            if fx_ch_indices:
+                for col in range(2):
+                    for ch in fx_ch_indices:
+                        fxs = row_raw_cells[ch].effects
+                        if col >= len(fxs):
+                            continue
+                        fx = fxs[col]
+                        if fx is None or fx.param is None:
+                            continue
+                        code = fx.code
+                        if code in ("F", "f") and fx.param > 0:
+                            speed = fx.param
+                        elif code in ("E", "e") and fx.param > 0:
+                            tempo = fx.param
 
             state_key = (
                 order,
@@ -801,40 +749,16 @@ class A2MSong(Song):
                 loop_sig,
                 (speed, tempo, tuple(loop_start)) if steady_state_loops else None,
             )
-            if loop_iter == 0:
-                if state_key in visited_pass1:
-                    intro_sec, intro_t = visited_pass1[state_key]
-                    _emit_outcome(
-                        _PlaybackOutcome(
-                            loops=True,
-                            intro_seconds=intro_sec,
-                            loop_seconds=time_sec - intro_sec,
-                            total_seconds=time_sec,
-                            loop_target=(order, row),
-                            termination_reason="backward_jump",
-                            visited_rows=visit_idx,
-                            visited_orders=tuple(sorted(visited_orders)),
-                            intro_ticks=intro_t,
-                            loop_ticks=total_ticks - intro_t,
-                            total_ticks=total_ticks,
-                        )
-                    )
-                    if max_loops <= 1:
-                        break
-                    loop_iter = 1
-                    loop_anchor = state_key
-                    visited_loop = {state_key}
-                else:
-                    visited_pass1[state_key] = (time_sec, total_ticks)
-                    visited_orders.add(order)
-            else:
-                if state_key == loop_anchor or state_key in visited_loop:
-                    loop_iter += 1
-                    if loop_iter >= max_loops:
-                        break
-                    visited_loop = {state_key}
-                else:
-                    visited_loop.add(state_key)
+            if not trk.check_state(
+                state_key,
+                elapsed=time_sec,
+                total_ticks=total_ticks,
+                visit_idx=visit_idx,
+                loop_target=(order, row),
+                reason="backward_jump",
+                order_for_visited=order,
+            ):
+                break
 
             # Process flow-control & delay effects (column 0 across all channels before column 1)
             pos_jump: int | None = None
@@ -843,44 +767,49 @@ class A2MSong(Song):
             delay_kind: str | None = None
             delay_val = 0
 
-            for col in range(2):
-                for ch in range(n_ch):
-                    fx = row_raw_cells[ch].get_effect(col)
-                    if fx is None or fx.param is None:
-                        continue
-                    code = fx.code.upper() if (fx.code.isascii() and fx.code.isalpha()) else fx.code
-                    val = fx.param
-                    if code == "B":
-                        if _no_loop(ch, row) and loop_back_ch is None:
-                            pos_jump = val
-                    elif code == "D":
-                        if _no_loop(ch, row) and loop_back_ch is None:
-                            pat_break = val if val < patt_len else 0
-                    elif code == "Z":
-                        hi = (val >> 4) & 0x0F
-                        lo = val & 0x0F
-                        if hi in (0xC, 0xD):
-                            if lo == 0:
-                                loop_start[ch] = row
-                            elif _no_loop(ch, row):
-                                if row not in loop_rem[ch]:
-                                    loop_rem[ch][row] = lo
-                                if loop_rem[ch][row] > 0:
-                                    if loop_back_ch is None or ch < loop_back_ch:
-                                        loop_back_ch = ch
-                                    pos_jump = None
-                                    pat_break = None
-                                elif hi == 0xD:
-                                    del loop_rem[ch][row]
-                    elif code == "&":
-                        hi = (val >> 4) & 0x0F
-                        lo = val & 0x0F
-                        if hi == 0x0:
-                            delay_kind = "frame"
-                            delay_val = lo
-                        elif hi == 0x1:
-                            delay_kind = "row"
-                            delay_val = lo
+            if fx_ch_indices:
+                for col in range(2):
+                    for ch in fx_ch_indices:
+                        fxs = row_raw_cells[ch].effects
+                        if col >= len(fxs):
+                            continue
+                        fx = fxs[col]
+                        if fx is None or fx.param is None:
+                            continue
+                        code = fx.code.upper() if (fx.code.isascii() and fx.code.isalpha()) else fx.code
+                        val = fx.param
+                        if code == "B":
+                            if _no_loop(ch, row) and loop_back_ch is None:
+                                pos_jump = val
+                        elif code == "D":
+                            if _no_loop(ch, row) and loop_back_ch is None:
+                                pat_break = val if val < patt_len else 0
+                        elif code == "Z":
+                            hi = (val >> 4) & 0x0F
+                            lo = val & 0x0F
+                            if hi in (0xC, 0xD):
+                                if lo == 0:
+                                    loop_start[ch] = row
+                                elif _no_loop(ch, row):
+                                    if row not in loop_rem[ch]:
+                                        loop_rem[ch][row] = lo
+                                        has_active_loop = True
+                                    if loop_rem[ch][row] > 0:
+                                        if loop_back_ch is None or ch < loop_back_ch:
+                                            loop_back_ch = ch
+                                        pos_jump = None
+                                        pat_break = None
+                                    elif hi == 0xD:
+                                        del loop_rem[ch][row]
+                        elif code == "&":
+                            hi = (val >> 4) & 0x0F
+                            lo = val & 0x0F
+                            if hi == 0x0:
+                                delay_kind = "frame"
+                                delay_val = lo
+                            elif hi == 0x1:
+                                delay_kind = "row"
+                                delay_val = lo
 
             if delay_kind == "frame":
                 extra_delay_ticks = max(1, delay_val)
@@ -894,20 +823,44 @@ class A2MSong(Song):
             row_dur = row_ticks / hz
             end_sec = time_sec + row_dur
 
-            yield _SimulatedStep(
-                row_view=PlaybackRowView(
-                    visit_idx=visit_idx,
-                    subsong_idx=subsong_idx,
-                    order_idx=order,
-                    row=row,
-                    start_sec=time_sec,
-                    end_sec=end_sec,
-                    ticks=row_ticks,
-                    tick_hz=hz,
-                    cells=self._snapshot_row_cells(sub, order, row) if include_cells else (),
-                ),
-                loop_iteration=loop_iter,
-            )
+            if yield_steps:
+                cells_tuple: tuple[CellView, ...] = ()
+                if include_cells:
+                    cells_tuple = tuple(
+                        CellView(
+                            order,
+                            row,
+                            ch,
+                            cached_order_tids[ch],
+                            c.note,
+                            c.instrument,
+                            c.volume,
+                            c.effects,
+                        )
+                        for ch, c in enumerate(row_raw_cells)
+                    )
+                raw_cells: tuple[tuple[int, int, int, Cell], ...] | None = None
+                if include_raw_cells:
+                    raw_cells = tuple(
+                        (ch, order, row, c)
+                        for ch, c in enumerate(row_raw_cells)
+                        if c is not _EMPTY_CELL
+                    )
+                yield _SimulatedStep(
+                    row_view=PlaybackRowView(
+                        visit_idx=visit_idx,
+                        subsong_idx=subsong_idx,
+                        order_idx=order,
+                        row=row,
+                        start_sec=time_sec,
+                        end_sec=end_sec,
+                        ticks=row_ticks,
+                        tick_hz=hz,
+                        cells=cells_tuple,
+                    ),
+                    loop_iteration=trk.loop_iter,
+                    raw_cells=raw_cells,
+                )
             time_sec = end_sec
             total_ticks += row_ticks
             visit_idx += 1
@@ -921,20 +874,24 @@ class A2MSong(Song):
             elif pos_jump is not None:
                 loop_start = [0] * n_ch
                 loop_rem = [{} for _ in range(n_ch)]
+                has_active_loop = False
                 nxt_row = pat_break if pat_break is not None else 0
-                nxt_opt, _ = _resolve_order(pos_jump)
+                nxt_opt, _ = _resolve_order_jump_chain(order_jumps, n_orders, pos_jump, max_orders=A2M_MAX_ORDERS)
                 if nxt_opt is None:
-                    _finish_non_loop("order_end")
+                    trk.finish_non_loop("order_end", elapsed=time_sec, total_ticks=total_ticks, visit_idx=visit_idx)
                     break
                 order = nxt_opt
                 row = nxt_row
             elif pat_break is not None or row + 1 >= patt_len:
                 loop_start = [0] * n_ch
                 loop_rem = [{} for _ in range(n_ch)]
+                has_active_loop = False
                 nxt_row = pat_break if pat_break is not None else 0
-                nxt_opt, _used_jump = _resolve_order(order + 1)
+                nxt_opt, _used_jump = _resolve_order_jump_chain(
+                    order_jumps, n_orders, order + 1, max_orders=A2M_MAX_ORDERS
+                )
                 if nxt_opt is None:
-                    _finish_non_loop("order_end")
+                    trk.finish_non_loop("order_end", elapsed=time_sec, total_ticks=total_ticks, visit_idx=visit_idx)
                     break
                 order = nxt_opt
                 row = nxt_row
@@ -944,30 +901,6 @@ class A2MSong(Song):
             if speed_update and order == first_order and row == 0:
                 tempo = self._tempo
                 speed = self._speed
-
-    def iter_playback_rows(
-        self,
-        *,
-        subsong: int | None = None,
-        include_cells: bool = False,
-        max_steps: int = 250_000,
-        start_order: int | None = None,
-    ) -> Iterator[PlaybackRowView]:
-        """Simulate AdLib Tracker II playback including order jumps, ``Bxx``, ``Dxx``, ``Exx``, ``Fxx``, ``ZCx/ZDx``, and ``&0x/&1x``.
-
-        Pass ``start_order`` to override ``subsong.start_order``.
-        """
-        sub_idx, sub = self._resolve_subsong(subsong)
-        want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
-        start_ord = self._validate_start_order(sub, start_order)
-        for step in self._simulate_playback_rows(
-            sub_idx,
-            start_order=start_ord,
-            max_loops=1,
-            max_steps=steps_limit,
-            include_cells=want_cells,
-        ):
-            yield step.row_view
 
     def export_instrument(self, index: int) -> A2MInstrument:
         """Return a standalone deep copy of the instrument at 0-based slot ``index``.

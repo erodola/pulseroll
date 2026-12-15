@@ -11,7 +11,7 @@ from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import RawBlock, Subsong
+from ...types import Cell, RawBlock, Subsong
 from ...views import CellView
 from .blocks import (
     CANONICAL_FTM_VERSION,
@@ -49,6 +49,7 @@ class FTMSong(Song):
     MAX_INSTRUMENTS = 64
     _DIFF_SKIP = frozenset({"file_version"})
     _DIFF_PROPERTIES = ("variant", "machine", "engine_speed")
+    _HOLD_INSTRUMENT_VALUE = FTM_INST_HOLD
 
     def __init__(
         self,
@@ -322,7 +323,7 @@ class FTMSong(Song):
     def _echo_buffer_includes_cut_release(self) -> bool:
         return True
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         release: int | None = None
