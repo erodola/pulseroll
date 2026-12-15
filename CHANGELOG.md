@@ -4,6 +4,19 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-15
+
+Surgical follow-up fixes for `v1.2.3` skip-parsers, Furnace 2-slot timing `state_key`, VT2 TurboSound dual-chip edge cases, stream-sniffing edge cases, and docs/shim polish (`#148`, `#149`).
+
+### Fixed
+- **GoatTracker & RAD skip-parser parity (`#148`)**: Truncated GoatTracker `_scan_gt2_variant` header strings at the first embedded NUL byte (matching `read_fixed_str(strip_nul=True)`) and dropped dead `GTS2` speed-table interning; validated RLE-expanded RAD descriptions against `_MAX_DESC_BYTES` in `_scan_rad_raw` and aligned duplicate empty riff ID rejection across `_scan_rad_raw` and `_parse_rad_raw`.
+- **Furnace 2-slot `state_key` (`#148`)**: Keyed steady-state cycle detection on effective two-slot mode (`speed_count >= 2 or seen_09`) and pre-scanned `09xx` before updating `speed_count`, eliminating phantom intros on 2-slot swing songs and same-row `0F`+`09` rows.
+- **VT2 TurboSound dual-chip edge cases (`#148`)**: Checked `sub1.start_order == sub2.start_order` in `_chips_share_identical_timing()`, set `clamp_song_end` whenever `max_seconds` did not actually cap the horizon, checked `second_chip` for `has_notes` on hidden subsongs while forwarding `max_steps`, and replaced `round()` merge keys with exact integer-tick / epsilon-aware streaming merge to eliminate float tie-breaking drift at `48828 mHz`.
+- **Stream sniffing & oversized non-seekable streams (`#149`)**: Handled `[Module]` split across the 4096-byte peek boundary in `_might_be_vt2_head()`, propagated `item_label` in oversized stream error messages (`"Instrument file..."` vs `"Module file..."`), and retained already-read prefix bytes on oversized non-seekable streams so `detected_format`/`loader` match seekable streams.
+
+### Changed
+- **Docs & dead-code cleanup (`#149`)**: Fixed 2 Sphinx cross-references on `VT2Song`, updated benchmark operation counts in `README.md` and `benchmarks/README.md`, removed dead `_LoopTracker` methods and the legacy `outcome_out` parameter from `timing.py`, and added unit coverage for dense `Track._peek_fast()`.
+
 ## [1.2.3] - 2026-12-15
 
 Bug fixes, architectural unification, and substantial performance & memory optimizations across the simulation, timeline, analysis, and probing layers (`#141`, `#142`, `#143`, `#144`, `#145`, `#146`).

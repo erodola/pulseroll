@@ -174,12 +174,6 @@ class _LoopTracker:
             self.outcome = _EMPTY_OUTCOME
         return self.outcome
 
-    def record_order(self, order_idx: int) -> None:
-        self.visited_orders.add(order_idx)
-
-    def record_orders(self, orders: Iterable[int]) -> None:
-        self.visited_orders.update(orders)
-
     def check_state(
         self,
         state_key: Any,
@@ -461,7 +455,6 @@ def _simulate_with_outcome(
     *,
     max_loops: int = 1,
     max_steps: int = 250_000,
-    outcome_out: list[_PlaybackOutcome] | None = None,
     steady_state_loops: bool = False,
     tracker: _LoopTracker | None = None,
     yield_rows: bool = True,
@@ -479,13 +472,8 @@ def _simulate_with_outcome(
     trk = tracker if tracker is not None else _LoopTracker(max_loops=loops_limit)
     trk.max_loops = loops_limit
 
-    def _sync_outcome_out() -> None:
-        if outcome_out is not None and not outcome_out and trk.outcome is not None:
-            outcome_out.append(trk.outcome)
-
     if n_orders == 0:
         trk.record_empty()
-        _sync_outcome_out()
         return
 
     tick_hz = validate_float(setup.tick_hz, min_value=0.001, name="tick_hz")
@@ -510,7 +498,6 @@ def _simulate_with_outcome(
         first_opt, _ = order_resolver(order_idx)
         if first_opt is None:
             trk.record_empty()
-            _sync_outcome_out()
             return
         order_idx = first_opt
 
@@ -551,7 +538,6 @@ def _simulate_with_outcome(
         if order_idx >= n_orders or order_idx < 0:
             if rules.stop_at_order_end and order_idx >= n_orders:
                 trk.finish_non_loop("order_end", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
-                _sync_outcome_out()
                 return
             order_idx = restart_order
             row = 0
@@ -568,7 +554,6 @@ def _simulate_with_outcome(
             consecutive_empty += 1
             if consecutive_empty >= n_orders:
                 trk.finish_non_loop("empty", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
-                _sync_outcome_out()
                 return
             order_idx += 1
             row = 0
@@ -628,7 +613,6 @@ def _simulate_with_outcome(
             reason=last_cycle_cause,
             order_for_visited=order_idx,
         ):
-            _sync_outcome_out()
             return
 
         jump_target: int | None = None
@@ -705,7 +689,6 @@ def _simulate_with_outcome(
         if halt:
             if rules.halt_stops_immediately:
                 trk.finish_non_loop("halt", elapsed=elapsed, total_ticks=total_ticks, visit_idx=visit_idx)
-                _sync_outcome_out()
                 return
             pending_halt = True
 
@@ -732,7 +715,6 @@ def _simulate_with_outcome(
                 total_ticks=total_ticks,
                 visit_idx=visit_idx,
             )
-            _sync_outcome_out()
             return
         order_idx = nxt_order
 

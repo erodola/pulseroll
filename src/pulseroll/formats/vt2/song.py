@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import heapq
 import math
 import os
 import weakref
@@ -445,7 +444,7 @@ class VT2Song(Song):
     ) -> float:
         """Compute playback duration in seconds (spanning both chips on TurboSound modules).
 
-        :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
+        :param subsong: 0-based subsong index (defaults to :attr:`~pulseroll.song.Song.current_subsong`).
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
         :param start_order: Optional 0-based order index overriding ``subsong.start_order``.
             On TurboSound modules, if ``start_order`` is at or beyond ``second_chip.n_orders``
@@ -539,7 +538,13 @@ class VT2Song(Song):
         )
         return self._combine_two_outcomes(outcome1, outcome2)
 
-    def _extra_subsong_has_notes(self, sub_idx: int, *, start_order: int | None = None) -> bool:
+    def _extra_subsong_has_notes(
+        self,
+        sub_idx: int,
+        *,
+        start_order: int | None = None,
+        max_steps: int = 250_000,
+    ) -> bool:
         del sub_idx
         chip2 = self._second_chip
         if chip2 is None:
@@ -547,7 +552,7 @@ class VT2Song(Song):
         sub2 = chip2.subsongs[0]
         if sub2.n_orders == 0 or (start_order is not None and start_order >= sub2.n_orders):
             return False
-        out2 = chip2._simulate_outcome(0, start_order=start_order, steady_state_loops=True)
+        out2 = chip2._simulate_outcome(0, start_order=start_order, max_steps=max_steps, steady_state_loops=True)
         for o in out2.visited_orders:
             order_row = sub2.orders._rows[o]
             for ch, tid in enumerate(order_row):
@@ -583,12 +588,13 @@ class VT2Song(Song):
             counts.append(r_cnt)
         return counts
 
-    def _chips_share_identical_timing(self, chip2: VT2Song) -> bool:
+    def _chips_share_identical_timing(self, chip2: VT2Song, *, start_order: int | None = None) -> bool:
         sub1 = self.subsongs[0]
         sub2 = chip2.subsongs[0]
         if (
             sub1.n_orders == 0
             or sub1.n_orders != sub2.n_orders
+            or (start_order is None and sub1.start_order != sub2.start_order)
             or sub1.restart_order != sub2.restart_order
             or self._int_freq != chip2._int_freq
             or self._speed != chip2._speed
@@ -597,6 +603,34 @@ class VT2Song(Song):
         if self._order_row_counts(sub1) != self._order_row_counts(sub2):
             return False
         return not self._has_speed_effects(sub1) and not self._has_speed_effects(sub2)
+
+    @staticmethod
+    def _merge_dual_chip_events(
+        it1: Iterator[NoteEvent],
+        it2: Iterator[NoteEvent],
+        *,
+        same_clock: bool,
+    ) -> Iterator[NoteEvent]:
+        """Merge Chip 1 (ch 0..2) and Chip 2 (ch 3..5) event streams in exact chronological order."""
+        e1 = next(it1, None)
+        e2 = next(it2, None)
+        while e1 is not None and e2 is not None:
+            if same_clock:
+                take_first = e1.start_tick <= e2.start_tick
+            else:
+                take_first = e1.start_seconds <= e2.start_seconds + 1e-9
+            if take_first:
+                yield e1
+                e1 = next(it1, None)
+            else:
+                yield e2
+                e2 = next(it2, None)
+        if e1 is not None:
+            yield e1
+            yield from it1
+        elif e2 is not None:
+            yield e2
+            yield from it2
 
     def iter_note_events(
         self,
@@ -618,7 +652,7 @@ class VT2Song(Song):
         chronologically by ``(start_seconds, channel)``. Pass ``include_second_chip=False``
         to stream Chip 1 alone.
 
-        :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
+        :param subsong: 0-based subsong index (defaults to :attr:`~pulseroll.song.Song.current_subsong`).
         :param max_loops: Number of steady-state loop iterations to simulate (default ``1``).
         :param max_seconds: Optional playback horizon in seconds.
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
@@ -663,9 +697,9 @@ class VT2Song(Song):
                 legato_mode=legato_mode,
             )
 
-        # Fast path: when both chips share identical timing, order count, restart order,
+        # Fast path: when both chips share identical timing, order count, start/restart order,
         # per-order row lengths, and have no Bxxx speed commands, skip both pre-passes.
-        if self._chips_share_identical_timing(chip2):
+        if self._chips_share_identical_timing(chip2, start_order=start_ord):
             loops1 = loops2 = loops_limit
             cap1 = cap2 = sec_limit
             clamp_song_end1 = clamp_song_end2 = False
@@ -684,30 +718,30 @@ class VT2Song(Song):
             )
             combined = self._combine_two_outcomes(o1, o2)
             if combined.loops and combined.loop_seconds > 0.0:
-                target_horizon = combined.intro_seconds + loops_limit * combined.loop_seconds
+                natural_target = combined.intro_seconds + loops_limit * combined.loop_seconds
             else:
-                target_horizon = combined.total_seconds
-            if sec_limit is not None:
-                target_horizon = min(target_horizon, sec_limit)
+                natural_target = combined.total_seconds
+            eps = 1e-9
+            capped_by_sec_limit = sec_limit is not None and sec_limit <= natural_target + eps
+            target_horizon = min(natural_target, sec_limit) if sec_limit is not None else natural_target
 
             def _chip_loops_and_cap(out: _PlaybackOutcome) -> tuple[int, float | None, bool]:
                 if not out.loops or out.loop_seconds <= 0.0:
                     return loops_limit, sec_limit, False
                 natural_h = out.intro_seconds + loops_limit * out.loop_seconds
-                eps = 1e-9
                 if natural_h + eps < target_horizon:
                     needed = max(
                         loops_limit,
                         math.ceil((target_horizon - out.intro_seconds - eps) / out.loop_seconds),
                     )
                     extended_h = out.intro_seconds + needed * out.loop_seconds
-                    if sec_limit is not None:
+                    if capped_by_sec_limit:
                         return needed, target_horizon, False
                     if extended_h > target_horizon + eps:
                         return needed, target_horizon, True
                     return needed, None, False
                 if natural_h > target_horizon + eps:
-                    if sec_limit is not None:
+                    if capped_by_sec_limit:
                         return loops_limit, target_horizon, False
                     return loops_limit, target_horizon, True
                 return loops_limit, sec_limit, False
@@ -747,7 +781,11 @@ class VT2Song(Song):
             )
             for ev in chip2_raw
         )
-        return heapq.merge(chip1_iter, chip2_iter, key=lambda e: (round(e.start_seconds, 12), e.channel))
+        return self._merge_dual_chip_events(
+            chip1_iter,
+            chip2_iter,
+            same_clock=(self._int_freq == chip2._int_freq),
+        )
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         tone_porta = any(

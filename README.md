@@ -134,7 +134,7 @@ song.export_instrument(slot).save("exported.fui")
 - **Bounded progressive probing**: `detect_format()` and `probe_file()` peek `<= 4 KiB` on uncompressed `.fur`/`.dmf` and unrecognized files, stream compressed `.fur`/`.dmf` headers in 64 KiB chunks, and enforce strict 64 MiB read/decompression limits in O(1) RAM on regular files and seekable streams.
 - **Lazy sparse patterns & assets**: Patterns store only non-empty rows (`Track._from_cells()`), and PCM samples / wavetables remain undecoded (`_pending`) until `.data`, `.to_floats()`, or `.to_numpy()` is accessed — untouched modules round-trip raw binary payloads directly.
 - **Slotted models & fast copies**: Core cells, effects, tracks, order matrices, and views use `__slots__` with dedicated `__copy__` / `__deepcopy__` fast paths and sparse `diff()` traversal.
-- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 10 formats and 14 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
+- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 10 formats and 16 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
 
 ## Verification & Compatibility
 
