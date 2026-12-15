@@ -596,9 +596,9 @@ def _scan_gt2_variant(
 
     pos = 4
     try:
-        title = data[4:36].rstrip(b"\x00").decode("latin-1")
-        author = data[36:68].rstrip(b"\x00").decode("latin-1")
-        copyright_text = data[68:100].rstrip(b"\x00").decode("latin-1")
+        title = data[4:36].split(b"\x00", 1)[0].decode("latin-1")
+        author = data[36:68].split(b"\x00", 1)[0].decode("latin-1")
+        copyright_text = data[68:100].split(b"\x00", 1)[0].decode("latin-1")
         pos = 100
 
         n_subsongs = data[pos]
@@ -644,13 +644,6 @@ def _scan_gt2_variant(
         ins_bytes = n_ins * (9 + MAX_GT_INSTR_NAME_LEN)
         if pos + ins_bytes > n:
             raise TruncatedDataError("Truncated GoatTracker 2 instrument table.")
-
-        speed_table_gts2: list[GoatTableEntry] | None = [] if is_gts2 else None
-        if is_gts2:
-            assert speed_table_gts2 is not None
-            for i in range(n_ins):
-                vib_param = data[pos + i * 25 + 6]
-                _intern_speed_table_entry(speed_table_gts2, vib_param, "finevib")
         pos += ins_bytes
 
         n_tables = 3 if is_gts2 else 4
@@ -705,15 +698,6 @@ def _scan_gt2_variant(
                     raise FormatError(
                         f"GoatTracker 2 pattern {pat_idx} row {(off - pos) // 4} command 0x{cmd_b:02X} exceeds 0x0F."
                     )
-                if is_gts2 and cmd_b in (_CMD_PORTAUP, _CMD_PORTADOWN, _CMD_TONEPORTA, _CMD_VIBRATO, _CMD_FUNKTEMPO):
-                    assert speed_table_gts2 is not None
-                    dat_b = data[off + 3]
-                    if cmd_b == _CMD_FUNKTEMPO:
-                        _intern_speed_table_entry(speed_table_gts2, dat_b, "funktempo")
-                    elif cmd_b == _CMD_VIBRATO:
-                        _intern_speed_table_entry(speed_table_gts2, dat_b, "finevib")
-                    else:
-                        _intern_speed_table_entry(speed_table_gts2, dat_b, "portamento")
                 off += 4
             pos += byte_len
 

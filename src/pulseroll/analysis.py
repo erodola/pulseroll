@@ -404,7 +404,7 @@ def discover_subsongs(
             if s_idx in group_set:
                 decl_has_notes = (
                     any(_order_has_content(song, s_idx, o, content_cache)[1] for o in decl_info.visited_orders)
-                    or song._extra_subsong_has_notes(s_idx, start_order=None)
+                    or song._extra_subsong_has_notes(s_idx, start_order=None, max_steps=steps_limit)
                 )
                 discovered.append(
                     DiscoveredSubsong(
@@ -445,7 +445,10 @@ def discover_subsongs(
             if not include_empty_flag and not new_has_any:
                 continue
 
-            has_notes = any(_order_has_content(song, rep_idx, o, content_cache)[1] for o in cand_info.visited_orders)
+            has_notes = (
+                any(_order_has_content(song, rep_idx, o, content_cache)[1] for o in cand_info.visited_orders)
+                or song._extra_subsong_has_notes(rep_idx, start_order=candidate, max_steps=steps_limit)
+            )
             discovered.append(
                 DiscoveredSubsong(
                     subsong=rep_idx,

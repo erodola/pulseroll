@@ -37,9 +37,10 @@ def _might_be_vt2_head(head: bytes, filename: str = "") -> bool:
     if b"\x00" in head:
         return False
     stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
-    if stripped[:8].lower() == b"[module]":
-        return True
-    return not stripped and filename.lower().endswith(".vt2")
+    if stripped:
+        low = stripped[:8].lower()
+        return low == b"[module]" or b"[module]".startswith(low)
+    return filename.lower().endswith(".vt2")
 
 
 def register() -> None:

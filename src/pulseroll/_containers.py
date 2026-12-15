@@ -887,6 +887,14 @@ def unwrap_source(
     )
 
 
+class _RawSizeExceededError(FormatError):
+    """Internal FormatError carrying the already-read prefix on oversized raw streams."""
+
+    def __init__(self, message: str, head: bytes) -> None:
+        super().__init__(message)
+        self.head = head
+
+
 def _read_unwrapped_stream_obj(
     source: BinaryIO,
     *,
@@ -919,7 +927,10 @@ def _read_unwrapped_stream_obj(
         if max_raw_bytes is not None:
             raw, eof = _io._read_exact(source, max_raw_bytes + 1)
             if not eof and len(raw) > max_raw_bytes:
-                raise FormatError(f"Module file exceeds maximum allowed size ({max_raw_bytes} bytes).")
+                raise _RawSizeExceededError(
+                    f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+                    head,
+                )
             return raw, None
         return _io._coerce_stream_bytes(source.read(), source), None
 
@@ -958,11 +969,17 @@ def _read_unwrapped_stream_obj(
     if max_raw_bytes is not None:
         rem = max_raw_bytes - len(head) + 1
         if rem <= 0:
-            raise FormatError(f"Module file exceeds maximum allowed size ({max_raw_bytes} bytes).")
+            raise _RawSizeExceededError(
+                f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+                head,
+            )
         tail, tail_eof = _io._read_exact(source, rem)
         full = head + tail
         if not tail_eof and len(full) > max_raw_bytes:
-            raise FormatError(f"Module file exceeds maximum allowed size ({max_raw_bytes} bytes).")
+            raise _RawSizeExceededError(
+                f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+                head,
+            )
         return full, None
     tail = _io._coerce_stream_bytes(source.read(), source)
     return head + tail, None
@@ -1079,6 +1096,14 @@ def inspect_stream(
                 known_extensions=known_extensions,
                 item_label=item_label,
                 detected_container=detected_container,
+            )
+        except _RawSizeExceededError as exc:
+            return StreamInspection(
+                data=exc.head,
+                name=name,
+                is_complete=False,
+                exceeded=True,
+                container_kind=detected_container[0] if detected_container else None,
             )
         except (FormatError, UnsupportedFormatError) as exc:
             return StreamInspection(

@@ -523,6 +523,7 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
     # Riffs (v2.1 only)
     riffs: dict[tuple[int, int], RADRiff] = {}
     if is_v2:
+        seen_riff_ids: set[int] = set()
         while True:
             if r.remaining < 1:
                 raise TruncatedDataError("Truncated RAD v2 riff table.")
@@ -535,9 +536,10 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
                 raise FormatError(
                     f"Invalid RAD v2 riff ID 0x{riff_id:02X} (track={riff_track}, chan={riff_chan})."
                 )
-            key = (riff_track, riff_chan)
-            if key in riffs:
+            if riff_id in seen_riff_ids:
                 raise FormatError(f"Duplicate RAD v2 riff ID 0x{riff_id:02X}.")
+            seen_riff_ids.add(riff_id)
+            key = (riff_track, riff_chan)
             r_cells, r_retrig = _parse_v2_pattern(
                 r,
                 allow_chan_ge_9=True,
@@ -749,6 +751,12 @@ def _scan_rad_raw(data: bytes) -> dict[str, object]:
         desc_len = nul_pos - pos
         if desc_len > _MAX_DESC_BYTES:
             raise FormatError(f"RAD description ({desc_len} bytes) exceeds {_MAX_DESC_BYTES}-byte limit.")
+        if desc_len * 31 > _MAX_DESC_BYTES:
+            decoded_len = 0
+            for b in data[pos:nul_pos]:
+                decoded_len += b if 0x02 <= b <= 0x1F else 1
+                if decoded_len > _MAX_DESC_BYTES:
+                    raise FormatError(f"RAD decoded description exceeds {_MAX_DESC_BYTES}-byte limit.")
         pos = nul_pos + 1
 
     n_instruments = 0

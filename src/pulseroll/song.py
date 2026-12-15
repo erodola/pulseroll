@@ -1109,9 +1109,15 @@ class Song(ABC):
         del sub_idx, start_order, max_steps
         return outcome1
 
-    def _extra_subsong_has_notes(self, sub_idx: int, *, start_order: int | None = None) -> bool:
+    def _extra_subsong_has_notes(
+        self,
+        sub_idx: int,
+        *,
+        start_order: int | None = None,
+        max_steps: int = 250_000,
+    ) -> bool:
         """Return ``True`` if an auxiliary chip (e.g. VT2 TurboSound ``second_chip``) carries notes."""
-        del sub_idx, start_order
+        del sub_idx, start_order, max_steps
         return False
 
     def _timing_setup_with_start(self, subsong_idx: int, start_order: int | None) -> TimingSetup:

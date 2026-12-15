@@ -4,7 +4,7 @@
 
 ## 1. Reproducible Micro-Benchmark Suite (`benchmarks/micro.py`)
 
-Benchmarks every core operation (`probe_path`, `probe_stream`, `load`, `save_untouched`, `save_edited`, `copy`, `diff_same`, `diff_edit`, `iter_cells`, `iter_effects`, `decode_effect`, `to_ascii`, `duration`, `bulk_edit`) across all 10 supported formats (`fur`, `ftm`, `ahx`, `hvl`, `dmf`, `vt2`, `sng`, `btm`, `rad`, `a2m`) using deterministic synthetic stress modules.
+Benchmarks every core operation (`probe_path`, `probe_stream`, `load`, `save_untouched`, `save_edited`, `copy`, `diff_same`, `diff_edit`, `iter_cells`, `iter_effects`, `decode_effect`, `to_ascii`, `duration`, `get_loop_info`, `iter_note_events`, `bulk_edit`) across all 10 supported formats (`fur`, `ftm`, `ahx`, `hvl`, `dmf`, `vt2`, `sng`, `btm`, `rad`, `a2m`) using deterministic synthetic stress modules.
 
 Each case records median and p95 latency (`time.perf_counter`), peak Python heap allocation (`tracemalloc`), and a deterministic SHA-256 output digest so optimizations can be verified for exact behavioral equivalence.
 

@@ -304,7 +304,7 @@ def test_loop_info_and_discovery_across_all_10_formats_and_fixtures() -> None:
 
 def test_audit_regressions_loop_info_and_discovery() -> None:
     from pulseroll import EventKind, TimingEvent, TimingSetup, Track
-    from pulseroll.timing import _PlaybackOutcome, _simulate_with_outcome
+    from pulseroll.timing import _LoopTracker, _simulate_with_outcome
 
     # 1. Shared OrderMatrix in multi-subsong AHX / HVL: unioned reachability, no duplicate discovery
     ahx_ms = AHXSong(n_rows=4, speed_multiplier=1)
@@ -418,11 +418,11 @@ def test_audit_regressions_loop_info_and_discovery() -> None:
             return [TimingEvent(EventKind.LOOP_END, arg=1, channel=0)]
         return []
 
-    out: list[_PlaybackOutcome] = []
+    trk = _LoopTracker(max_loops=1)
     setup = TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 4, row_events=_seq_loop_events)
-    rows = [p.row for p, _ in _simulate_with_outcome(setup, max_loops=1, outcome_out=out)]
+    rows = [p.row for p, _ in _simulate_with_outcome(setup, max_loops=1, tracker=trk)]
     assert rows == [0, 1, 0, 1, 2, 3, 2, 3]
-    assert out and out[0].loops is True and out[0].termination_reason == "order_wrap"
+    assert trk.outcome is not None and trk.outcome.loops is True and trk.outcome.termination_reason == "order_wrap"
 
 
 def test_v121_timing_loop_simulators_and_discovery_regressions() -> None:
@@ -654,7 +654,7 @@ def test_v121_timing_loop_simulators_and_discovery_regressions() -> None:
 
 def test_v122_timing_discovery_goattracker_and_coverage_regressions() -> None:
     from pulseroll import Effect, EventKind, LoopRules, TimingEvent, TimingSetup, Track
-    from pulseroll.timing import _PlaybackOutcome, _simulate_with_outcome
+    from pulseroll.timing import _LoopTracker, _simulate_with_outcome
 
     # 1. #136(1): Explicit 0B00 / RAD order_jumps with mid-loop speed change must report backward_jump, NOT order_wrap
     fur = FurnaceSong(n_rows=4, speeds=(6,))
@@ -790,16 +790,21 @@ def test_v122_timing_discovery_goattracker_and_coverage_regressions() -> None:
             return [TimingEvent(EventKind.SET_VIRTUAL_TEMPO, arg=75, arg2=150)]
         return []
 
-    vt_out: list[_PlaybackOutcome] = []
+    vt_trk = _LoopTracker(max_loops=1)
     list(
         _simulate_with_outcome(
             TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 4, row_events=_vt_ev, tick_hz=60.0, speeds=(6,)),
             max_loops=1,
-            outcome_out=vt_out,
+            tracker=vt_trk,
             steady_state_loops=True,
         )
     )
-    assert vt_out and vt_out[0].loops is True and vt_out[0].intro_ticks == 12 and vt_out[0].loop_ticks == 24
+    assert (
+        vt_trk.outcome is not None
+        and vt_trk.outcome.loops is True
+        and vt_trk.outcome.intro_ticks == 12
+        and vt_trk.outcome.loop_ticks == 24
+    )
 
     for rules, evs in (
         (
@@ -815,14 +820,18 @@ def test_v122_timing_discovery_goattracker_and_coverage_regressions() -> None:
             lambda _o, r: [TimingEvent(EventKind.BREAK_ROW, arg=0)] if r == 0 else [],
         ),
     ):
-        o_end: list[_PlaybackOutcome] = []
+        o_end_trk = _LoopTracker(max_loops=1)
         list(
             _simulate_with_outcome(
                 TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 4, row_events=evs, loop_rules=rules),
-                outcome_out=o_end,
+                tracker=o_end_trk,
             )
         )
-        assert o_end and o_end[0].loops is False and o_end[0].termination_reason == "order_end"
+        assert (
+            o_end_trk.outcome is not None
+            and o_end_trk.outcome.loops is False
+            and o_end_trk.outcome.termination_reason == "order_end"
+        )
 
     # RAD out-of-range jump target and mid-song jump cycle
     rad_oor = RADSong()

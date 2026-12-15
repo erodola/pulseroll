@@ -233,17 +233,22 @@ class FurnaceSong(Song):
                 speed_count=int(state["speed_count"]),
                 seen_09=bool(state["seen_09"]),
             )
-            for fx in fxs:
-                val = 0 if fx.param is None else fx.param
-                if fx.code == "09":
-                    if has_grooves:
+            if not has_grooves:
+                has_09_nonzero = any(fx.code == "09" and (fx.param or 0) >= 1 for fx in fxs)
+                has_09_any = has_09_nonzero or any(fx.code == "09" for fx in fxs)
+                if has_09_nonzero:
+                    state["seen_09"] = True
+                if (bool(state["seen_09"]) or has_09_any) and any(
+                    fx.code == "0F" and (fx.param or 0) >= 1 for fx in fxs
+                ):
+                    if int(state["speed_count"]) < 2:
+                        state["speed_count"] = 2
+            else:
+                for fx in fxs:
+                    if fx.code == "09":
+                        val = 0 if fx.param is None else fx.param
                         if 0 <= val < len(grooves_tuple):
                             state["speed_count"] = len(grooves_tuple[val])
-                    elif val >= 1:
-                        state["seen_09"] = True
-                elif fx.code == "0F" and val >= 1:
-                    if bool(state["seen_09"]) and int(state["speed_count"]) < 2:
-                        state["speed_count"] = 2
             return events
 
         return TimingSetup(
@@ -257,7 +262,7 @@ class FurnaceSong(Song):
             start_order=sub.start_order,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
-            state_key=lambda: (state["speed_count"], state["seen_09"]),
+            state_key=lambda: (int(state["speed_count"]) >= 2) or ((not has_grooves) and bool(state["seen_09"])),
         )
 
     def export_instrument(self, index: int) -> FurnaceInstrument:
