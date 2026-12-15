@@ -53,3 +53,27 @@
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
 - Typed feature dataclasses for `FM` (OPN2/OPM/OPL/OPLL/OPZ), `MA`/`O1`–`O4` macros, `64` (C64/SID), `GB` (Game Boy), `SM` (Amiga/sample map), `LD` (OPL drums), `SN` (SNES), `N1` (Namco 163), `FD` (FDS/Virtual Boy), `WS` (wavetable synth), and `NE` (NES DPCM map), plus lossless `RawFeatureBlock` pass-through for all other chip features.
 - Lazy sparse `Track._from_cells()` patterns and lazy `_pending` sample/wavetable decoding.
+
+## Compressed Single-Module Containers
+
+All 10 module formats can be probed and loaded transparently when wrapped in `.gz`, `.bz2`,
+`.xz`, `.lzma`, or single-module `.zip` containers (skipping non-module metadata files such
+as `.txt`, `.nfo`, `file_id.diz`, and `__MACOSX`, rejecting multi-module `.zip` archives with
+`UnsupportedFormatError`, and enforcing bounded `max_decompressed_bytes` decompression limits).
+
+## Standalone Instrument & Patch Formats
+
+| Extension | Format | Class | Song Integration |
+|---|---|---|---|
+| `.fui` | Furnace (`FINS` modern & `-Furnace instr.-` legacy, raw or zlib-compressed) | `FurnaceInstrument` | `FurnaceSong.export_instrument()` / `import_instrument()` (instrument record only; song wavetable/sample pools are not remapped) |
+| `.fti` | FamiTracker / 0CC / Dn-FTM (`FTI` v2.0–v2.5; 2A03, VRC6, VRC7, FDS, N163, S5B) | `FTMInstrument` | `FTMSong.export_instrument()` / `import_instrument()` |
+| `.dmp` | DefleMask preset (v1–v11; FM, STD, C64, Game Boy; no wire name field) | `DMFInstrument` | `DMFSong.export_instrument()` / `import_instrument()` |
+| `.bti` | BambooTracker (`BambooTrackerIst`; FM, SSG, ADPCM, Drumkit) | `BTMInstrument` | `BambooTrackerSong.export_instrument()` / `import_instrument()` |
+| `.ins` | GoatTracker 2 (`GTI5`, legacy `GTI4`/`GTI3`/`GTI2`/`GTI!`) | `GoatInstrument` | `GoatTrackerSong.export_instrument()` / `import_instrument()` |
+| `.a2i` | AdLib Tracker II (`_A2ins_` v1–v10; 2-op & 4-op; pure `.a2i` without `fmreg_table`/`.a2f` macro blocks) | `A2MInstrument` | `A2MSong.export_instrument()` / `import_instrument()` |
+| `.sbi` | Sound Blaster OPL2/OPL3 (`SBI\x1a`, `2OP\x1a`, `4OP\x1a`) | `SBIInstrument` | `A2MSong` & `RADSong` `import_instrument()` + converter methods |
+| `.ibk` | Sound Blaster 128-patch OPL2 bank (`IBK\x1a`, 3204 bytes) | `IBKBank` | Iterable, indexable 128-slot bank of 2-op `SBIInstrument` patches |
+
+Canonical `detect_format()` / `ProbeResult.detected_format` identifiers are: `"fur"`, `"ftm"`,
+`"ahx"`, `"hvl"`, `"dmf"`, `"vt2"`, `"goattracker"`, `"btm"`, `"rad"`, and `"a2m"`.
+For `FTMSong`, valid `variant` values are `"ftm"`, `"0cc"`, and `"dn"`.

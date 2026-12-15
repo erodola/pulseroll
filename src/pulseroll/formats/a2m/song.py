@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
+
+if TYPE_CHECKING:
+    from ..opl import SBIInstrument
 
 from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
@@ -778,14 +781,96 @@ class A2MSong(Song):
                 tempo = self._tempo
                 speed = self._speed
 
+    def export_instrument(self, index: int) -> A2MInstrument:
+        """Return a standalone deep copy of the instrument at 0-based slot ``index``.
+
+        If ``index`` is the primary slot of an active 4-op pair ``(index, index + 1)``,
+        the companion voice is attached to :attr:`~A2MInstrument.second_voice` so
+        ``.to_bytes()`` / ``.save()`` emits a complete 4-op ``.a2i`` file.
+        """
+        import copy
+
+        if not self.instruments:
+            raise IndexError("A2MSong has no instruments.")
+        idx = validate_int(index, min_value=0, name="index")
+        if idx >= len(self.instruments):
+            raise IndexError(f"A2MSong instrument index {idx} out of range (0..{len(self.instruments) - 1}).")
+        cloned = copy.deepcopy(self.instruments[idx])
+        if idx in self._active_4op_pairs() and idx + 1 < len(self.instruments):
+            cloned.second_voice = copy.deepcopy(self.instruments[idx + 1])
+            cloned.second_voice.second_voice = None
+        return cloned
+
+    def import_instrument(self, inst: A2MInstrument | SBIInstrument, *, index: int | None = None) -> int:
+        """Import an :class:`A2MInstrument` (or :class:`~pulseroll.SBIInstrument`) into this song.
+
+        If ``inst.second_voice`` is set (4-op ``.a2i`` or ``4OP\\x1a`` ``.sbi``),
+        inserts both consecutive slots ``(slot, slot + 1)`` and registers the pair
+        in :attr:`ins_4op_flags`, clearing any conflicting prior 4-op pairings.
+        Returns the 0-based primary slot index.
+        """
+        import copy
+
+        from ..opl import SBIInstrument
+
+        if isinstance(inst, SBIInstrument):
+            inst = inst.to_a2m_instrument()
+        elif not isinstance(inst, A2MInstrument):
+            raise TypeError(f"Expected A2MInstrument or SBIInstrument, got {type(inst).__name__}.")
+
+        cloned = copy.deepcopy(inst)
+        second = cloned.second_voice
+        cloned.second_voice = None
+        needed = 2 if second is not None else 1
+
+        if index is None:
+            if len(self.instruments) + needed > A2M_MAX_INSTRUMENTS:
+                raise ValueError(f"A2MSong instrument count cannot exceed {A2M_MAX_INSTRUMENTS}.")
+            slot = len(self.instruments)
+        else:
+            max_slot = A2M_MAX_INSTRUMENTS - needed
+            slot = validate_int(index, min_value=0, max_value=min(len(self.instruments), max_slot), name="index")
+
+        def _write_4op_pairs(pairs: set[int]) -> None:
+            ordered = sorted(pairs)
+            buf = bytearray(_INS_4OP_FLAGS_SIZE)
+            capped = ordered[: min(len(ordered), _INS_4OP_FLAGS_SIZE - 1, 128)]
+            buf[0] = len(capped)
+            for k, p0 in enumerate(capped):
+                buf[1 + k] = p0 + 1
+            self.ins_4op_flags = bytes(buf)
+
+        existing_pairs = set(self._active_4op_pairs())
+        if second is None:
+            if slot == len(self.instruments):
+                self.instruments.append(cloned)
+            else:
+                self.instruments[slot] = cloned
+            # Clear any existing 4-op pairing that involved `slot` (either as primary or partner)
+            cleaned = {p0 for p0 in existing_pairs if p0 != slot and p0 + 1 != slot}
+            if cleaned != existing_pairs:
+                _write_4op_pairs(cleaned)
+            return slot
+
+        second.second_voice = None
+        while len(self.instruments) <= slot + 1:
+            self.instruments.append(A2MInstrument())
+        self.instruments[slot] = cloned
+        self.instruments[slot + 1] = second
+
+        # Remove any prior pair overlapping either `slot` or `slot + 1`, then register `slot`
+        cleaned = {p0 for p0 in existing_pairs if p0 not in (slot - 1, slot, slot + 1)}
+        cleaned.add(slot)
+        _write_4op_pairs(cleaned)
+        return slot
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        del filename
-        data = self._read_source_bytes(source)
+        data = self._read_source_bytes(source, filename=filename)
         load_a2m_into(self, data)
 
     def to_bytes(self) -> bytes:

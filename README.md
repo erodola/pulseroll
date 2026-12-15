@@ -17,7 +17,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader, editor, view, and ASCII dump.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove playback timing** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, and pattern loops).
-- **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through and 100% byte-for-byte save stability.
+- **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through, standalone patch I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`), transparent compressed-container loading (`.gz`, `.bz2`, `.xz`, `.lzma`, single-module `.zip`), and 100% byte-for-byte save stability.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge), strict bounds/anti-DoS hardening, PEP 561 `py.typed` typing annotations, and a frozen `v1.x` SemVer API.
 
 Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`, `.kss`) and raw timestamped register-write logs (`.vgm`, `.ym`, `.dro`, `.imf`) are explicitly out of scope.
@@ -110,6 +110,21 @@ raw = song.to_bytes()
 from_mem = load_song_from_bytes(raw, filename="track.fur")
 from_stream = load_song(io.BytesIO(raw), filename="track.fur")
 assert from_mem.diff(from_stream) == []
+```
+
+### 4. Compressed Containers & Standalone Instrument Patches
+
+```python
+from pulseroll import load_instrument, load_song, probe_instrument
+
+# Transparently load single-module .gz, .bz2, .xz/.lzma, or .zip archives
+song = load_song("track.fur.zip")
+
+# Probe, load, edit, save, and attach standalone patches (.fui/.fti/.dmp/.bti/.ins/.a2i/.sbi/.ibk)
+info = probe_instrument("lead.fui")
+patch = load_instrument("lead.fui")
+slot = song.import_instrument(patch)
+song.export_instrument(slot).save("exported.fui")
 ```
 
 ## Performance, Memory & Laziness

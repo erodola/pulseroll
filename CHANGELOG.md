@@ -4,6 +4,20 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+Standalone chip instrument & patch file I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`) and transparent compressed-container loading (`.gz`, `.bz2`, `.xz`/`.lzma`, single-module `.zip`) (`#84`, `#87`, `#114`, `#115`, `#116`).
+
+### Added
+- **Transparent compressed-container loading (`#84`, `#114`)**:
+  - Added stdlib-only container detection and bounded streaming extraction for `.gz`, `.bz2`, `.xz`/`.lzma`, and single-module `.zip` archives in `detect_format()`, `probe_file()`, `load_song()`, `detect_format_from_bytes()`, `probe_bytes()`, `load_song_from_bytes()`, and direct `Song.from_file()` / `Song.load()` / `Song.from_bytes()` calls across all 10 module formats.
+  - Magic-byte detection runs first (respecting inner archive member names, RFC 1952 gzip `FNAME` metadata, and stripped container suffixes for extension fallback), seekable stream positions are preserved on `detect_format()` / `probe_file()`, non-seekable streams and POSIX FIFOs stream in a single open without double-opening or seeking, `ProbeResult.metadata` reports `"container"` (and `"archive_member"` for `.zip`), non-module metadata files (`.txt`, `.nfo`, `file_id.diz`, `__MACOSX`, etc.) are skipped inside `.zip`, and multi-module `.zip` archives raise `UnsupportedFormatError`.
+  - Configurable `max_decompressed_bytes` (64 MiB default) bounds both decompressed output and C-heap LZMA/Zstd decoder dictionary/window allocations (`LZMADecompressor(..., memlimit=...)` plus pre-checks for `ZIP_LZMA` and `ZIP_ZSTANDARD` frame headers), normalizing all malformed archive errors cleanly to `FormatError`.
+- **Standalone chip instrument & patch file I/O (`#87`, `#115`, `#116`)**:
+  - Added top-level auto-detecting APIs: `InstrumentProbeResult`, `detect_instrument_format()`, `detect_instrument_format_from_bytes()`, `probe_instrument()`, `probe_instrument_bytes()`, `load_instrument()`, and `load_instrument_from_bytes()` (also supporting compressed single-patch containers).
+  - Added format-native `from_bytes()`, `from_file()`, `to_bytes()`, and `save()` across `.fui` (`FurnaceInstrument`, raw and zlib-compressed modern `FINS` & legacy `-Furnace instr.-`), `.fti` (`FTMInstrument`, v2.0–v2.5 across 2A03/VRC6/VRC7/FDS/N163/S5B with embedded sequences & DPCM samples), `.dmp` (`DMFInstrument`, v1–v11 FM/STD/C64/GB), `.bti` (`BTMInstrument`, `BambooTrackerIst` FM/SSG/ADPCM/Drumkit with embedded properties & ADPCM samples), `.ins` (`GoatInstrument`, `GTI5` + legacy `GTI4`/`GTI3`/`GTI2`/`GTI!` with control-flow-preserving table slice jump relocation), `.a2i` (`A2MInstrument`, `_A2ins_` v1–v10 2-op & 4-op with CRC-16), `.sbi` (`SBIInstrument`, 2-op `SBI\x1a`/`2OP\x1a` & 4-op `4OP\x1a`), and `.ibk` (`IBKBank`, iterable/indexable 128-patch OPL2 bank).
+  - Added `export_instrument(index)` and `import_instrument(inst, *, index=None)` helpers on `FurnaceSong`, `FTMSong`, `DMFSong`, `BambooTrackerSong`, `GoatTrackerSong`, `A2MSong`, and `RADSong` (including direct `SBIInstrument` import into `A2MSong` and `RADSong`).
+
 ## [1.0.0] - 2026-12-15
 
 First stable production release of `pulseroll`, freezing the `v1.x` Semantic Versioning public API across all 10 supported chip-tracker formats (`#83`, `#102`, `#112`).

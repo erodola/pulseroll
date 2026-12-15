@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from typing import BinaryIO
 
+from ... import _io
 from ..._validation import validate_int
 
 __all__ = [
@@ -99,6 +102,10 @@ class GoatInstrument:
     vib_delay: int = 0
     gate_timer: int = 2
     first_wave: int = 0x09
+    wave_table: list[GoatTableEntry] = field(default_factory=list)
+    pulse_table: list[GoatTableEntry] = field(default_factory=list)
+    filter_table: list[GoatTableEntry] = field(default_factory=list)
+    speed_table: list[GoatTableEntry] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str):
@@ -112,6 +119,13 @@ class GoatInstrument:
         self.vib_delay = validate_int(self.vib_delay, min_value=0, max_value=255, name="vib_delay")
         self.gate_timer = validate_int(self.gate_timer, min_value=0, max_value=255, name="gate_timer")
         self.first_wave = validate_int(self.first_wave, min_value=0, max_value=255, name="first_wave")
+        for attr in ("wave_table", "pulse_table", "filter_table", "speed_table"):
+            tbl = getattr(self, attr)
+            if not isinstance(tbl, list):
+                raise TypeError(f"Expected list for {attr}, got {type(tbl).__name__}.")
+            for i, entry in enumerate(tbl):
+                if not isinstance(entry, GoatTableEntry):
+                    raise TypeError(f"Expected GoatTableEntry at {attr}[{i}], got {type(entry).__name__}.")
 
     @property
     def attack(self) -> int:
@@ -160,7 +174,50 @@ class GoatInstrument:
             vib_delay=self.vib_delay,
             gate_timer=self.gate_timer,
             first_wave=self.first_wave,
+            wave_table=[e.copy() for e in self.wave_table],
+            pulse_table=[e.copy() for e in self.pulse_table],
+            filter_table=[e.copy() for e in self.filter_table],
+            speed_table=[e.copy() for e in self.speed_table],
         )
+
+    def to_bytes(self) -> bytes:
+        """Serialize this instrument (and embedded table slices) to standalone ``GTI5`` ``.ins`` bytes."""
+        from .patch import serialize_gti
+
+        return serialize_gti(self)
+
+    def save(self, target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO) -> None:
+        """Write this instrument as a standalone ``.ins`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes())
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> GoatInstrument:
+        """Parse a :class:`GoatInstrument` from in-memory ``.ins`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_gti
+
+        return parse_gti(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> GoatInstrument:
+        """Load a :class:`GoatInstrument` from a standalone ``.ins`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_gti
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_gti(raw)
 
 
 @dataclass

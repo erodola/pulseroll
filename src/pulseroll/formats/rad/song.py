@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
+
+if TYPE_CHECKING:
+    from ..opl import SBIInstrument
 
 from ..._validation import validate_bool, validate_int, validate_optional_int
 from ...effects import Effect
@@ -645,14 +648,57 @@ class RADSong(Song):
                     if order in self.order_jumps:
                         break
 
+    def export_instrument(self, index: int) -> RADInstrument:
+        """Return a deep copy of the :class:`RADInstrument` at 0-based cell slot ``index`` (``RADInstrument.index == index + 1``)."""
+        import copy
+
+        idx = validate_int(index, min_value=0, max_value=RAD_MAX_INSTRUMENTS - 1, name="index")
+        target = next((ins for ins in self.instruments if ins.index == idx + 1), None)
+        if target is None:
+            raise IndexError(f"RADSong has no instrument at 0-based slot {idx} (1-based RAD index {idx + 1}).")
+        return copy.deepcopy(target)
+
+    def import_instrument(self, inst: RADInstrument | SBIInstrument, *, index: int | None = None) -> int:
+        """Import a :class:`RADInstrument` (or :class:`~pulseroll.SBIInstrument`) into this song.
+
+        ``index`` is the 0-based cell instrument slot (``0..126``, stored as
+        1-based ``RADInstrument.index == slot + 1``). When ``index`` is ``None``,
+        allocates the lowest free 0-based slot. Returns the 0-based slot index.
+        """
+        import copy
+
+        from ..opl import SBIInstrument
+
+        if not isinstance(inst, (RADInstrument, SBIInstrument)):
+            raise TypeError(f"Expected RADInstrument or SBIInstrument, got {type(inst).__name__}.")
+
+        used_0based = {ins.index - 1 for ins in self.instruments}
+        if index is None:
+            free = next((i for i in range(RAD_MAX_INSTRUMENTS) if i not in used_0based), None)
+            if free is None:
+                raise ValueError(f"RADSong has no free instrument slots (max {RAD_MAX_INSTRUMENTS}).")
+            slot = free
+        else:
+            slot = validate_int(index, min_value=0, max_value=RAD_MAX_INSTRUMENTS - 1, name="index")
+
+        if isinstance(inst, SBIInstrument):
+            cloned = inst.to_rad_instrument(index=slot + 1)
+        else:
+            cloned = copy.deepcopy(inst)
+            cloned.index = slot + 1
+
+        self.instruments = [ins for ins in self.instruments if ins.index != slot + 1]
+        self.instruments.append(cloned)
+        self.instruments.sort(key=lambda ins: ins.index)
+        return slot
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        del filename
-        data = self._read_source_bytes(source)
+        data = self._read_source_bytes(source, filename=filename)
         load_rad_into(self, data)
 
     def to_bytes(self) -> bytes:

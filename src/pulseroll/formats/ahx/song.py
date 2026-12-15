@@ -192,7 +192,7 @@ class AHXSong(_AHXBaseSong):
         *,
         filename: str = "",
     ) -> None:
-        load_ahx_or_hvl(self, self._read_source_bytes(source), expect_hvl=False)
+        load_ahx_or_hvl(self, self._read_source_bytes(source, filename=filename), expect_hvl=False)
 
     def to_bytes(self) -> bytes:
         return serialize_ahx(self)
@@ -233,7 +233,7 @@ class HVLSong(_AHXBaseSong):
         *,
         filename: str = "",
     ) -> None:
-        load_ahx_or_hvl(self, self._read_source_bytes(source), expect_hvl=True)
+        load_ahx_or_hvl(self, self._read_source_bytes(source, filename=filename), expect_hvl=True)
 
     def to_bytes(self) -> bytes:
         return serialize_hvl(self)

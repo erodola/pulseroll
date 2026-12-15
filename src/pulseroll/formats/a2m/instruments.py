@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from collections.abc import Sequence
+from typing import BinaryIO
 
+from ... import _io
 from ..._validation import validate_bool, validate_int
 
 __all__ = [
@@ -462,6 +465,7 @@ class A2MInstrument:
         "perc_voice",
         "fmreg_table",
         "disabled_fmreg_cols",
+        "second_voice",
     )
 
     def __init__(
@@ -474,6 +478,7 @@ class A2MInstrument:
         perc_voice: int = 0,
         fmreg_table: A2MFMRegTable | None = None,
         disabled_fmreg_cols: Sequence[bool] | None = None,
+        second_voice: A2MInstrument | None = None,
     ) -> None:
         if not isinstance(name, str):
             raise TypeError(f"Expected str for name, got {type(name).__name__}.")
@@ -498,6 +503,48 @@ class A2MInstrument:
                     f"disabled_fmreg_cols must have {A2M_DIS_FMREG_COLS} booleans, got {len(disabled_fmreg_cols)}."
                 )
             self.disabled_fmreg_cols = [validate_bool(b, name="disabled_fmreg_cols") for b in disabled_fmreg_cols]
+        if second_voice is not None and not isinstance(second_voice, A2MInstrument):
+            raise TypeError(f"Expected A2MInstrument or None for second_voice, got {type(second_voice).__name__}.")
+        self.second_voice = second_voice
+
+    def to_bytes(self) -> bytes:
+        """Serialize this instrument (and optional 4-op ``second_voice``) to standalone ``.a2i`` v10 bytes."""
+        from .patch import serialize_a2i
+
+        return serialize_a2i(self)
+
+    def save(self, target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO) -> None:
+        """Write this instrument as a standalone ``.a2i`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes())
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> A2MInstrument:
+        """Parse an :class:`A2MInstrument` from in-memory ``.a2i`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_a2i
+
+        return parse_a2i(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> A2MInstrument:
+        """Load an :class:`A2MInstrument` from a standalone ``.a2i`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_a2i
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_a2i(raw)
 
     def is_empty(self) -> bool:
         return (
@@ -508,6 +555,7 @@ class A2MInstrument:
             and self.perc_voice == 0
             and (self.fmreg_table is None or self.fmreg_table.is_empty())
             and not any(self.disabled_fmreg_cols)
+            and self.second_voice is None
         )
 
     def __eq__(self, other: object) -> bool:
@@ -521,6 +569,7 @@ class A2MInstrument:
             and self.perc_voice == other.perc_voice
             and self.fmreg_table == other.fmreg_table
             and self.disabled_fmreg_cols == other.disabled_fmreg_cols
+            and self.second_voice == other.second_voice
         )
 
     def __repr__(self) -> str:

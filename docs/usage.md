@@ -155,3 +155,85 @@ for diff in song.diff(other):
 song.save("output.fur")
 payload = song.to_bytes()
 ```
+
+## Compressed Single-Module Containers
+
+`detect_format()`, `probe_file()`, `load_song()`, their `*_from_bytes()` / `probe_bytes()`
+counterparts, and format-specific `Song.from_file()` / `Song.from_bytes()` / `Song.load()`
+methods transparently read modules wrapped in `.gz`, `.bz2`, `.xz`, `.lzma`, or
+single-module `.zip` containers (using Python's standard library only, with magic-byte
+detection first and a configurable `max_decompressed_bytes` outer-container safety cap
+defaulting to 64 MiB on `detect_format*()`, `probe_*()`, `load_song*()`, `Song.from_file()`,
+and `Song.from_bytes()`). `save()` always writes the native uncompressed module format.
+
+```python
+import gzip
+from pulseroll import FurnaceSong, detect_format_from_bytes, load_song_from_bytes, probe_bytes
+
+song = FurnaceSong(n_rows=8, title="Archive Demo")
+gz_payload = gzip.compress(song.to_bytes())
+
+assert detect_format_from_bytes(gz_payload) == "fur"
+info = probe_bytes(gz_payload)
+assert info.supported and info.metadata["container"] == "gzip"
+loaded = load_song_from_bytes(gz_payload)
+assert loaded.title == "Archive Demo"
+```
+
+## Standalone Chip Instruments & Patches
+
+Load, probe, edit, and save standalone patch files (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`,
+`.a2i`, `.sbi`, and 128-patch `.ibk` banks) with `probe_instrument()`, `load_instrument()`,
+and per-class `from_file()` / `from_bytes()` / `to_bytes()` / `save()` (which also unwrap
+compressed single-patch containers). Every supported `Song` subclass also provides
+`export_instrument(index)` and `import_instrument(inst)` to extract or attach patches cleanly
+(automatically wiring up FTM sequences/DPCM samples, BambooTracker `INSTPROP`/ADPCM samples,
+GoatTracker table slices with jump relocation, and 4-op AdLib pairs).
+
+> **Slot-indexing & format notes:**
+> - All `export_instrument(index)` and `import_instrument(inst, *, index=...)` methods accept
+>   0-based cell instrument slots (`Cell.instrument`). For sparse-slot formats (`FTMSong`,
+>   `BambooTrackerSong`, and `RADSong`, where `RADInstrument.index` is 1-based `slot + 1`),
+>   use `song.export_instrument(slot)` or match by `inst.index` rather than indexing
+>   `song.instruments[slot]` directly.
+> - DefleMask `.dmp` files have no wire instrument-name field, so `DMFInstrument.from_bytes()`
+>   reloads with `name == ""`.
+> - Furnace `.fui` supports both raw and zlib-compressed `FINS` / legacy `-Furnace instr.-`
+>   payloads. `FurnaceSong.export_instrument()` and `import_instrument()` copy the standalone
+>   `FurnaceInstrument` record (features, macros, raw features) without bundling or remapping
+>   song-level `wavetables` or `samples`.
+> - AdLib Tracker II `.a2i` covers pure `_A2ins_` 2-op/4-op OPL patches without `fmreg_table`
+>   register-macro blocks (separate `.a2f` files are not currently parsed).
+> - In `A2MSong`, unused trailing order-table slots are padded with `0x80` (implicit loop to
+>   order 0), so a trailing `append_order_jump(0)` is normalized on reload unless followed by
+>   additional order entries. Use `append_order_jump()` / `set_order_jump()` on `RADSong` and
+>   `A2MSong` to keep order jumps aligned with `orders`.
+
+```python
+from pulseroll import (
+    A2MFMOPLData,
+    A2MSong,
+    FurnaceInstrument,
+    FurnaceSong,
+    SBIInstrument,
+    load_instrument_from_bytes,
+    probe_instrument_bytes,
+)
+
+# Round-trip a standalone Furnace .fui patch and attach it to a FurnaceSong
+patch = FurnaceInstrument(name="Square Lead", type=0)
+fui_bytes = patch.to_bytes()
+assert probe_instrument_bytes(fui_bytes).detected_format == "fui"
+loaded_patch = load_instrument_from_bytes(fui_bytes)
+
+fur = FurnaceSong(n_rows=8)
+slot = fur.import_instrument(loaded_patch)
+re_exported = fur.export_instrument(slot)
+assert re_exported.name == "Square Lead"
+
+# Import a Sound Blaster .sbi patch directly into an A2MSong (or RADSong)
+sbi = SBIInstrument(name="OPL Piano", fm_data=A2MFMOPLData(am_vib_eg_car=0x21))
+a2m = A2MSong(n_rows=8)
+a2m_slot = a2m.import_instrument(load_instrument_from_bytes(sbi.to_bytes()))
+assert a2m.instruments[a2m_slot].name == "OPL Piano"
+```

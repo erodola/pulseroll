@@ -79,8 +79,9 @@ def _validate_path_source(
         if writable:
             raise ValueError("Expected a filesystem path or writable binary stream, not raw bytes containing NUL bytes.")
         raise ValueError(
-            "Expected a filesystem path or readable binary stream, not raw module bytes containing NUL bytes; "
-            "use load_song_from_bytes(), probe_bytes(), detect_format_from_bytes(), or io.BytesIO()."
+            "Expected a filesystem path or readable binary stream, not raw binary bytes containing NUL bytes; "
+            "use load_song_from_bytes(), load_instrument_from_bytes(), probe_bytes(), "
+            "probe_instrument_bytes(), or io.BytesIO()."
         )
     if not isinstance(source, (str, bytes, os.PathLike)):
         mode = "writable" if writable else "readable"
@@ -151,7 +152,7 @@ def peek(
         if max_bytes is None:
             return read(source)
         path = _validate_path_source(source)
-        buf_size = max(2, max_bytes) if max_bytes > 0 else -1
+        buf_size = max(2, min(max_bytes, 65536)) if max_bytes > 0 else -1
         with open(path, "rb", buffering=buf_size) as handle:
             st_size = _regular_file_size(handle)
             want = min(st_size, max_bytes) if st_size >= 0 else max_bytes

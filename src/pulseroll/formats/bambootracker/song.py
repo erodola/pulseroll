@@ -290,14 +290,280 @@ class BambooTrackerSong(Song):
             ),
         )
 
+    def export_instrument(self, index: int) -> BTMInstrument:
+        """Return a self-contained :class:`BTMInstrument` copy for slot ``index`` (``0..127``).
+
+        Populates :attr:`~BTMInstrument.embedded_properties` and
+        :attr:`~BTMInstrument.embedded_samples` from this song's ``properties``
+        and ``samples`` pools so the returned instrument can be saved directly as ``.bti``.
+        """
+        import copy
+
+        from .instruments import (
+            BTM_INST_ADPCM,
+            BTM_INST_DRUMKIT,
+            BTM_INST_FM,
+            BTM_INST_SSG,
+            PROP_ADPCM_ARPEGGIO,
+            PROP_ADPCM_ENVELOPE,
+            PROP_ADPCM_PAN,
+            PROP_ADPCM_PITCH,
+            PROP_FM_ARPEGGIO,
+            PROP_FM_OPSEQ_START,
+            PROP_FM_PAN,
+            PROP_FM_PITCH,
+            PROP_SSG_ARPEGGIO,
+            PROP_SSG_ENVELOPE,
+            PROP_SSG_PITCH,
+            PROP_SSG_TONE_NOISE,
+            PROP_SSG_WAVEFORM,
+        )
+
+        idx = validate_int(index, min_value=0, max_value=MAX_BTM_INSTRUMENTS - 1, name="index")
+        target = next((ins for ins in self.instruments if ins.index == idx), None)
+        if target is None:
+            raise IndexError(f"BambooTrackerSong has no instrument at slot index {idx}.")
+        cloned = copy.deepcopy(target)
+        props = BTMProperties()
+        embedded_samples: list[BTMADPCMSample] = []
+        smp_lookup = {s.index: s for s in self.samples}
+
+        if cloned.inst_type == BTM_INST_FM:
+            if cloned.env_idx in self.properties.fm_envelopes:
+                props.fm_envelopes[cloned.env_idx] = copy.deepcopy(self.properties.fm_envelopes[cloned.env_idx])
+            if cloned.lfo_enabled and cloned.lfo_idx in self.properties.fm_lfos:
+                props.fm_lfos[cloned.lfo_idx] = copy.deepcopy(self.properties.fm_lfos[cloned.lfo_idx])
+            for op_i in range(38):
+                if cloned.opseq_enabled[op_i]:
+                    key = (PROP_FM_OPSEQ_START + op_i, cloned.opseq_idx[op_i])
+                    if key in self.properties.sequences:
+                        props.sequences[key] = copy.deepcopy(self.properties.sequences[key])
+            for slot in range(5):
+                if cloned.arp_enabled[slot]:
+                    key = (PROP_FM_ARPEGGIO, cloned.arp_idx[slot])
+                    if key in self.properties.sequences:
+                        props.sequences[key] = copy.deepcopy(self.properties.sequences[key])
+                if cloned.pitch_enabled[slot]:
+                    key = (PROP_FM_PITCH, cloned.pitch_idx[slot])
+                    if key in self.properties.sequences:
+                        props.sequences[key] = copy.deepcopy(self.properties.sequences[key])
+            if cloned.pan_enabled:
+                key = (PROP_FM_PAN, cloned.pan_idx)
+                if key in self.properties.sequences:
+                    props.sequences[key] = copy.deepcopy(self.properties.sequences[key])
+        elif cloned.inst_type == BTM_INST_SSG:
+            for enabled, pid, s_idx in (
+                (cloned.ssg_wave_enabled, PROP_SSG_WAVEFORM, cloned.ssg_wave_idx),
+                (cloned.ssg_tn_enabled, PROP_SSG_TONE_NOISE, cloned.ssg_tn_idx),
+                (cloned.ssg_env_enabled, PROP_SSG_ENVELOPE, cloned.ssg_env_idx),
+                (cloned.ssg_arp_enabled, PROP_SSG_ARPEGGIO, cloned.ssg_arp_idx),
+                (cloned.ssg_pitch_enabled, PROP_SSG_PITCH, cloned.ssg_pitch_idx),
+            ):
+                if enabled and (pid, s_idx) in self.properties.sequences:
+                    props.sequences[(pid, s_idx)] = copy.deepcopy(self.properties.sequences[(pid, s_idx)])
+        elif cloned.inst_type == BTM_INST_ADPCM:
+            if cloned.adpcm_sample_idx in smp_lookup:
+                embedded_samples.append(copy.deepcopy(smp_lookup[cloned.adpcm_sample_idx]))
+            for enabled, pid, s_idx in (
+                (cloned.adpcm_env_enabled, PROP_ADPCM_ENVELOPE, cloned.adpcm_env_idx),
+                (cloned.adpcm_arp_enabled, PROP_ADPCM_ARPEGGIO, cloned.adpcm_arp_idx),
+                (cloned.adpcm_pitch_enabled, PROP_ADPCM_PITCH, cloned.adpcm_pitch_idx),
+                (cloned.adpcm_pan_enabled, PROP_ADPCM_PAN, cloned.adpcm_pan_idx),
+            ):
+                if enabled and (pid, s_idx) in self.properties.sequences:
+                    props.sequences[(pid, s_idx)] = copy.deepcopy(self.properties.sequences[(pid, s_idx)])
+        elif cloned.inst_type == BTM_INST_DRUMKIT:
+            seen_smps: set[int] = set()
+            for entry in cloned.drumkit:
+                if entry.sample_idx not in seen_smps and entry.sample_idx in smp_lookup:
+                    seen_smps.add(entry.sample_idx)
+                    embedded_samples.append(copy.deepcopy(smp_lookup[entry.sample_idx]))
+
+        cloned.embedded_properties = props
+        cloned.embedded_samples = embedded_samples
+        return cloned
+
+    def import_instrument(self, inst: BTMInstrument, *, index: int | None = None) -> int:
+        """Import a :class:`BTMInstrument` (and any embedded properties/samples) into this song.
+
+        Allocates free ``INSTPROP`` and ADPCM sample indices automatically,
+        remaps the imported instrument's references, and returns its 0-based slot index.
+        """
+        import copy
+
+        from .instruments import (
+            BTM_INST_ADPCM,
+            BTM_INST_DRUMKIT,
+            BTM_INST_FM,
+            BTM_INST_SSG,
+            PROP_ADPCM_ARPEGGIO,
+            PROP_ADPCM_ENVELOPE,
+            PROP_ADPCM_PAN,
+            PROP_ADPCM_PITCH,
+            PROP_FM_ARPEGGIO,
+            PROP_FM_OPSEQ_START,
+            PROP_FM_PAN,
+            PROP_FM_PITCH,
+            PROP_SSG_ARPEGGIO,
+            PROP_SSG_ENVELOPE,
+            PROP_SSG_PITCH,
+            PROP_SSG_TONE_NOISE,
+            PROP_SSG_WAVEFORM,
+            BTMFMEnvelope,
+            BTMFMLFO,
+            BTMSequence,
+        )
+
+        if not isinstance(inst, BTMInstrument):
+            raise TypeError(f"Expected BTMInstrument, got {type(inst).__name__}.")
+        existing_slots = {ins.index for ins in self.instruments}
+        if index is None:
+            free = next((i for i in range(MAX_BTM_INSTRUMENTS) if i not in existing_slots), None)
+            if free is None:
+                raise ValueError(f"BambooTrackerSong has no free instrument slots (max {MAX_BTM_INSTRUMENTS}).")
+            slot = free
+        else:
+            slot = validate_int(index, min_value=0, max_value=MAX_BTM_INSTRUMENTS - 1, name="index")
+
+        cloned = copy.deepcopy(inst)
+        cloned.index = slot
+        props = cloned.embedded_properties
+        # Stage all pool additions so capacity errors never leak orphaned entries (atomic import)
+        pending_envs: dict[int, BTMFMEnvelope] = {}
+        pending_lfos: dict[int, BTMFMLFO] = {}
+        pending_seqs: dict[tuple[int, int], BTMSequence] = {}
+        pending_samples: list[BTMADPCMSample] = []
+        seq_remap: dict[tuple[int, int], int] = {}
+
+        def _alloc_seq(pid: int, old_idx: int) -> int:
+            if (pid, old_idx) in seq_remap:
+                return seq_remap[(pid, old_idx)]
+            if props is None or (pid, old_idx) not in props.sequences:
+                return old_idx
+            used = {k[1] for k in self.properties.sequences if k[0] == pid} | {
+                k[1] for k in pending_seqs if k[0] == pid
+            }
+            free_i = next((i for i in range(128) if i not in used), None)
+            if free_i is None:
+                raise ValueError(f"BambooTrackerSong has no free INSTPROP 0x{pid:02X} slots (max 128).")
+            seq = copy.deepcopy(props.sequences[(pid, old_idx)])
+            seq.index = free_i
+            pending_seqs[(pid, free_i)] = seq
+            seq_remap[(pid, old_idx)] = free_i
+            return free_i
+
+        if props is not None:
+            if cloned.inst_type == BTM_INST_FM:
+                if cloned.env_idx in props.fm_envelopes:
+                    used_envs = set(self.properties.fm_envelopes) | set(pending_envs)
+                    free_env = next((i for i in range(128) if i not in used_envs), None)
+                    if free_env is None:
+                        raise ValueError("BambooTrackerSong has no free FM envelope slots (max 128).")
+                    env = copy.deepcopy(props.fm_envelopes[cloned.env_idx])
+                    env.index = free_env
+                    pending_envs[free_env] = env
+                    cloned.env_idx = free_env
+                if cloned.lfo_enabled and cloned.lfo_idx in props.fm_lfos:
+                    used_lfos = set(self.properties.fm_lfos) | set(pending_lfos)
+                    free_lfo = next((i for i in range(128) if i not in used_lfos), None)
+                    if free_lfo is None:
+                        raise ValueError("BambooTrackerSong has no free FM LFO slots (max 128).")
+                    lfo = copy.deepcopy(props.fm_lfos[cloned.lfo_idx])
+                    lfo.index = free_lfo
+                    pending_lfos[free_lfo] = lfo
+                    cloned.lfo_idx = free_lfo
+                for op_i in range(38):
+                    if cloned.opseq_enabled[op_i]:
+                        cloned.opseq_idx[op_i] = _alloc_seq(PROP_FM_OPSEQ_START + op_i, cloned.opseq_idx[op_i])
+                for s_i in range(5):
+                    if cloned.arp_enabled[s_i]:
+                        cloned.arp_idx[s_i] = _alloc_seq(PROP_FM_ARPEGGIO, cloned.arp_idx[s_i])
+                    if cloned.pitch_enabled[s_i]:
+                        cloned.pitch_idx[s_i] = _alloc_seq(PROP_FM_PITCH, cloned.pitch_idx[s_i])
+                if cloned.pan_enabled:
+                    cloned.pan_idx = _alloc_seq(PROP_FM_PAN, cloned.pan_idx)
+            elif cloned.inst_type == BTM_INST_SSG:
+                if cloned.ssg_wave_enabled:
+                    cloned.ssg_wave_idx = _alloc_seq(PROP_SSG_WAVEFORM, cloned.ssg_wave_idx)
+                if cloned.ssg_tn_enabled:
+                    cloned.ssg_tn_idx = _alloc_seq(PROP_SSG_TONE_NOISE, cloned.ssg_tn_idx)
+                if cloned.ssg_env_enabled:
+                    cloned.ssg_env_idx = _alloc_seq(PROP_SSG_ENVELOPE, cloned.ssg_env_idx)
+                if cloned.ssg_arp_enabled:
+                    cloned.ssg_arp_idx = _alloc_seq(PROP_SSG_ARPEGGIO, cloned.ssg_arp_idx)
+                if cloned.ssg_pitch_enabled:
+                    cloned.ssg_pitch_idx = _alloc_seq(PROP_SSG_PITCH, cloned.ssg_pitch_idx)
+            elif cloned.inst_type == BTM_INST_ADPCM:
+                if cloned.adpcm_env_enabled:
+                    cloned.adpcm_env_idx = _alloc_seq(PROP_ADPCM_ENVELOPE, cloned.adpcm_env_idx)
+                if cloned.adpcm_arp_enabled:
+                    cloned.adpcm_arp_idx = _alloc_seq(PROP_ADPCM_ARPEGGIO, cloned.adpcm_arp_idx)
+                if cloned.adpcm_pitch_enabled:
+                    cloned.adpcm_pitch_idx = _alloc_seq(PROP_ADPCM_PITCH, cloned.adpcm_pitch_idx)
+                if cloned.adpcm_pan_enabled:
+                    cloned.adpcm_pan_idx = _alloc_seq(PROP_ADPCM_PAN, cloned.adpcm_pan_idx)
+        elif cloned.inst_type == BTM_INST_FM and cloned.env_idx not in self.properties.fm_envelopes:
+            # Ensure freshly constructed FM instruments without embedded_properties don't leave a dangling env_idx
+            free_env = next((i for i in range(128) if i not in self.properties.fm_envelopes), None)
+            if free_env is None:
+                raise ValueError("BambooTrackerSong has no free FM envelope slots (max 128).")
+            pending_envs[free_env] = BTMFMEnvelope(index=free_env)
+            cloned.env_idx = free_env
+
+        if cloned.embedded_samples:
+            smp_remap: dict[int, int] = {}
+            for smp in cloned.embedded_samples:
+                raw_b = smp.raw_adpcm_bytes()
+                existing = next(
+                    (
+                        s
+                        for s in (*self.samples, *pending_samples)
+                        if s.root_key == smp.root_key
+                        and s.root_delta_n == smp.root_delta_n
+                        and s.repeat == smp.repeat
+                        and s.repeat_begin == smp.repeat_begin
+                        and s.repeat_end == smp.repeat_end
+                        and s.raw_adpcm_bytes() == raw_b
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    smp_remap[smp.index] = existing.index
+                else:
+                    used_s = {s.index for s in (*self.samples, *pending_samples)}
+                    free_s = next((i for i in range(128) if i not in used_s), None)
+                    if free_s is None:
+                        raise ValueError("BambooTrackerSong has no free ADPCM sample slots (max 128).")
+                    new_smp = copy.deepcopy(smp)
+                    new_smp.index = free_s
+                    pending_samples.append(new_smp)
+                    smp_remap[smp.index] = free_s
+            if cloned.inst_type == BTM_INST_ADPCM and cloned.adpcm_sample_idx in smp_remap:
+                cloned.adpcm_sample_idx = smp_remap[cloned.adpcm_sample_idx]
+            elif cloned.inst_type == BTM_INST_DRUMKIT:
+                for entry in cloned.drumkit:
+                    if entry.sample_idx in smp_remap:
+                        entry.sample_idx = smp_remap[entry.sample_idx]
+
+        # Commit atomically
+        self.properties.fm_envelopes.update(pending_envs)
+        self.properties.fm_lfos.update(pending_lfos)
+        self.properties.sequences.update(pending_seqs)
+        self.samples.extend(pending_samples)
+        cloned.embedded_properties = None
+        cloned.embedded_samples = []
+        self.instruments = [ins for ins in self.instruments if ins.index != slot]
+        self.instruments.append(cloned)
+        self.instruments.sort(key=lambda ins: ins.index)
+        return slot
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        del filename
-        data = self._read_source_bytes(source)
+        data = self._read_source_bytes(source, filename=filename)
         load_btm_into(self, data)
 
     def to_bytes(self) -> bytes:

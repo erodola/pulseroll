@@ -341,13 +341,146 @@ class FTMSong(Song):
             loop_rules=LoopRules(reset_loops_on_order_change=True),
         )
 
+    def export_instrument(self, index: int) -> FTMInstrument:
+        """Return a self-contained :class:`FTMInstrument` copy for slot ``index`` (``0..63``).
+
+        Populates :attr:`~FTMInstrument.embedded_sequences` and
+        :attr:`~FTMInstrument.embedded_samples` from this song's pools so the
+        returned instrument can be serialized directly via ``.to_bytes()`` / ``.save()``.
+        """
+        import copy
+
+        idx = validate_int(index, min_value=0, max_value=self.MAX_INSTRUMENTS - 1, name="index")
+        target = next((ins for ins in self.instruments if ins.index == idx), None)
+        if target is None:
+            raise IndexError(f"FTMSong has no instrument at slot index {idx}.")
+        cloned = copy.deepcopy(target)
+        chip_by_type = {1: "2a03", 2: "vrc6", 3: "vrc7", 4: "fds", 5: "n163", 6: "s5b"}
+        chip = chip_by_type.get(cloned.inst_type, "2a03")
+        seq_lookup = {(s.chip, s.seq_type, s.index): s for s in self.sequences}
+        embedded_seqs: dict[int, FTMSequence] = {}
+        if cloned.inst_type in (1, 2, 5, 6):
+            for seq_type, (enabled, seq_idx) in enumerate(cloned.sequences[:5]):
+                if enabled and (chip, seq_type, seq_idx) in seq_lookup:
+                    embedded_seqs[seq_type] = copy.deepcopy(seq_lookup[(chip, seq_type, seq_idx)])
+        cloned.embedded_sequences = embedded_seqs
+        if cloned.inst_type == 1:
+            used_samples = {smp_1based - 1 for smp_1based, _, _ in cloned.dpcm_keymap.values() if smp_1based > 0}
+            smp_lookup = {s.index: s for s in self.samples}
+            cloned.embedded_samples = [
+                copy.deepcopy(smp_lookup[s_idx]) for s_idx in sorted(used_samples) if s_idx in smp_lookup
+            ]
+        return cloned
+
+    def import_instrument(self, inst: FTMInstrument, *, index: int | None = None) -> int:
+        """Import an :class:`FTMInstrument` (and its embedded sequences/DPCM samples) into this song.
+
+        Allocates or deduplicates sequence and DPCM sample pool slots automatically,
+        updates the imported instrument's references, and returns its 0-based slot index.
+        """
+        import copy
+
+        if not isinstance(inst, FTMInstrument):
+            raise TypeError(f"Expected FTMInstrument, got {type(inst).__name__}.")
+        existing_slots = {ins.index for ins in self.instruments}
+        if index is None:
+            free = next((i for i in range(self.MAX_INSTRUMENTS) if i not in existing_slots), None)
+            if free is None:
+                raise ValueError(f"FTMSong has no free instrument slots (max {self.MAX_INSTRUMENTS}).")
+            slot = free
+        else:
+            slot = validate_int(index, min_value=0, max_value=self.MAX_INSTRUMENTS - 1, name="index")
+
+        cloned = copy.deepcopy(inst)
+        cloned.index = slot
+        chip_by_type = {1: "2a03", 2: "vrc6", 3: "vrc7", 4: "fds", 5: "n163", 6: "s5b"}
+        chip = chip_by_type.get(cloned.inst_type, "2a03")
+
+        # Stage new sequences and samples before mutating song pools (atomic on capacity failure)
+        pending_seqs: list[FTMSequence] = []
+        if cloned.embedded_sequences:
+            new_bindings = list(cloned.sequences)
+            while len(new_bindings) < 5:
+                new_bindings.append((False, 0))
+            for seq_type, seq in sorted(cloned.embedded_sequences.items()):
+                if not (0 <= seq_type < 5):
+                    continue
+                match = next(
+                    (
+                        s
+                        for s in (*self.sequences, *pending_seqs)
+                        if s.chip == chip
+                        and s.seq_type == seq_type
+                        and s.loop == seq.loop
+                        and s.release == seq.release
+                        and s.setting == seq.setting
+                        and s.data == seq.data
+                    ),
+                    None,
+                )
+                if match is not None:
+                    new_bindings[seq_type] = (True, match.index)
+                else:
+                    used_seq_ids = {
+                        s.index for s in (*self.sequences, *pending_seqs) if s.chip == chip and s.seq_type == seq_type
+                    }
+                    free_seq = next((i for i in range(128) if i not in used_seq_ids), None)
+                    if free_seq is None:
+                        raise ValueError(f"FTMSong has no free {chip} sequence slot for seq_type={seq_type}.")
+                    new_seq = copy.deepcopy(seq)
+                    new_seq.index = free_seq
+                    new_seq.seq_type = seq_type
+                    new_seq.chip = chip
+                    pending_seqs.append(new_seq)
+                    new_bindings[seq_type] = (True, free_seq)
+            cloned.sequences = new_bindings
+
+        pending_samples: list[FTMDPCMSample] = []
+        if cloned.inst_type == 1 and cloned.embedded_samples:
+            old_to_new_1based: dict[int, int] = {}
+            for smp in cloned.embedded_samples:
+                raw_b = smp.encoded_dpcm_bytes()
+                existing = next(
+                    (s for s in (*self.samples, *pending_samples) if s.name == smp.name and s.encoded_dpcm_bytes() == raw_b),
+                    None,
+                )
+                if existing is not None:
+                    old_to_new_1based[smp.index + 1] = existing.index + 1
+                else:
+                    used_smp_ids = {s.index for s in (*self.samples, *pending_samples)}
+                    free_smp = next((i for i in range(64) if i not in used_smp_ids), None)
+                    if free_smp is None:
+                        raise ValueError("FTMSong has no free DPCM sample slots (max 64).")
+                    new_smp = copy.deepcopy(smp)
+                    new_smp.index = free_smp
+                    pending_samples.append(new_smp)
+                    old_to_new_1based[smp.index + 1] = free_smp + 1
+            if old_to_new_1based:
+                cloned.dpcm_keymap = {
+                    note: (old_to_new_1based.get(s1, s1), pitch, delta)
+                    for note, (s1, pitch, delta) in cloned.dpcm_keymap.items()
+                }
+
+        # Commit atomically
+        self.sequences.extend(pending_seqs)
+        self.samples.extend(pending_samples)
+        if chip == "s5b" and (pending_seqs or any(s.chip == "s5b" for s in self.sequences)) and self.variant == "ftm":
+            self.variant = "0cc"
+            self.tracker = "0CC-FamiTracker"
+        cloned.embedded_sequences = {}
+        cloned.embedded_samples = []
+        self.instruments = [ins for ins in self.instruments if ins.index != slot]
+        self.instruments.append(cloned)
+        self.instruments.sort(key=lambda ins: ins.index)
+        return slot
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        raw = self._read_source_bytes(source)
+        raw = self._read_source_bytes(source, filename=filename)
         hint = filename or (
             os.fsdecode(source) if isinstance(source, (str, bytes, os.PathLike)) else _io.stream_name(source)
         )
