@@ -30,7 +30,6 @@ __all__ = [
     "is_damaged_vt2",
     "is_valid_vt2",
     "probe_vt2",
-    "register",
 ]
 
 

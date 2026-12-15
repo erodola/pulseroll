@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
-from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
+from ..._binary import BinaryReader, BinaryWriter, check_alloc_bound
 from ..._validation import (
     HEX_DIGITS_UPPER,
     I32_MAX,
@@ -21,7 +21,7 @@ from ..._validation import (
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
-from ...types import Cell, OrderMatrix, Subsong, Track
+from ...types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from .effects import FTM_EFFECT_ID_TO_CODE, effect_code_to_id
 from .instruments import (
     INST_2A03,

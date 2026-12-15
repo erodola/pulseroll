@@ -57,7 +57,6 @@ __all__ = [
     "canonical_channel_ids",
     "channel_name_for_id",
     "decode_ftm_effect",
-    "register",
 ]
 
 

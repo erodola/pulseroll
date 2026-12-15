@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulseroll"
-version = "0.9.9"
+version = "1.0.0"
 description = "Zero-dependency Python library for reading, inspecting, editing, timing, and writing structured chip-synth and hardware-register tracker modules."
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,7 @@ keywords = [
     "ahx", "hivelytracker", "chip-synth", "audio",
 ]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Topic :: Multimedia :: Sound/Audio",

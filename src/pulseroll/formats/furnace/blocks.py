@@ -13,7 +13,6 @@ from ..._binary import (
     DEFAULT_MAX_DECOMPRESSED_BYTES,
     BinaryReader,
     BinaryWriter,
-    RawBlock,
     check_alloc_bound,
     decompress_if_zlib,
     peek_magic_prefix,
@@ -32,7 +31,7 @@ from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError
 from ...pcm import encode_dpcm_1bit
 from ...probe import ProbeResult
-from ...types import Cell, OrderMatrix, Subsong, Track
+from ...types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from .chips import FurnaceChip, expand_legacy_chip
 from .instruments import (
     FurnaceInstrument,
@@ -201,6 +200,11 @@ def _peek_fur_info_tag(data: bytes, hdr: bytes, compressed: bool, info_ptr: int)
     if info_ptr < 32:
         return None, f"Invalid Furnace info pointer {info_ptr} (< 32)."
     if not compressed:
+        if len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
+            return (
+                None,
+                f"Furnace module size ({len(data)} bytes) exceeds safety limit ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes).",
+            )
         if info_ptr + 8 > len(data):
             return None, "Truncated Furnace file before INFO/INF2 block."
         return data[info_ptr : info_ptr + 4], None

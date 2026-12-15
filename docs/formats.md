@@ -17,7 +17,7 @@
 | AdLib Tracker II | `A2MSong` | `.a2m` | 1–20 (OPL2/OPL3, 4-op, perc.) | 2 per channel | No | Supported (`v0.9.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
-- Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
+- Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `TUNING`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
 - Honest chip-native `FTMInstrument` definitions for 2A03, VRC6, VRC7, FDS, N163, and S5B.
 
 ### AHX / HivelyTracker (`.ahx`, `.hvl`)
@@ -35,7 +35,7 @@
 
 ### GoatTracker 2 (`.sng`)
 - Binary Commodore 64 SID format supporting GoatTracker 2 versions `GTS2`–`GTS5` (both 3-channel mono SID and 6-channel stereo dual-SID modules, canonical `GTS5` serialization), while rejecting GoatTracker 1.x (`GTS!`) and GoatTracker Ultra extended chunks cleanly with `UnsupportedFormatError`.
-- Multi-subsong subtunes (up to 32), native per-channel `GoatOrderList` / `GoatOrderStep` sequences preserving pattern repeats (`1..16`), sticky semitone transposes (`-16..+14`), and loop/halt markers alongside projected `OrderMatrix` access, variable-length shared-pool patterns (`1..128` rows, up to 208 patterns), 63 `GoatInstrument` definitions, and the four global 255-entry two-column synthesis tables (`wave_table`, `pulse_table`, `filter_table`, `speed_table`).
+- Multi-subsong subtunes (up to 32), native per-channel `GoatOrderList` / `GoatOrderStep` sequences preserving pattern repeats (`1..17`, where `0xD0`/`R0` plays 17 times), sticky semitone transposes (`-16..+14`), and loop/halt markers alongside projected `OrderMatrix` access, variable-length shared-pool patterns (`1..128` rows, up to 208 patterns), 63 `GoatInstrument` definitions, and the four global 255-entry two-column synthesis tables (`wave_table`, `pulse_table`, `filter_table`, `speed_table`).
 
 ### BambooTracker (`.btm`)
 - Binary NEC PC-98 YM2608 (OPNA) tracker format supporting module versions `1.0.0`–`1.6.1` with automatic legacy migration (15-channel pre-v1.3 ADPCM synthesis, pre-v1.3.1 SSG noise pitch inversion, legacy instrument and sequence layouts) and canonical `v1.6.1` serialization, plus lossless pass-through of unknown 8-byte-tagged sections (`BTMRawSection`).

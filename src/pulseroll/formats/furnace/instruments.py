@@ -8,10 +8,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..._binary import BinaryReader, BinaryWriter, RawBlock, check_alloc_bound
+from ..._binary import BinaryReader, BinaryWriter, check_alloc_bound
 from ..._validation import validate_format_int, validate_int
 from ...errors import FormatError
 from ...pcm import SampleBuffer, Wavetable, as_pcm, decode_dpcm_1bit, numpy_to_pcm
+from ...types import RawBlock
 
 __all__ = [
     "C64Feature",
@@ -672,11 +673,16 @@ def _write_c64_feature(c: C64Feature) -> bytes:
     return w.to_bytes()
 
 
-def _parse_gb_feature(r: BinaryReader) -> GBFeature:
+def _parse_gb_feature(r: BinaryReader, *, budget: list[int] | None = None) -> GBFeature:
     env = r.read_u8()
     snd_len = r.read_u8()
     flags = r.read_u8()
     hw_len = r.read_u8()
+    if budget is not None:
+        gcost = hw_len * 128
+        if gcost > budget[0]:
+            raise FormatError("Cumulative Furnace decoded payload for INS2 GB feature exceeds memory budget.")
+        budget[0] -= gcost
     hw_seq: list[GBHwSeqEntry] = []
     for _ in range(hw_len):
         hw_seq.append(GBHwSeqEntry(r.read_u8(), r.read_u8(), r.read_u8()))
@@ -705,7 +711,7 @@ def _write_gb_feature(g: GBFeature) -> bytes:
     return w.to_bytes()
 
 
-def _parse_sm_feature(r: BinaryReader) -> SampleMapFeature:
+def _parse_sm_feature(r: BinaryReader, *, budget: list[int] | None = None) -> SampleMapFeature:
     init_smp = r.read_u16le()
     flags = r.read_u8()
     wave_len = r.read_u8()
@@ -713,6 +719,11 @@ def _parse_sm_feature(r: BinaryReader) -> SampleMapFeature:
     if flags & 1:
         count = r.remaining // 4
         check_alloc_bound(count, 4, max_bytes=4096, what="SM sample map")
+        if budget is not None:
+            scost = count * 128
+            if scost > budget[0]:
+                raise FormatError("Cumulative Furnace decoded payload for INS2 SM feature exceeds memory budget.")
+            budget[0] -= scost
         for _ in range(count):
             smap.append((r.read_u16le(), r.read_u16le()))
     return SampleMapFeature(init_sample=init_smp, flags=flags, wave_len=wave_len, sample_map=smap)
@@ -867,12 +878,17 @@ def _write_ws_feature(ws: WaveSynthFeature) -> bytes:
     return w.to_bytes()
 
 
-def _parse_ne_feature(r: BinaryReader) -> NESFeature:
+def _parse_ne_feature(r: BinaryReader, *, budget: list[int] | None = None) -> NESFeature:
     use_map = r.read_u8()
     dmap: list[tuple[int, int]] = []
     if use_map:
         count = r.remaining // 2
         check_alloc_bound(count, 2, max_bytes=4096, what="NE DPCM map")
+        if budget is not None:
+            ncost = count * 128
+            if ncost > budget[0]:
+                raise FormatError("Cumulative Furnace decoded payload for INS2 NE feature exceeds memory budget.")
+            budget[0] -= ncost
         for _ in range(count):
             dmap.append((r.read_u8(), r.read_u8()))
     return NESFeature(use_sample_map=use_map, dpcm_map=dmap)
@@ -929,9 +945,9 @@ def parse_ins2_block(r: BinaryReader, *, budget: list[int] | None = None) -> Fur
         elif code == b"64":
             inst.c64 = _parse_c64_feature(fr)
         elif code == b"GB":
-            inst.gb = _parse_gb_feature(fr)
+            inst.gb = _parse_gb_feature(fr, budget=budget)
         elif code == b"SM":
-            inst.sample_map = _parse_sm_feature(fr)
+            inst.sample_map = _parse_sm_feature(fr, budget=budget)
         elif code == b"LD":
             inst.opl_drums = _parse_ld_feature(fr)
         elif code == b"SN":
@@ -943,7 +959,7 @@ def parse_ins2_block(r: BinaryReader, *, budget: list[int] | None = None) -> Fur
         elif code == b"WS":
             inst.wave_synth = _parse_ws_feature(fr)
         elif code == b"NE":
-            inst.nes_dpcm = _parse_ne_feature(fr)
+            inst.nes_dpcm = _parse_ne_feature(fr, budget=budget)
         else:
             raw_bytes = fr.slice_remaining()
             inst.raw_features.append(
@@ -1019,7 +1035,7 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
         legacy_type = validate_format_int(inst.type, min_value=0, max_value=255, name="Legacy Furnace INST type")
         if not isinstance(inst.name, str):
             raise FormatError(f"Expected str for legacy Furnace INST name, got {type(inst.name).__name__}.")
-        if inst._legacy_snapshot is None or (inst.name, legacy_type) == inst._legacy_snapshot:
+        if inst._legacy_snapshot is not None and (inst.name, legacy_type) == inst._legacy_snapshot:
             return b"INST", inst.legacy_raw.payload
         return b"INST", _patch_legacy_inst_bytes(inst.legacy_raw.payload, inst.name, legacy_type)
 

@@ -15,8 +15,6 @@ from typing import BinaryIO, TypeGuard
 
 __all__: list[str] = []
 
-PathOrStream = str | os.PathLike[str] | BinaryIO
-
 
 def is_reader(source: object) -> TypeGuard[BinaryIO]:
     """Return True if ``source`` is a readable file object rather than a path."""

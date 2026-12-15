@@ -53,7 +53,6 @@ __all__ = [
     "chip_channel_count",
     "chip_name",
     "decode_furnace_effect",
-    "register",
 ]
 
 

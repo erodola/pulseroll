@@ -64,7 +64,6 @@ __all__ = [
     "is_damaged_goattracker",
     "is_valid_goattracker",
     "probe_goattracker",
-    "register",
 ]
 
 

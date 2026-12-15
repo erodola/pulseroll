@@ -96,7 +96,6 @@ __all__ = [
     "is_damaged_dmf",
     "is_valid_dmf",
     "probe_dmf",
-    "register",
 ]
 
 
