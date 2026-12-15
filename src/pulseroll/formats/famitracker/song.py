@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 
 from ... import _io
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
-from ...timeline import _CellNoteControls
+from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, RawBlock, Subsong
 from ...views import CellView
@@ -322,6 +322,18 @@ class FTMSong(Song):
 
     def _echo_buffer_includes_cut_release(self) -> bool:
         return True
+
+    def _instrument_slot(self, list_idx: int, inst: Any) -> int:
+        return inst.index if isinstance(inst, FTMInstrument) else list_idx
+
+    def _sample_slot(self, list_idx: int, sample: Any) -> int:
+        return sample.index if isinstance(sample, FTMDPCMSample) else list_idx
+
+    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
+        for fx in ev.effects:
+            if fx.code.upper() == "P" and fx.param is not None and 0 <= fx.param <= 0xFF:
+                return self._fine_pitch_param_to_bend(fx.param)
+        return None
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None

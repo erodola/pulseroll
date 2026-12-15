@@ -173,10 +173,9 @@ def test_preserves_sparse_tracks_and_lazy_buffers() -> None:
     assert tr._cells is None
     assert not smp.is_decoded
     assert not wt.is_decoded
-    assert d_no_buf["samples"][0]["is_decoded"] is False
-    assert d_no_buf["samples"][0]["raw_byte_length"] == 4
+    assert "is_decoded" not in d_no_buf["samples"][0]
     assert "pcm" not in d_no_buf["samples"][0]
-    assert d_no_buf["wavetables"][0]["is_decoded"] is False
+    assert "is_decoded" not in d_no_buf["wavetables"][0]
     assert "data" not in d_no_buf["wavetables"][0]
 
     d_with_buf = song.to_dict(include_buffers=True)
@@ -184,7 +183,15 @@ def test_preserves_sparse_tracks_and_lazy_buffers() -> None:
     assert not smp.is_decoded
     assert not wt.is_decoded
     assert d_with_buf["samples"][0]["pcm"] == [1, 2, 3, 4]
+    assert d_with_buf["samples"][0]["frame_count"] == 4
     assert d_with_buf["wavetables"][0]["data"] == [0, 5, 10, 15]
+
+    # Triggering read-only .data access MUST NOT alter to_dict() output!
+    _ = smp.data
+    _ = wt.data
+    assert smp.is_decoded and wt.is_decoded
+    assert song.to_dict(include_buffers=False, include_empty_cells=True) == d_no_buf
+    assert song.to_dict(include_buffers=True) == d_with_buf
 
 
 def test_raw_block_and_non_finite_float_sanitization() -> None:
@@ -216,10 +223,95 @@ def test_vt2_turbosound_export_includes_second_chip() -> None:
     chip1.second_chip = chip2
 
     d = chip1.to_dict(include_timing=True, include_note_events=True)
+    assert d["chips"] == ["AY-3-8910 #1", "AY-3-8910 #2"]
     assert "second_chip" in d["format_metadata"]
-    assert d["format_metadata"]["second_chip"]["title"] == "TS Chip 2"
+    sc = d["format_metadata"]["second_chip"]
+    assert sc["title"] == "TS Chip 2"
+    # Auxiliary second_chip must not duplicate timing/note_events under conflicting 0..2 channels
+    assert "timing" not in sc["subsongs"][0]
+    assert "note_events" not in sc["subsongs"][0]
     assert len(d["subsongs"][0]["note_events"]) == 2
     assert {ev["channel"] for ev in d["subsongs"][0]["note_events"]} == {0, 3}
+
+
+def test_v131_export_determinism_enums_float_arrays_and_hvl_track_pool() -> None:
+    import array
+    import enum
+
+    class _Color(enum.Enum):
+        RED = "red"
+
+    class _Code(enum.IntEnum):
+        OK = 7
+
+    class _Tag(str, enum.Enum):
+        MAIN = "main"
+
+    # 1. Lazy-cache determinism on real 8-bit DMF sample
+    dmf_fixture = FIXTURES_DIR / "dmf_v24_genesis.dmf"
+    if dmf_fixture.is_file():
+        dmf = load_song(dmf_fixture)
+        if dmf.samples:
+            d1_buf = dmf.to_dict(include_buffers=True)
+            d1_nobuf = dmf.to_dict(include_buffers=False)
+            _ = dmf.samples[0].data
+            assert dmf.to_dict(include_buffers=True) == d1_buf
+            assert dmf.to_dict(include_buffers=False) == d1_nobuf
+
+    # 2. Float array.array NaN/inf + Enum/IntEnum/StrEnum + standalone Effect + RawBlock(payload=None) + dense Track
+    fur = FurnaceSong(chips=[FurnaceChip(0x06, 5)], n_rows=4)
+    fur.set_note(0, 1, 0, "C-4", instrument=0)
+    tr0 = fur.subsong.get_track_at(0, 0)
+    assert tr0 is not None
+    _ = tr0.cells  # materialize dense Track
+    assert tr0._cells is not None
+    fur.extra_farr = array.array("f", [float("nan"), float("inf"), 1.5])  # type: ignore[attr-defined]
+    fur.extra_darr = array.array("d", [float("-inf"), 2.25])  # type: ignore[attr-defined]
+    fur.extra_enums = {  # type: ignore[attr-defined]
+        _Tag.MAIN: [_Color.RED, _Code.OK, _Tag.MAIN],
+    }
+    fur.extra_fx = Effect("04", 0x22)  # type: ignore[attr-defined]
+    fur.extra_empty_raw = RawBlock(tag=b"NULL", payload=None, exact=False)  # type: ignore[attr-defined]
+
+    d = fur.to_dict(include_empty_cells=True)
+    meta = d["format_metadata"]
+    assert meta["extra_farr"] == [None, None, 1.5]
+    assert meta["extra_darr"] == [None, 2.25]
+    enum_vals = meta["extra_enums"]["main"]
+    assert enum_vals == ["red", 7, "main"]
+    assert type(enum_vals[0]) is str and type(enum_vals[1]) is int and type(enum_vals[2]) is str
+    assert all(type(k) is str for k in meta["extra_enums"].keys())
+    assert meta["extra_fx"] == {"code": "04", "param": 0x22}
+    assert meta["extra_empty_raw"]["encoding"] == "none"
+    assert meta["extra_empty_raw"]["byte_length"] is None
+    # Strictly RFC 8259 JSON serializable
+    parsed = json.loads(fur.to_json(include_empty_cells=True))
+    assert parsed == d
+
+    # 3. AHX/HVL track_pool must not leak hollow stubs when include_tracks=False
+    hvl_fixture = FIXTURES_DIR / "hvl_v1_multisubsong.hvl"
+    if hvl_fixture.is_file():
+        hvl = load_song(hvl_fixture)
+        dh = hvl.to_dict(include_tracks=False)
+        assert "track_pool" not in dh["format_metadata"]
+
+    # 4. Single-pass simulation when both include_timing and include_note_events are True
+    calls = 0
+    orig_sim = FurnaceSong._simulate_playback_rows
+
+    def _counting_sim(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_sim(self, *args, **kwargs)
+
+    FurnaceSong._simulate_playback_rows = _counting_sim  # type: ignore[method-assign]
+    try:
+        res = fur.to_dict(include_timing=True, include_note_events=True)
+        assert calls == 1
+        assert res["subsongs"][0]["timing"]["total_seconds"] > 0.0
+        assert len(res["subsongs"][0]["note_events"]) == 1
+    finally:
+        FurnaceSong._simulate_playback_rows = orig_sim  # type: ignore[method-assign]
 
 
 def test_to_dict_and_to_json_validation() -> None:

@@ -316,9 +316,10 @@ def check_core_types() -> None:
     assert exported_dict["schema_version"] == DICT_SCHEMA_VERSION
     assert midi_bytes.startswith(b"MThd")
     assert midi_buf.getvalue() == fur.to_midi()
-    from pulseroll.cli import main as cli_main
+    from pulseroll.cli import build_parser, main as cli_main
 
     assert_type(cli_main(["--version"]), int)
+    assert build_parser().prog == "pulseroll"
 
     _ = (
         A2MFMRegEntry,

@@ -4,6 +4,18 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-15
+
+Audit fixes and performance improvements for `v1.3.0` SMF MIDI export, structured dict/JSON export, inspection CLI, and docs/packaging hygiene (`#152`, `#153`, `#154`, `#155`).
+
+### Fixed
+- **SMF MIDI export (`#152`)**: Added chip-accurate `_normalize_midi_volume()` ceilings on `FurnaceSong` and `DMFSong` (preventing quiet FM channels from being auto-gained to 100%), replaced global `"P"`/`"E5"` effect matching with format-aware persistent `_extract_midi_pitch_bend()` hooks (`FTMSong` `Pxx`, `FurnaceSong`/`DMFSong` `E5xx`, `BambooTrackerSong` `0Pxx`), enforced the SMF 1.0 4-byte VLQ limit (`<= 0x0FFFFFFF`) and 65,535 track-count limit with `ValueError`, emitted `FF 21 01 <port>` MIDI Port meta-events when exporting `> 15` channels, and removed the unreachable `us_per_beat` dead guard.
+- **Structured dict/JSON export (`#153`)**: Removed internal lazy-cache fields (`is_decoded` and `_pending`-dependent branching) from `SampleBuffer` / `Wavetable` export so read-only `.data` access never alters `to_dict()`/`to_json()` output; sanitized float `array.array` `NaN`/`inf` elements and coerced `IntEnum`/`StrEnum` values & keys to plain `int`/`str`; fixed VT2 TurboSound `"AY-3-8910 #2"` chip labels, stopped duplicating timing/note events inside auxiliary `format_metadata["second_chip"]`, and shared a single `_LoopTracker` pass when both `include_timing` and `include_note_events` are enabled; skipped AHX/HVL `track_pool` hollow stubs.
+- **Inspection CLI (`#154`)**: Resolved 0-based cell slots via polymorphic `_instrument_slot()` / `_sample_slot()` on sparse/1-based formats (`FTMSong`, `BambooTrackerSong`, `RADSong`, `VT2Song`) and added `FurnaceInstrument.type` to `instruments` kind output; hardened `probe -r` to skip broken symlinks/FIFOs and record per-file `OSError` entries without aborting directory batches; flushed `sys.stdout` and redirected fd 1 to `os.devnull` on `BrokenPipeError` for clean exit `0` with empty stderr; eliminated O(M²) redundant simulations in `pulseroll timing` on shared-`OrderMatrix` formats (AHX/HVL); and unified VT2 TurboSound chip labels plus `--second-chip` / dual-chip rendering in `pulseroll tracks`.
+
+### Changed
+- **Performance, architecture & docs (`#152`, `#155`)**: Switched `midi.py` channel grouping to compact tuples with channel popping, inline VLQ encoding, and `operator.itemgetter` sorting; replaced scattered `getattr(song, "second_chip", ...)` checks and `cli.py`'s duplicated filtered ASCII renderer with polymorphic `Song` hooks (`_song_chips`, `_auxiliary_song`, `_midi_stream_source`, `_render_ascii_orders`); switched `pulseroll/__init__.py` to PEP 562 lazy `__getattr__` exports (~3× faster CLI cold-start); switched `song_to_midi`/`save_song_midi` signature defaults to clean literals for Sphinx; and closed `v1.3.0` test & typing coverage gaps.
+
 ## [1.3.0] - 2026-12-15
 
 Structured dict/JSON export, pure-Python Standard MIDI File (SMF Type 1) export, and a lightweight zero-dependency read-only inspection CLI (`#86`, `#89`).

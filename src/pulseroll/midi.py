@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import struct
 from collections.abc import Iterable
+from operator import itemgetter
 from typing import TYPE_CHECKING, BinaryIO
 
 from . import _io
@@ -15,14 +16,12 @@ if TYPE_CHECKING:
     from .song import Song
 
 __all__ = [
-    "save_song_midi",
     "song_to_midi",
+    "save_song_midi",
 ]
 
-_DEFAULT_MIDI_BPM: float = 120.0
-_DEFAULT_TICKS_PER_BEAT: int = 480
-_DEFAULT_VELOCITY: int = 100
-_PITCH_BEND_CENTER: int = 8192
+_MAX_VLQ: int = 0x0FFFFFFF
+_MAX_SMF_TRACKS: int = 0xFFFF
 
 # Priority ordering for simultaneous events on the same MIDI tick:
 # Note-Off first so re-triggered pitches never overlap, then Program / CC / Pitch-Bend, then Note-On.
@@ -33,18 +32,29 @@ _PRIO_CC = 3
 _PRIO_PITCH_BEND = 4
 _PRIO_NOTE_ON = 5
 
+_EVENT_SORT_KEY = itemgetter(0, 1, 2)
+
+# Lightweight per-note tuple stored while grouping events by channel:
+# (start_seconds, end_seconds, midi_note, instrument, volume, pitch_bend)
+_CompactNote = tuple[float, float, int, int | None, int | None, int | None]
+
 
 def _encode_vlq(value: int) -> bytes:
-    """Encode a non-negative integer as a MIDI variable-length quantity (VLQ)."""
-    if value < 0:
-        raise ValueError(f"MIDI VLQ value must be >= 0, got {value}.")
-    buf = [value & 0x7F]
-    value >>= 7
-    while value:
-        buf.append((value & 0x7F) | 0x80)
-        value >>= 7
-    buf.reverse()
-    return bytes(buf)
+    """Encode a non-negative integer as a 1..4 byte SMF 1.0 variable-length quantity (VLQ)."""
+    if value < 0 or value > _MAX_VLQ:
+        raise ValueError(f"MIDI VLQ value must be in 0..{_MAX_VLQ}, got {value}.")
+    if value < 0x80:
+        return bytes((value,))
+    if value < 0x4000:
+        return bytes((((value >> 7) & 0x7F) | 0x80, value & 0x7F))
+    if value < 0x200000:
+        return bytes((((value >> 14) & 0x7F) | 0x80, ((value >> 7) & 0x7F) | 0x80, value & 0x7F))
+    return bytes((
+        ((value >> 21) & 0x7F) | 0x80,
+        ((value >> 14) & 0x7F) | 0x80,
+        ((value >> 7) & 0x7F) | 0x80,
+        value & 0x7F,
+    ))
 
 
 def _meta_event(meta_type: int, payload: bytes) -> bytes:
@@ -68,6 +78,10 @@ def _time_signature_event() -> bytes:
     return _meta_event(0x58, bytes((4, 2, 24, 8)))
 
 
+def _midi_port_event(port: int) -> bytes:
+    return _meta_event(0x21, bytes((port & 0x7F,)))
+
+
 def _pitch_bend_event(midi_ch: int, value_14bit: int) -> bytes:
     clamped = max(0, min(16383, value_14bit))
     lsb = clamped & 0x7F
@@ -77,18 +91,38 @@ def _pitch_bend_event(midi_ch: int, value_14bit: int) -> bytes:
 
 def _build_track_chunk(events: list[tuple[int, int, int, bytes]]) -> bytes:
     """Encode sorted ``(tick, priority, seq, raw_message)`` entries into an ``MTrk`` chunk."""
-    events.sort(key=lambda item: (item[0], item[1], item[2]))
+    events.sort(key=_EVENT_SORT_KEY)
     body = bytearray()
+    append_byte = body.append
+    extend_bytes = body.extend
     prev_tick = 0
     for tick, _prio, _seq, payload in events:
         delta = tick - prev_tick
         if delta < 0:
             delta = 0
-        body.extend(_encode_vlq(delta))
-        body.extend(payload)
+        if delta < 0x80:
+            append_byte(delta)
+        elif delta < 0x4000:
+            append_byte(((delta >> 7) & 0x7F) | 0x80)
+            append_byte(delta & 0x7F)
+        elif delta < 0x200000:
+            append_byte(((delta >> 14) & 0x7F) | 0x80)
+            append_byte(((delta >> 7) & 0x7F) | 0x80)
+            append_byte(delta & 0x7F)
+        elif delta <= _MAX_VLQ:
+            append_byte(((delta >> 21) & 0x7F) | 0x80)
+            append_byte(((delta >> 14) & 0x7F) | 0x80)
+            append_byte(((delta >> 7) & 0x7F) | 0x80)
+            append_byte(delta & 0x7F)
+        else:
+            raise ValueError(
+                f"MIDI delta time {delta} exceeds SMF 1.0 4-byte VLQ limit ({_MAX_VLQ}); "
+                "use a lower ticks_per_beat or bpm."
+            )
+        extend_bytes(payload)
         prev_tick = tick
     # End-of-Track meta-event (FF 2F 00) at delta 0 after final event.
-    body.extend(b"\x00\xFF\x2F\x00")
+    extend_bytes(b"\x00\xFF\x2F\x00")
     return b"MTrk" + struct.pack(">I", len(body)) + bytes(body)
 
 
@@ -98,33 +132,20 @@ def _assign_midi_channel(track_ordinal: int) -> int:
     return slot + 1 if slot >= 9 else slot
 
 
-def _infer_volume_scale(song: Song, channel_events: list[NoteEvent]) -> int:
-    """Choose a sensible volume scale ceiling for normalizing channel volumes into 0..127."""
+def _infer_volume_scale(song: Song, channel_notes: list[_CompactNote]) -> int:
+    """Choose a fallback volume scale ceiling for generic/unclassified chips."""
     max_vol = song.MAX_VOLUME
     if max_vol is not None and max_vol <= 64:
         return max(1, max_vol)
     observed_max = 0
-    for ev in channel_events:
-        if ev.volume is not None and ev.volume > observed_max:
-            observed_max = ev.volume
+    for item in channel_notes:
+        vol = item[4]
+        if vol is not None and vol > observed_max:
+            observed_max = vol
     for ceiling in (15, 31, 63, 64, 127):
         if observed_max <= ceiling:
             return ceiling
     return max(127, observed_max)
-
-
-def _extract_fine_pitch_bend(ev: NoteEvent) -> int | None:
-    """Map standard fine-pitch / detune effects (``Pxx`` or ``E5xx``) to 14-bit MIDI pitch bend."""
-    for fx in ev.effects:
-        code = fx.code.upper()
-        param = fx.param
-        if param is None:
-            continue
-        if code in ("P", "E5") and 0 <= param <= 0xFF:
-            # 0x80 is center; +/-128 maps cleanly onto +/-1 semitone within standard +/-2 semitone range.
-            offset = round(((param - 0x80) / 128.0) * 4096.0)
-            return max(0, min(16383, _PITCH_BEND_CENTER + offset))
-    return None
 
 
 def _channel_label(song: Song, sub_idx: int, channel: int, chip_hint: str | None) -> str:
@@ -152,29 +173,44 @@ def _encode_events_to_smf(
     channel_chips: dict[int, str | None],
 ) -> bytes:
     us_per_beat = round(60_000_000.0 / bpm)
-    if us_per_beat < 1 or us_per_beat > 0xFFFFFF:
-        raise ValueError(
-            f"bpm {bpm!r} yields out-of-range MIDI tempo {us_per_beat} us/beat (must fit 1..16777215)."
-        )
     ticks_per_second = (ticks_per_beat * 1_000_000.0) / us_per_beat
 
-    by_channel: dict[int, list[NoteEvent]] = {}
+    by_channel: dict[int, list[_CompactNote]] = {}
     if include_empty_channels:
         for ch in range(total_channels):
             by_channel[ch] = []
 
+    extract_bend = song._extract_midi_pitch_bend if include_pitch_bend else None
     for ev in events:
-        if ev.midi_note is None or ev.duration_seconds <= 0.0:
+        midi_note = ev.midi_note
+        if midi_note is None or ev.duration_seconds <= 0.0:
             continue
-        if not (0 <= ev.midi_note <= 127):
+        if not (0 <= midi_note <= 127):
             continue
-        bucket = by_channel.get(ev.channel)
+        bend = extract_bend(ev) if extract_bend is not None else None
+        compact: _CompactNote = (
+            ev.start_seconds,
+            ev.end_seconds,
+            midi_note,
+            ev.instrument,
+            ev.volume,
+            bend,
+        )
+        ch = ev.channel
+        bucket = by_channel.get(ch)
         if bucket is None:
-            by_channel[ev.channel] = [ev]
+            by_channel[ch] = [compact]
         else:
-            bucket.append(ev)
-        if ev.chip is not None and ev.channel not in channel_chips:
-            channel_chips[ev.channel] = ev.chip
+            bucket.append(compact)
+        if ev.chip is not None and ch not in channel_chips:
+            channel_chips[ch] = ev.chip
+
+    sorted_channels = sorted(by_channel)
+    n_tracks = 1 + len(sorted_channels)
+    if n_tracks > _MAX_SMF_TRACKS:
+        raise ValueError(
+            f"SMF Type 1 supports at most {_MAX_SMF_TRACKS} tracks, got {n_tracks}."
+        )
 
     # Track 0: Conductor / Tempo track
     sub = song.subsongs[sub_idx]
@@ -186,20 +222,24 @@ def _encode_events_to_smf(
     ]
     tracks: list[bytes] = [_build_track_chunk(conductor_events)]
 
-    # Tracks 1..N: One MIDI track per chip channel
-    for ordinal, ch in enumerate(sorted(by_channel)):
-        ch_events = by_channel[ch]
-        midi_ch = _assign_midi_channel(ordinal)
-        chip_hint = channel_chips.get(ch)
-        if chip_hint is None and ch_events:
-            chip_hint = ch_events[0].chip
-        label = _channel_label(song, sub_idx, ch, chip_hint)
+    use_multi_port = len(sorted_channels) > 15
+    norm_vol = song._normalize_midi_volume
 
-        vol_scale = _infer_volume_scale(song, ch_events) if ch_events else 127
+    # Tracks 1..N: One MIDI track per chip channel
+    for ordinal, ch in enumerate(sorted_channels):
+        ch_notes = by_channel.pop(ch)
+        midi_ch = _assign_midi_channel(ordinal)
+        label = _channel_label(song, sub_idx, ch, channel_chips.get(ch))
+
+        vol_scale = _infer_volume_scale(song, ch_notes) if ch_notes else 127
         track_msgs: list[tuple[int, int, int, bytes] | None] = [
             (0, _PRIO_META, 0, _track_name_event(label)),
         ]
         seq = 1
+        if use_multi_port:
+            track_msgs.append((0, _PRIO_META, seq, _midi_port_event(ordinal // 15)))
+            seq += 1
+
         last_program: int | None = None
         last_cc7: int | None = None
         last_bend: int | None = None
@@ -207,11 +247,9 @@ def _encode_events_to_smf(
         # Track (on_pos, off_pos, on_tick) per pitch to guarantee non-overlapping, strictly positive intervals.
         active_pitch: dict[int, tuple[int, int, int]] = {}
 
-        for ev in ch_events:
-            assert ev.midi_note is not None
-            pitch = ev.midi_note
-            start_tick = max(0, round(ev.start_seconds * ticks_per_second))
-            end_tick = max(start_tick, round(ev.end_seconds * ticks_per_second))
+        for start_sec, end_sec, pitch, inst, vol, bend in ch_notes:
+            start_tick = max(0, round(start_sec * ticks_per_second))
+            end_tick = max(start_tick, round(end_sec * ticks_per_second))
             if end_tick == start_tick:
                 end_tick = start_tick + 1
 
@@ -228,16 +266,16 @@ def _encode_events_to_smf(
                         track_msgs[prev_on_pos] = None
                         track_msgs[prev_off_pos] = None
 
-            if include_program_changes and ev.instrument is not None:
-                program = ev.instrument & 0x7F
+            if include_program_changes and inst is not None:
+                program = inst & 0x7F
                 if program != last_program:
                     track_msgs.append((start_tick, _PRIO_PROGRAM, seq, bytes((0xC0 | midi_ch, program))))
                     seq += 1
                     last_program = program
 
             note_vel = velocity
-            if ev.volume is not None:
-                scaled_vol = song._normalize_midi_volume(sub_idx, ch, ev.volume, vol_scale)
+            if vol is not None:
+                scaled_vol = norm_vol(sub_idx, ch, vol, vol_scale)
                 if include_volume_cc:
                     if scaled_vol != last_cc7:
                         track_msgs.append((start_tick, _PRIO_CC, seq, bytes((0xB0 | midi_ch, 7, scaled_vol))))
@@ -246,13 +284,10 @@ def _encode_events_to_smf(
                 else:
                     note_vel = max(1, scaled_vol)
 
-            if include_pitch_bend:
-                bend = _extract_fine_pitch_bend(ev)
-                target_bend = _PITCH_BEND_CENTER if bend is None else bend
-                if target_bend != last_bend and (bend is not None or last_bend is not None):
-                    track_msgs.append((start_tick, _PRIO_PITCH_BEND, seq, _pitch_bend_event(midi_ch, target_bend)))
-                    seq += 1
-                    last_bend = target_bend
+            if include_pitch_bend and bend is not None and bend != last_bend:
+                track_msgs.append((start_tick, _PRIO_PITCH_BEND, seq, _pitch_bend_event(midi_ch, bend)))
+                seq += 1
+                last_bend = bend
 
             on_pos = len(track_msgs)
             track_msgs.append((start_tick, _PRIO_NOTE_ON, seq, bytes((0x90 | midi_ch, pitch, note_vel))))
@@ -277,9 +312,9 @@ def song_to_midi(
     max_steps: int = 250_000,
     start_order: int | None = None,
     legato_mode: LegatoMode = "merge",
-    ticks_per_beat: int = _DEFAULT_TICKS_PER_BEAT,
-    bpm: float = _DEFAULT_MIDI_BPM,
-    velocity: int = _DEFAULT_VELOCITY,
+    ticks_per_beat: int = 480,
+    bpm: float = 120.0,
+    velocity: int = 100,
     include_volume_cc: bool = True,
     include_program_changes: bool = True,
     include_pitch_bend: bool = False,
@@ -306,8 +341,9 @@ def song_to_midi(
         when ``False``, map tracker note volume to Note-On velocity instead.
     :param include_program_changes: Emit MIDI Program Change messages from instrument indices
         (modulo 128) when ``True`` (default).
-    :param include_pitch_bend: Emit 14-bit MIDI pitch-bend messages for fine-pitch effects
-        (``Pxx`` / ``E5xx``) when ``True`` (default ``False``).
+    :param include_pitch_bend: Emit persistent 14-bit MIDI pitch-bend messages for format-native
+        fine-pitch / detune effects (``Pxx`` on FTM, ``E5xx`` on Furnace/DMF, ``0Pxx`` on
+        BambooTracker) when ``True`` (default ``False``).
     :param include_empty_channels: Emit named empty tracks for silent channels when ``True``
         (default ``False``).
     :param include_second_chip: On dual-chip VT2 TurboSound modules, include Chip 2 channels
@@ -317,7 +353,7 @@ def song_to_midi(
 
     if not isinstance(song, _Song):
         raise TypeError(f"Expected Song, got {type(song).__name__}.")
-    sub_idx, sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
+    sub_idx, _sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
         song,
         subsong,
         max_loops=max_loops,
@@ -335,53 +371,15 @@ def song_to_midi(
     empty_flag = validate_bool(include_empty_channels, name="include_empty_channels")
     second_chip_flag = validate_bool(include_second_chip, name="include_second_chip")
 
-    total_channels = sub.n_channels
-    channel_chips: dict[int, str | None] = {
-        ch: song._channel_chip(sub_idx, ch) for ch in range(sub.n_channels)
-    }
-
-    second_chip = getattr(song, "second_chip", None)
-    if second_chip_flag and second_chip is not None and isinstance(second_chip, _Song):
-        events: Iterable[NoteEvent] = song.iter_note_events(  # type: ignore[call-arg]
-            subsong=sub_idx,
-            max_loops=loops_limit,
-            max_seconds=sec_limit,
-            max_steps=steps_limit,
-            start_order=start_ord,
-            legato_mode=legato_mode,
-            include_second_chip=True,
-        )
-        chip1_name = song._channel_chip(sub_idx, 0)
-        chip2_name = second_chip._channel_chip(0, 0)
-        if chip1_name:
-            for ch in range(sub.n_channels):
-                channel_chips[ch] = f"{chip1_name} #1" if not chip1_name.endswith("#1") else chip1_name
-        base_ch = sub.n_channels
-        for ch2 in range(second_chip.n_channels):
-            channel_chips[base_ch + ch2] = (
-                f"{chip2_name} #2" if chip2_name and not chip2_name.endswith("#2") else chip2_name
-            )
-        total_channels = sub.n_channels + second_chip.n_channels
-    elif second_chip is not None and isinstance(second_chip, _Song):
-        events = song.iter_note_events(  # type: ignore[call-arg]
-            subsong=sub_idx,
-            max_loops=loops_limit,
-            max_seconds=sec_limit,
-            max_steps=steps_limit,
-            start_order=start_ord,
-            legato_mode=legato_mode,
-            include_second_chip=False,
-        )
-    else:
-        events = song.iter_note_events(
-            subsong=sub_idx,
-            max_loops=loops_limit,
-            max_seconds=sec_limit,
-            max_steps=steps_limit,
-            start_order=start_ord,
-            legato_mode=legato_mode,
-        )
-
+    events, total_channels, channel_chips = song._midi_stream_source(
+        sub_idx,
+        max_loops=loops_limit,
+        max_seconds=sec_limit,
+        max_steps=steps_limit,
+        start_order=start_ord,
+        legato_mode=legato_mode,
+        include_second_chip=second_chip_flag,
+    )
     return _encode_events_to_smf(
         song,
         sub_idx,
@@ -408,9 +406,9 @@ def save_song_midi(
     max_steps: int = 250_000,
     start_order: int | None = None,
     legato_mode: LegatoMode = "merge",
-    ticks_per_beat: int = _DEFAULT_TICKS_PER_BEAT,
-    bpm: float = _DEFAULT_MIDI_BPM,
-    velocity: int = _DEFAULT_VELOCITY,
+    ticks_per_beat: int = 480,
+    bpm: float = 120.0,
+    velocity: int = 100,
     include_volume_cc: bool = True,
     include_program_changes: bool = True,
     include_pitch_bend: bool = False,

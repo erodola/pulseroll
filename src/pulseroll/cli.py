@@ -12,14 +12,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from .analysis import DiscoveredSubsong, LoopInfo, UnreachableOrderSpan
     from .song import Song
-    from .types import Subsong
 
 __all__ = ["build_parser", "main"]
 
 
 class _LazyVersionAction(argparse.Action):
-    """Print pulseroll version on demand without importing the package for --help."""
+    """Print pulseroll version on demand without importing format codecs for --help."""
 
     def __init__(
         self,
@@ -71,46 +71,45 @@ def _format_duration(seconds: float) -> str:
     return f"{mins}:{secs:05.2f}"
 
 
-def _collect_song_chips(song: Song) -> list[str]:
-    chips: list[str] = []
-    seen: set[str] = set()
-    for s_idx, sub in enumerate(song.subsongs):
-        for ch in range(sub.n_channels):
-            chip = song._channel_chip(s_idx, ch)
-            if chip and chip not in seen:
-                seen.add(chip)
-                chips.append(chip)
-    second_chip = getattr(song, "second_chip", None)
-    if second_chip is not None and hasattr(second_chip, "_channel_chip") and hasattr(second_chip, "n_channels"):
-        for ch in range(second_chip.n_channels):
-            chip2 = second_chip._channel_chip(0, ch)
-            if chip2 and chip2 not in seen:
-                seen.add(chip2)
-                chips.append(chip2)
-    return chips
+def _is_regular_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
-def _expand_probe_targets(paths: Sequence[str], *, recursive: bool) -> tuple[list[Path], list[str]]:
-    files: list[Path] = []
+def _expand_probe_targets(
+    paths: Sequence[str], *, recursive: bool
+) -> tuple[list[tuple[Path, bool]], list[str]]:
+    """Expand CLI paths into ``(file_path, from_directory)`` pairs, skipping broken symlinks and FIFOs."""
+    files: list[tuple[Path, bool]] = []
     missing: list[str] = []
     for raw in paths:
         p = Path(raw)
-        if not p.exists():
+        try:
+            exists = p.exists()
+        except OSError:
+            exists = False
+        if not exists:
             missing.append(raw)
             continue
-        if p.is_file():
-            files.append(p)
+        if _is_regular_file(p):
+            files.append((p, False))
         elif p.is_dir():
             if recursive:
                 for root, dirnames, filenames in os.walk(p):
                     dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                    root_path = Path(root)
                     for fname in sorted(filenames):
-                        if not fname.startswith("."):
-                            files.append(Path(root) / fname)
+                        if fname.startswith("."):
+                            continue
+                        candidate = root_path / fname
+                        if _is_regular_file(candidate):
+                            files.append((candidate, True))
             else:
                 for entry in sorted(p.iterdir(), key=lambda x: x.name):
-                    if entry.is_file() and not entry.name.startswith("."):
-                        files.append(entry)
+                    if not entry.name.startswith(".") and _is_regular_file(entry):
+                        files.append((entry, True))
         else:
             missing.append(raw)
     return files, missing
@@ -127,8 +126,26 @@ def _cmd_probe(args: argparse.Namespace) -> int:
 
     records: list[dict[str, Any]] = []
     any_unmatched = False
-    for path in files:
-        res = probe_file(path)
+    for path, from_dir in files:
+        try:
+            res = probe_file(path)
+        except OSError as exc:
+            if not from_dir:
+                raise
+            any_unmatched = True
+            records.append(
+                {
+                    "path": str(path),
+                    "detected_format": None,
+                    "supported": False,
+                    "loader": None,
+                    "warnings": [],
+                    "errors": [str(exc)],
+                    "metadata": {},
+                }
+            )
+            continue
+
         if not res.supported or res.errors:
             any_unmatched = True
         records.append(
@@ -185,8 +202,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
     song = load_song(args.path)
     view = song.view()
-    chips = _collect_song_chips(song)
-    second_chip = getattr(song, "second_chip", None)
+    chips = song._song_chips()
+    has_aux = song._auxiliary_song() is not None
 
     subsongs_data = [
         {
@@ -213,7 +230,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "chips": chips,
         "n_subsongs": view.n_subsongs,
         "n_channels": view.n_channels,
-        "has_second_chip": second_chip is not None,
+        "has_second_chip": has_aux,
         "n_instruments": view.n_instruments,
         "n_used_instruments": view.n_used_instruments,
         "n_wavetables": view.n_wavetables,
@@ -237,7 +254,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(f"Tracker:     {view.tracker}")
     if chips:
         print(f"Chips:       {', '.join(chips)}")
-    print(f"Channels:    {view.n_channels}" + (" (+second chip)" if second_chip is not None else ""))
+    print(f"Channels:    {view.n_channels}" + (" (+second chip)" if has_aux else ""))
     print(f"Subsongs:    {view.n_subsongs}")
     print(f"Instruments: {view.n_instruments} ({view.n_used_instruments} used)")
     print(f"Wavetables:  {view.n_wavetables}")
@@ -256,7 +273,13 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 
 def _cmd_timing(args: argparse.Namespace) -> int:
-    from .analysis import discover_subsongs, find_unreachable_orders, get_loop_info
+    from .analysis import (
+        _build_shared_matrix_peer_map,
+        _unreachable_spans_from_reachable,
+        discover_subsongs,
+        find_unreachable_orders,
+        get_loop_info,
+    )
     from .loader import load_song
 
     song = load_song(args.path)
@@ -266,11 +289,47 @@ def _cmd_timing(args: argparse.Namespace) -> int:
     else:
         indices = list(range(song.n_subsongs))
 
+    # Compute timing once per subsong and reachability/discovery once per distinct OrderMatrix (O(M)).
+    loop_infos: dict[int, LoopInfo] = {}
+    discovered_by_oid: dict[int, list[DiscoveredSubsong]] = {}
+    if args.discover:
+        discovered_all = discover_subsongs(song, subsong=args.subsong, max_steps=args.max_steps)
+        for d in discovered_all:
+            oid = id(song.subsongs[d.subsong].orders)
+            discovered_by_oid.setdefault(oid, []).append(d)
+            if d.is_declared:
+                loop_infos[d.subsong] = d.loop_info
+
+    for idx in indices:
+        if idx not in loop_infos:
+            loop_infos[idx] = get_loop_info(song, subsong=idx, max_steps=args.max_steps)
+
+    peer_map = _build_shared_matrix_peer_map(song)
+    content_cache: dict[tuple[int, int], tuple[bool, bool]] = {}
+    unreachable_by_oid: dict[int, list[UnreachableOrderSpan]] = {}
+    for idx in indices:
+        oid = id(song.subsongs[idx].orders)
+        if oid in unreachable_by_oid:
+            continue
+        peers = peer_map[oid]
+        if all(p in loop_infos for p in peers):
+            reachable: set[int] = set()
+            jump_slots: set[int] = set()
+            for p in peers:
+                reachable.update(loop_infos[p].visited_orders)
+                jump_slots.update(song._order_jump_slots(p))
+            unreachable_by_oid[oid] = _unreachable_spans_from_reachable(
+                song, peers[0], reachable, jump_slots, content_cache
+            )
+        else:
+            unreachable_by_oid[oid] = find_unreachable_orders(song, subsong=idx, max_steps=args.max_steps)
+
     subsongs_out: list[dict[str, Any]] = []
     for idx in indices:
         sub = song.subsongs[idx]
-        info = get_loop_info(song, subsong=idx, max_steps=args.max_steps)
-        unreachable = find_unreachable_orders(song, subsong=idx, max_steps=args.max_steps)
+        oid = id(sub.orders)
+        info = loop_infos[idx]
+        unreachable = unreachable_by_oid[oid]
         entry: dict[str, Any] = {
             "subsong": idx,
             "name": sub.name,
@@ -299,7 +358,7 @@ def _cmd_timing(args: argparse.Namespace) -> int:
             ],
         }
         if args.discover:
-            discovered = discover_subsongs(song, subsong=idx, max_steps=args.max_steps)
+            discovered = discovered_by_oid.get(oid, [])
             entry["discovered_subsongs"] = [
                 {
                     "start_order": d.start_order,
@@ -361,14 +420,15 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
 
     inst_entries: list[dict[str, Any]] = []
     for idx, inst in enumerate(song.instruments):
+        slot = song._instrument_slot(idx, inst)
         inst_name = str(getattr(inst, "name", "") or "")
         inst_type = type(inst).__name__
-        inst_kind = getattr(inst, "inst_type", getattr(inst, "mode", None))
+        inst_kind = getattr(inst, "inst_type", getattr(inst, "mode", getattr(inst, "type", None)))
         entry: dict[str, Any] = {
-            "index": idx,
+            "index": slot,
             "name": inst_name,
             "type": inst_type,
-            "used": idx in used_set,
+            "used": slot in used_set,
         }
         if inst_kind is not None:
             entry["kind"] = _json_safe(inst_kind)
@@ -391,6 +451,7 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
 
     smp_entries: list[dict[str, Any]] = []
     for idx, smp in enumerate(song.samples):
+        smp_slot = song._sample_slot(idx, smp)
         if isinstance(smp, SampleBuffer):
             raw_len = (
                 len(smp._pending[0])
@@ -399,7 +460,7 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
             )
             smp_entries.append(
                 {
-                    "index": idx,
+                    "index": smp_slot,
                     "name": smp.name,
                     "type": type(smp).__name__,
                     "depth": smp.depth,
@@ -412,7 +473,7 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
             raw_data = getattr(smp, "data", b"")
             smp_entries.append(
                 {
-                    "index": idx,
+                    "index": smp_slot,
                     "name": str(getattr(smp, "name", "") or ""),
                     "type": type(smp).__name__,
                     "byte_length": len(raw_data) if hasattr(raw_data, "__len__") else None,
@@ -468,115 +529,42 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
     return 0
 
 
-def _render_filtered_tracks(
-    song: Song,
-    sub_idx: int,
-    sub: Subsong,
-    *,
-    order: int | None,
-    channel: int | None,
-    include_headers: bool,
-) -> str:
-    from .types import _EMPTY_CELL
-
-    eff_orders = song._effective_n_orders(sub)
-    if order is not None:
-        if eff_orders == 0 or order < 0 or order >= eff_orders:
-            raise ValueError(f"order {order} out of range (subsong has {eff_orders} orders).")
-        order_indices = [order]
-    else:
-        order_indices = list(range(eff_orders))
-
-    if channel is not None:
-        if channel < 0 or channel >= sub.n_channels:
-            raise ValueError(f"channel {channel} out of range 0..{sub.n_channels - 1}.")
-        channels = [channel]
-    else:
-        channels = list(range(sub.n_channels))
-
-    fmt_cell = song._format_cell_ascii
-    empty_str = fmt_cell(_EMPTY_CELL)
-    empty_len = len(empty_str)
-    lines: list[str] = []
-
-    if include_headers:
-        title_part = f" - {song.title}" if song.title else ""
-        sub_part = f" [{sub_idx}: {sub.name}]" if sub.name else f" [subsong {sub_idx}]"
-        lines.append(f"{song.FORMAT_NAME.upper()}{title_part}{sub_part}")
-        ch_desc = f"ch {channel}" if channel is not None else f"0..{sub.n_channels - 1}"
-        lines.append(
-            f"Channels: {ch_desc} | Orders: {len(order_indices)}/{eff_orders} | "
-            f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+def _render_song_tracks(song: Song, args: argparse.Namespace) -> str:
+    sub_idx, sub = song._resolve_subsong(args.subsong)
+    include_headers = not args.no_headers
+    if args.order is None and args.channel is None:
+        return song.to_ascii(
+            order_only=not args.all_tracks,
+            include_headers=include_headers,
+            subsong=sub_idx,
         )
-
-    tracks_banks = sub.tracks
-    for o in order_indices:
-        row_tids = [song._channel_order_track(sub, o, ch) for ch in channels]
-        tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
-        lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
-        if all(tid is None for tid in row_tids):
-            continue
-        row_tracks = [
-            None if row_tids[i] is None else tracks_banks[channels[i]].get(row_tids[i])  # type: ignore[arg-type]
-            for i in range(len(channels))
-        ]
-        n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
-        ch_info = [
-            (
-                0 if tr is None else tr.n_rows,
-                None if tr is None else tr._cells,
-                None if tr is None else tr._sparse,
-            )
-            for tr in row_tracks
-        ]
-        rendered_rows: list[list[str]] = []
-        col_widths = [empty_len] * len(channels)
-        for r in range(n_rows):
-            cols: list[str] = []
-            for i in range(len(channels)):
-                tr_rows, dense, sparse = ch_info[i]
-                if r >= tr_rows:
-                    text = empty_str
-                elif dense is not None:
-                    cell = dense[r]
-                    text = empty_str if cell.is_empty() else fmt_cell(cell)
-                else:
-                    assert sparse is not None
-                    cell_opt = sparse.get(r)
-                    text = empty_str if cell_opt is None else fmt_cell(cell_opt)
-                cols.append(text)
-                if len(text) > col_widths[i]:
-                    col_widths[i] = len(text)
-            rendered_rows.append(cols)
-        for r, cols in enumerate(rendered_rows):
-            padded = [cols[i].ljust(col_widths[i]) for i in range(len(channels))]
-            lines.append(f"{r:02X} | " + " | ".join(padded))
-    return "\n".join(lines) + "\n"
+    if args.all_tracks:
+        raise ValueError("--all-tracks cannot be combined with --order or --channel.")
+    return song._render_ascii_orders(
+        sub_idx,
+        sub,
+        order=args.order,
+        channel=args.channel,
+        include_headers=include_headers,
+    )
 
 
 def _cmd_tracks(args: argparse.Namespace) -> int:
     from .loader import load_song
 
     song = load_song(args.path)
-    sub_idx, sub = song._resolve_subsong(args.subsong)
-    include_headers = not args.no_headers
-    if args.order is None and args.channel is None:
-        text = song.to_ascii(
-            order_only=not args.all_tracks,
-            include_headers=include_headers,
-            subsong=sub_idx,
-        )
-    else:
-        if args.all_tracks:
-            raise ValueError("--all-tracks cannot be combined with --order or --channel.")
-        text = _render_filtered_tracks(
-            song,
-            sub_idx,
-            sub,
-            order=args.order,
-            channel=args.channel,
-            include_headers=include_headers,
-        )
+    aux = song._auxiliary_song()
+
+    if args.second_chip:
+        if aux is None:
+            raise ValueError("This module does not have a second chip.")
+        sys.stdout.write(_render_song_tracks(aux, args))
+        return 0
+
+    text = _render_song_tracks(song, args)
+    if aux is not None and args.order is None and args.channel is None:
+        sep = "\n--- Second Chip ---\n" if not args.no_headers else "\n"
+        text = text + sep + _render_song_tracks(aux, args)
     sys.stdout.write(text)
     return 0
 
@@ -688,6 +676,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tracks.add_argument("--channel", type=int, default=None, help="Filter to a single 0-based channel index.")
     p_tracks.add_argument("--all-tracks", action="store_true", help="Dump all unique tracks instead of order sequence.")
     p_tracks.add_argument("--no-headers", action="store_true", help="Omit song/subsong summary header lines.")
+    p_tracks.add_argument(
+        "--second-chip",
+        action="store_true",
+        help="Render only the auxiliary second chip on dual-chip modules (e.g. VT2 TurboSound).",
+    )
     p_tracks.set_defaults(_handler=_cmd_tracks)
 
     # diff
@@ -723,8 +716,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     handler = args._handler
     try:
-        return int(handler(args))
+        rc = int(handler(args))
+        sys.stdout.flush()
+        return rc
     except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass
         return 0
     except (PulserollError, OSError, ValueError, TypeError, RuntimeError) as exc:
         print(f"pulseroll: error: {exc}", file=sys.stderr)

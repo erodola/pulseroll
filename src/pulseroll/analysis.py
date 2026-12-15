@@ -270,6 +270,50 @@ def _group_subsongs_by_orders(song: Song, sub_indices: list[int]) -> list[tuple[
     return [(groups[oid][0], groups[oid]) for oid in order_keys]
 
 
+def _unreachable_spans_from_reachable(
+    song: Song,
+    rep_idx: int,
+    reachable: set[int],
+    jump_slots: set[int],
+    content_cache: dict[tuple[int, int], tuple[bool, bool]],
+) -> list[UnreachableOrderSpan]:
+    """Build contiguous :class:`UnreachableOrderSpan` entries for one ``OrderMatrix``."""
+    n_orders = song._effective_n_orders(song.subsongs[rep_idx])
+    if n_orders <= 0:
+        return []
+    unreach = [o for o in range(n_orders) if o not in reachable and o not in jump_slots]
+    if not unreach:
+        return []
+    spans: list[UnreachableOrderSpan] = []
+    run: list[int] = [unreach[0]]
+    for o in unreach[1:]:
+        if o == run[-1] + 1:
+            run.append(o)
+        else:
+            has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
+            spans.append(
+                UnreachableOrderSpan(
+                    subsong=rep_idx,
+                    start_order=run[0],
+                    end_order=run[-1],
+                    orders=tuple(run),
+                    has_notes=has_notes,
+                )
+            )
+            run = [o]
+    has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
+    spans.append(
+        UnreachableOrderSpan(
+            subsong=rep_idx,
+            start_order=run[0],
+            end_order=run[-1],
+            orders=tuple(run),
+            has_notes=has_notes,
+        )
+    )
+    return spans
+
+
 def find_unreachable_orders(
     song: Song,
     subsong: int | None = None,
@@ -303,8 +347,7 @@ def find_unreachable_orders(
     spans: list[UnreachableOrderSpan] = []
     for rep_idx, _group_indices in _group_subsongs_by_orders(song, sub_indices):
         sub = song.subsongs[rep_idx]
-        n_orders = song._effective_n_orders(sub)
-        if n_orders <= 0:
+        if song._effective_n_orders(sub) <= 0:
             continue
         # Always union reachability across every declared subsong sharing this OrderMatrix.
         peer_indices = peer_map[id(sub.orders)]
@@ -314,36 +357,7 @@ def find_unreachable_orders(
             info, _ = _simulate_for_loop_info(song, s_idx, start_order=None, max_steps=steps_limit)
             reachable.update(info.visited_orders)
             jump_slots.update(song._order_jump_slots(s_idx))
-        unreach = [o for o in range(n_orders) if o not in reachable and o not in jump_slots]
-        if not unreach:
-            continue
-
-        run: list[int] = [unreach[0]]
-        for o in unreach[1:]:
-            if o == run[-1] + 1:
-                run.append(o)
-            else:
-                has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
-                spans.append(
-                    UnreachableOrderSpan(
-                        subsong=rep_idx,
-                        start_order=run[0],
-                        end_order=run[-1],
-                        orders=tuple(run),
-                        has_notes=has_notes,
-                    )
-                )
-                run = [o]
-        has_notes = any(_order_has_content(song, rep_idx, idx, content_cache)[1] for idx in run)
-        spans.append(
-            UnreachableOrderSpan(
-                subsong=rep_idx,
-                start_order=run[0],
-                end_order=run[-1],
-                orders=tuple(run),
-                has_notes=has_notes,
-            )
-        )
+        spans.extend(_unreachable_spans_from_reachable(song, rep_idx, reachable, jump_slots, content_cache))
     return spans
 
 

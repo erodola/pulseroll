@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace as _dc_replace
 from typing import Any, BinaryIO
 
@@ -434,6 +434,49 @@ class VT2Song(Song):
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "AY-3-8910 #1" if self._second_chip is not None else "AY-3-8910"
+
+    def _song_chips(self, subsong_indices: Sequence[int] | None = None) -> list[str]:
+        del subsong_indices
+        if self._second_chip is not None:
+            return ["AY-3-8910 #1", "AY-3-8910 #2"]
+        return ["AY-3-8910"]
+
+    def _auxiliary_song(self) -> Song | None:
+        return self._second_chip
+
+    def _instrument_slot(self, list_idx: int, inst: Any) -> int:
+        return (inst.index - 1) if isinstance(inst, VT2Sample) else list_idx
+
+    def _midi_stream_source(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+        legato_mode: LegatoMode,
+        include_second_chip: bool,
+    ) -> tuple[Iterator[NoteEvent], int, dict[int, str | None]]:
+        events = self.iter_note_events(
+            subsong=subsong_idx,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            include_second_chip=include_second_chip,
+        )
+        sub = self.subsongs[subsong_idx]
+        chip2 = self._second_chip
+        if include_second_chip and chip2 is not None:
+            chips: dict[int, str | None] = {ch: "AY-3-8910 #1" for ch in range(sub.n_channels)}
+            base = sub.n_channels
+            for ch2 in range(chip2.n_channels):
+                chips[base + ch2] = "AY-3-8910 #2"
+            return events, sub.n_channels + chip2.n_channels, chips
+        chips = {ch: self._channel_chip(subsong_idx, ch) for ch in range(sub.n_channels)}
+        return events, sub.n_channels, chips
 
     def get_duration(
         self,

@@ -23,6 +23,7 @@ from .effects import Effect
 
 if TYPE_CHECKING:
     from .song import Song
+    from .timing import _LoopTracker
     from .types import Cell, Subsong
     from .views import CellView, PlaybackRowView
 
@@ -513,6 +514,7 @@ def _iter_song_note_events(
     max_steps: int = 250_000,
     start_order: int | None = None,
     legato_mode: LegatoMode = "merge",
+    loop_tracker: _LoopTracker | None = None,
 ) -> Iterator[NoteEvent]:
     """Stream :class:`NoteEvent` instances in chronological ``(start_seconds, channel)`` order."""
     sub_idx, sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
@@ -553,6 +555,7 @@ def _iter_song_note_events(
         include_cells=False,
         include_raw_cells=True,
         steady_state_loops=True,
+        tracker=loop_tracker,
     ):
         rv = step.row_view
         state.update_loop_legato((rv.order_idx, rv.row), step.loop_iteration)
