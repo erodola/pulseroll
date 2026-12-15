@@ -186,23 +186,23 @@ def test_find_unreachable_orders_and_discover_subsongs() -> None:
 
     found = discover_subsongs(fur)
     assert all(isinstance(d, DiscoveredSubsong) for d in found)
-    # Declared (0,1), hidden (2,3), hidden (4,5); isolated empty order 6 skipped
+    # Declared (0,1), hidden (2,3), hidden (5,) (blank separator order 4 and trailing empty order 6 skipped)
     assert [(d.is_declared, d.start_order, d.orders, d.has_notes) for d in found] == [
         (True, 0, (0, 1), True),
         (False, 2, (2, 3), True),
-        (False, 4, (4, 5), True),
+        (False, 5, (5,), True),
     ]
     assert found[1].loop_info.loops is True and found[1].loop_info.loop_target == (2, 0)
     assert found[1].duration_seconds == pytest.approx(1.6)
     assert found[2].loop_info.loops is False and found[2].loop_info.termination_reason == "halt"
 
-    # With include_empty=True, isolated empty order 6 is also reported; because order 6 wraps
-    # into order 0 (which contains notes), has_notes matches DiscoveredSubsong.orders == (0, 1, 6).
+    # With include_empty=True, blank trailing order 6 stops cleanly before covered order 0
+    # without absorbing the main song, so orders == (6,) and has_notes is False.
     found_all = discover_subsongs(fur, include_empty=True)
     ord6 = [d for d in found_all if d.start_order == 6 and not d.is_declared]
     assert len(ord6) == 1
-    assert ord6[0].orders == (0, 1, 6)
-    assert ord6[0].has_notes is True
+    assert ord6[0].orders == (6,)
+    assert ord6[0].has_notes is False
 
     # A self-contained empty order (halts before wrapping) has has_notes=False when include_empty=True
     a2m_empty = A2MSong(n_rows=4)
@@ -287,7 +287,7 @@ def test_loop_info_and_discovery_across_all_10_formats_and_fixtures() -> None:
         for s_idx in range(song.n_subsongs):
             info = get_loop_info(song, subsong=s_idx)
             dur = song.get_duration(subsong=s_idx)
-            assert info.total_seconds == pytest.approx(dur)
+            assert info.total_seconds >= dur - 1e-9
             assert info.intro_seconds >= 0.0
             assert info.loop_seconds >= 0.0
             assert info.intro_seconds + info.loop_seconds == pytest.approx(info.total_seconds)
@@ -394,15 +394,17 @@ def test_audit_regressions_loop_info_and_discovery() -> None:
     assert info_fw.termination_reason == "order_wrap"
     assert info_fw.loop_target == (2, 0)
 
-    # 4. GoatTracker 2 loop_target matches the channel that set intro_ticks/intro_seconds
+    # 4. GoatTracker 2 asymmetric intro + LCM steady-state loop
     gt_mis = GoatTrackerSong(n_rows=4)
     gt_mis.set_order_list(0, GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=1))
     gt_mis.set_order_list(1, GoatOrderList([GoatOrderStep(2), GoatOrderStep(3)], loop_step=0))
     gt_mis.set_order_list(2, GoatOrderList([GoatOrderStep(4), GoatOrderStep(5)], loop_step=1))
     info_gtm = get_loop_info(gt_mis)
     assert info_gtm.loops is True
-    assert info_gtm.intro_ticks == 0
-    assert info_gtm.loop_target == (0, 0)
+    assert info_gtm.intro_ticks == 24
+    assert info_gtm.loop_ticks == 48
+    assert info_gtm.total_ticks == 72
+    assert info_gtm.loop_target == (1, 0)
 
     # 5. Sequential LOOP_END commands on the same channel do not collide on loop_count keys
     def _seq_loop_events(_o: int, r: int) -> list[TimingEvent]:
@@ -421,3 +423,230 @@ def test_audit_regressions_loop_info_and_discovery() -> None:
     rows = [p.row for p, _ in _simulate_with_outcome(setup, max_loops=1, outcome_out=out)]
     assert rows == [0, 1, 0, 1, 2, 3, 2, 3]
     assert out and out[0].loops is True and out[0].termination_reason == "order_wrap"
+
+
+def test_v121_timing_loop_simulators_and_discovery_regressions() -> None:
+    from pulseroll import EventKind, TimingEvent, TimingSetup, Track
+    from pulseroll.timing import _simulate_with_outcome
+
+    # 1. #128(1): Steady-state timing state in LoopInfo (RAD fixture, Furnace mid-loop speed, DMF odd groove)
+    rad_fix = load_song(FIXTURES_DIR / "rad_v10_slow_timer.rad")
+    rad_li = get_loop_info(rad_fix)
+    assert rad_li.loops is True
+    assert rad_li.intro_ticks == 30
+    assert rad_li.loop_ticks == 36
+    assert rad_li.total_ticks == 66
+    assert rad_li.intro_seconds + rad_li.loop_seconds == pytest.approx(rad_li.total_seconds)
+    rad_evs3 = list(rad_fix.iter_note_events(max_loops=3))
+    assert max(e.end_seconds for e in rad_evs3) == pytest.approx((30 + 3 * 36) / 18.2)
+
+    fur_spd = FurnaceSong(n_rows=8, tick_hz=60.0, speeds=(6,))
+    fur_spd.subsong.orders.append_order([1] * fur_spd.n_channels)
+    fur_spd.set_effect(1, 4, 0, "0F03")
+    fur_spd.set_effect(1, 7, 0, "0B01")
+    fur_li = get_loop_info(fur_spd)
+    assert fur_li.loops is True and fur_li.loop_ticks == 24 and fur_li.loop_seconds == pytest.approx(0.4)
+
+    dmf_odd = DMFSong(n_rows=5, tick_time_1=6, tick_time_2=4)
+    dmf_li = get_loop_info(dmf_odd)
+    assert dmf_li.loops is True and dmf_li.intro_ticks == 0 and dmf_li.loop_ticks == 50
+
+    # 2. #128(2): Same-order JUMP_ORDER clears loop_start/loop_count (no forward jump on iter 1)
+    def _same_ord_ev(_o: int, r: int) -> list[TimingEvent]:
+        if r == 2:
+            return [TimingEvent(EventKind.LOOP_END, arg=1, channel=0)]
+        if r == 4:
+            return [TimingEvent(EventKind.LOOP_START, channel=0)]
+        if r == 5:
+            return [TimingEvent(EventKind.JUMP_ORDER, arg=0)]
+        return []
+
+    same_rows = list(
+        _simulate_with_outcome(
+            TimingSetup(n_orders=1, n_rows_for_order=lambda _o: 6, row_events=_same_ord_ev),
+            max_loops=2,
+            steady_state_loops=True,
+        )
+    )
+    iter0_r = [p.row for p, li in same_rows if li == 0]
+    iter1_r = [p.row for p, li in same_rows if li == 1]
+    assert iter0_r == [0, 1, 2, 0, 1, 2, 3, 4, 5]
+    assert iter1_r == [0, 1, 2, 0, 1, 2, 3, 4, 5]
+
+    # 3. #128(3): AHX/HVL ht_Restart (restart_order) wrapping and out-of-range B99 restart
+    ahx_r = AHXSong(n_rows=4, speed_multiplier=1)
+    ahx_r.track_pool[1] = Track(4)
+    ahx_r.track_pool[2] = Track(4)
+    ahx_r.orders.set(0, 0, 1)
+    ahx_r.orders.append_order([2, 0, 0, 0])
+    ahx_r.subsong.restart_order = 1
+    ahx_r.set_note(0, 0, 0, "C-4", instrument=0)
+    ahx_r.set_note(1, 0, 0, "E-4", instrument=0)
+    li_ahx_r = get_loop_info(ahx_r)
+    assert li_ahx_r.loops is True and li_ahx_r.termination_reason == "order_wrap" and li_ahx_r.loop_target == (1, 0)
+
+    ahx_r.set_effect(1, 2, 0, "B99")
+    li_ahx_b99 = get_loop_info(ahx_r)
+    assert li_ahx_b99.loops is True and li_ahx_b99.loop_target == (1, 0)
+
+    # 4. #128(4): Sequential closure after initial jump reports order_wrap, not stale backward_jump
+    fur_seq = FurnaceSong(n_rows=4)
+    fur_seq.subsong.orders.append_order([1] * fur_seq.n_channels)
+    fur_seq.subsong.start_order = 1
+    fur_seq.set_effect(1, 0, 0, "0B00")  # jump to unvisited 0 -> order 0 flows sequentially into visited 1
+    li_seq = get_loop_info(fur_seq)
+    assert li_seq.loops is True and li_seq.termination_reason == "order_wrap" and li_seq.loop_target == (1, 0)
+
+    # 5. #130(2,3,4): GoatTracker asymmetric intro + coprime LCM, 1-ch SFX subtune, start_order & negative loop_step
+    gt_a = GoatTrackerSong(n_channels=3, n_rows=8, pal=True)
+    gt_a.subsong.tracks[0][0] = Track(8)
+    gt_a.subsong.tracks[0][1] = Track(4)
+    gt_a.subsong.tracks[0][2] = Track(8)
+    gt_a.order_lists[0][0] = GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=1)
+    gt_a.order_lists[0][1] = GoatOrderList([GoatOrderStep(2)], loop_step=0)
+    gt_a.order_lists[0][2] = GoatOrderList([GoatOrderStep(2)], loop_step=0)
+    li_gta = get_loop_info(gt_a)
+    assert li_gta.loops is True and li_gta.intro_ticks == 48 and li_gta.loop_ticks == 48
+
+    # Coprime 2 / 3 / 4 bars -> LCM = 12 bars = 288 ticks
+    gt_cop = GoatTrackerSong(n_channels=3, n_rows=4, pal=True)
+    gt_cop.subsong.tracks[0][0] = Track(8)   # 48t
+    gt_cop.subsong.tracks[0][1] = Track(12)  # 72t
+    gt_cop.subsong.tracks[0][2] = Track(16)  # 96t
+    gt_cop.order_lists[0][0] = GoatOrderList([GoatOrderStep(0)], loop_step=0)
+    gt_cop.order_lists[0][1] = GoatOrderList([GoatOrderStep(1)], loop_step=0)
+    gt_cop.order_lists[0][2] = GoatOrderList([GoatOrderStep(2)], loop_step=0)
+    li_cop = get_loop_info(gt_cop)
+    assert li_cop.loops is True and li_cop.intro_ticks == 0 and li_cop.loop_ticks == 288
+
+    # 1-channel SFX subtune (ch1/ch2 empty)
+    gt_sfx = GoatTrackerSong(n_rows=4)
+    gt_sfx.set_order_list(0, GoatOrderList([GoatOrderStep(0)], loop_step=0))
+    gt_sfx.set_order_list(1, GoatOrderList([], loop_step=0))
+    gt_sfx.set_order_list(2, GoatOrderList([], loop_step=0))
+    gt_sfx.set_note(0, 0, 0, "C-4", instrument=0)
+    assert get_loop_info(gt_sfx).termination_reason == "order_wrap"
+    assert [e.note for e in gt_sfx.iter_note_events()] == ["C-4"]
+
+    # GoatTracker subsong.start_order & negative loop_step guard
+    gt_st = GoatTrackerSong(n_rows=4)
+    gt_st.subsong.tracks[0][1] = Track(4)
+    gt_st.subsong.tracks[0][1].set_cell(0, Cell("G-4", 0))
+    gt_st.set_order_list(0, GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=2))
+    gt_st.set_order_list(1, GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=2))
+    gt_st.set_order_list(2, GoatOrderList([GoatOrderStep(0), GoatOrderStep(1)], loop_step=2))
+    gt_st.subsong.start_order = 1
+    assert [e.note for e in gt_st.iter_note_events()] == ["G-4", "G-4", "G-4"]
+    gt_st.order_lists[0][0].loop_step = -1
+    li_neg = get_loop_info(gt_st)
+    assert li_neg.loops is False and li_neg.termination_reason == "order_end"
+
+    # 6. #131: A2M negative order_jumps & n_rows==0, RAD multi-hop jump chain, subsong.start_order on RAD & A2M
+    a2m_neg = A2MSong()
+    a2m_neg.order_jumps[0] = -1
+    assert get_loop_info(a2m_neg).termination_reason == "empty"
+    a2m_zero = A2MSong(n_rows=4)
+    a2m_zero.subsong.n_rows = 0
+    assert get_loop_info(a2m_zero).termination_reason == "empty"
+
+    rad_hop = RADSong()
+    rad_hop.append_order_pattern(1)
+    rad_hop.append_order_pattern(2)
+    rad_hop.set_order_jump(1, 2)
+    rad_hop.set_order_jump(2, 0)  # 2-hop loop chain 1 -> 2 -> 0
+    rad_hop.set_note(0, 0, 0, "C-4", instrument=0)
+    li_hop = get_loop_info(rad_hop)
+    assert li_hop.loops is True and li_hop.loop_target == (0, 0) and li_hop.termination_reason == "backward_jump"
+    assert len(list(rad_hop.iter_note_events(max_loops=2))) == 2
+
+    # subsong.start_order honored in both A2M and RAD, plus public start_order kwarg
+    a2m_so = A2MSong(n_rows=8)
+    a2m_so.set_note(0, 0, 0, "C-4", instrument=0)
+    a2m_so.append_order_jump(0)
+    a2m_so.subsong.orders.append_order([1] * a2m_so.n_channels)
+    a2m_so.set_note(2, 0, 0, "G-4", instrument=0)
+    a2m_so.append_order_jump(2)
+    assert [e.note for e in a2m_so.iter_note_events(start_order=2)] == ["G-4"]
+    assert len(list(a2m_so.iter_note_events(start_order=2, max_loops=2))) == 2
+    a2m_so.subsongs[0].start_order = 2
+    assert [e.note for e in a2m_so.iter_note_events()] == ["G-4"]
+
+    rad_so = RADSong()
+    rad_so.set_note(0, 0, 0, "C-4", instrument=0)
+    rad_so.append_order_jump(0)
+    rad_so.subsong.orders.append_order([1] * rad_so.n_channels)
+    rad_so.set_note(2, 0, 0, "A-4", instrument=0)
+    rad_so.append_order_jump(2)
+    assert [e.note for e in rad_so.iter_note_events(start_order=2)] == ["A-4"]
+    rad_so.subsongs[0].start_order = 2
+    assert [e.note for e in rad_so.iter_note_events()] == ["A-4"]
+
+    # 7. #132(1): Shared-matrix AHX/HVL with explicit subsong=0 must NOT flag sibling declared subsong 1
+    hvl_sh = HVLSong(n_channels=4, n_rows=8)
+    for t in range(1, 5):
+        hvl_sh.track_pool[t] = Track(8)
+    hvl_sh.orders.set(0, 0, 1)
+    hvl_sh.orders.append_order([2, 0, 0, 0])
+    hvl_sh.orders.append_order([3, 0, 0, 0])
+    hvl_sh.orders.append_order([4, 0, 0, 0])
+    hvl_sh.set_note(0, 0, 0, "C-4", instrument=0)
+    hvl_sh.set_effect(1, 7, 0, "B00")
+    hvl_sh.set_note(2, 0, 0, "E-4", instrument=0)
+    hvl_sh.set_effect(3, 7, 0, "B02")
+    hvl_sh.add_subsong(start_order=2)
+    assert find_unreachable_orders(hvl_sh, subsong=0) == []
+    hvl_s0 = discover_subsongs(hvl_sh, subsong=0)
+    assert len(hvl_s0) == 1 and hvl_s0[0].is_declared is True
+
+    # 8. #132(2): Non-looping hidden jingle stops cleanly before absorbing covered main-song orders
+    fur_jin = FurnaceSong(n_rows=8, tick_hz=60.0, speeds=(6,))
+    for i in range(1, 4):
+        fur_jin.subsong.orders.append_order([i] * fur_jin.n_channels)
+    fur_jin.set_note(0, 0, 0, "C-4", instrument=0)
+    fur_jin.set_note(1, 0, 0, "D-4", instrument=0)
+    fur_jin.set_effect(1, 7, 0, "0B00")
+    fur_jin.set_note(2, 0, 0, "G-4", instrument=0)
+    fur_jin.set_note(3, 0, 0, "A-4", instrument=0)
+    hidden_j = [d for d in discover_subsongs(fur_jin) if not d.is_declared]
+    assert len(hidden_j) == 1
+    assert hidden_j[0].orders == (2, 3)
+    assert hidden_j[0].duration_seconds == pytest.approx(1.6)
+    assert hidden_j[0].loop_info.loops is False and hidden_j[0].loop_info.loop_target is None
+
+    # 9. #132(3): start_order across get_duration, iter_playback_rows, get_loop_info, iter_note_events + validation
+    assert fur_jin.get_duration(start_order=2) == pytest.approx(3.2)
+    assert list(fur_jin.iter_playback_rows(start_order=2))[0].order_idx == 2
+    assert get_loop_info(fur_jin, start_order=2).visited_orders == (0, 1, 2, 3)
+    assert list(fur_jin.iter_note_events(start_order=2))[0].note == "G-4"
+    with pytest.raises(ValueError, match="start_order"):
+        get_loop_info(fur_jin, start_order=99)
+
+    # 10. #133(3): empty termination_reason, multiple non-contiguous UnreachableOrderSpans,
+    # dense-track _order_has_content, max_steps RuntimeError, and validation errors
+    fur_empty = FurnaceSong(n_rows=4)
+    fur_empty.subsong.orders._rows.clear()
+    assert get_loop_info(fur_empty).termination_reason == "empty"
+
+    # Two non-contiguous unreachable spans: orders 1 and 3 (0 jumps to 2 -> 0B00)
+    fur_multi = FurnaceSong(n_rows=4)
+    for p in range(1, 4):
+        fur_multi.subsong.orders.append_order([p] * fur_multi.n_channels)
+    fur_multi.set_effect(0, 0, 0, "0B02")
+    fur_multi.set_effect(2, 0, 0, "0B00")
+    # Force dense Track (tr._cells is not None) on unreachable order 3
+    dense_tr = Track(4)
+    _ = dense_tr.cells
+    assert dense_tr.is_materialized
+    dense_tr.set_cell(0, Cell("F-4", 0))
+    fur_multi.subsong.set_track(0, 3, dense_tr)
+    multi_spans = find_unreachable_orders(fur_multi)
+    assert [(s.start_order, s.end_order, s.has_notes) for s in multi_spans] == [(1, 1, False), (3, 3, True)]
+
+    with pytest.raises(RuntimeError, match="max_steps"):
+        get_loop_info(fur_jin, max_steps=2)
+    with pytest.raises(ValueError, match="max_steps"):
+        find_unreachable_orders(fur_jin, max_steps=0)
+    with pytest.raises(TypeError):
+        discover_subsongs(fur_jin, include_empty="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        discover_subsongs(fur_jin, subsong=99)

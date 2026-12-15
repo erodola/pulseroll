@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import heapq
 import os
+from collections.abc import Iterator
+from dataclasses import replace as _dc_replace
 from typing import BinaryIO
 
-from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_optional_int
+from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int, validate_optional_int
 from ...effects import Effect
 from ...song import Song
-from ...timeline import _CellNoteControls
+from ...timeline import LegatoMode, NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, Subsong, Track
 from ...views import CellView
@@ -404,7 +407,59 @@ class VT2Song(Song):
 
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
-        return "AY-3-8910"
+        return "AY-3-8910 #1" if self._second_chip is not None else "AY-3-8910"
+
+    def iter_note_events(
+        self,
+        subsong: int | None = None,
+        *,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+        include_second_chip: bool = True,
+    ) -> Iterator[NoteEvent]:
+        """Simulate playback and yield :class:`~pulseroll.timeline.NoteEvent` instances.
+
+        For TurboSound dual-chip modules (:attr:`second_chip` is not ``None``),
+        ``include_second_chip=True`` (default) merges Chip 1 (channels ``0..2``,
+        ``chip="AY-3-8910 #1"``) and Chip 2 (channels ``3..5``,
+        ``chip="AY-3-8910 #2"``) chronologically by ``(start_seconds, channel)``.
+        Pass ``include_second_chip=False`` to stream Chip 1 alone.
+        """
+        include_second = validate_bool(include_second_chip, name="include_second_chip")
+        chip1_iter = super().iter_note_events(
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+        )
+        if not include_second or self._second_chip is None:
+            return chip1_iter
+
+        chip2 = self._second_chip
+        chip2_start = (
+            start_order
+            if (start_order is None or start_order < chip2.subsongs[0].n_orders)
+            else None
+        )
+        chip2_raw = chip2.iter_note_events(
+            subsong=subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=chip2_start,
+            legato_mode=legato_mode,
+            include_second_chip=False,
+        )
+        chip2_iter = (
+            _dc_replace(ev, channel=ev.channel + 3, chip="AY-3-8910 #2")
+            for ev in chip2_raw
+        )
+        return heapq.merge(chip1_iter, chip2_iter, key=lambda e: (e.start_seconds, e.channel))
 
     def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
         tone_porta = any(

@@ -335,9 +335,9 @@ class FTMSong(Song):
             elif code == "L":
                 release = fx.param
             elif code == "3":
-                # FamiTracker 3xx automatic portamento is sticky until 300 / #07 / 1xx / 2xx.
+                # FamiTracker 3xx automatic portamento is sticky until 300 / #07 / 1xx / 2xx / Qxy / Rxy.
                 legato_set = fx.param > 0
-            elif code in ("#07", "1", "2"):
+            elif code in ("#07", "1", "2", "Q", "R"):
                 legato_set = False
         return _CellNoteControls(
             note_delay=delay,

@@ -75,6 +75,7 @@ from pulseroll import (
     HVLSong,
     IBKBank,
     InstrumentProbeResult,
+    LegatoMode,
     LoopInfo,
     LoopRules,
     NoteEndReason,
@@ -267,14 +268,31 @@ def check_core_types() -> None:
     assert_type(btm.export_instrument(0), BTMInstrument)
     _ = (_loaded_patch, _loaded_patch_s)
 
-    # Full-simulation note-event timeline & loop/subsong analysis (v1.2.0)
-    ev_list = assert_type(list(fur.iter_note_events(max_loops=2, max_seconds=1.0)), list[NoteEvent])
+    # Full-simulation note-event timeline & loop/subsong analysis (v1.2.0 / v1.2.1)
+    lmode: LegatoMode = "split"
+    ev_list = assert_type(
+        list(fur.iter_note_events(max_loops=2, max_seconds=1.0, start_order=0, legato_mode=lmode)),
+        list[NoteEvent],
+    )
     if ev_list:
         assert_type(ev_list[0].end_seconds, float)
-    linfo = assert_type(get_loop_info(fur), LoopInfo)
+        assert_type(ev_list[0].end_reason, NoteEndReason)
+        assert_type(ev_list[0].is_legato, bool)
+    assert_type(list(vt2.iter_note_events(include_second_chip=True)), list[NoteEvent])
+    assert_type(fur.get_duration(start_order=0), float)
+    assert_type(list(fur.iter_playback_rows(start_order=0)), list[PlaybackRowView])
+    linfo = assert_type(get_loop_info(fur, start_order=0, max_steps=10_000), LoopInfo)
     assert_type(linfo.intro_seconds, float)
-    assert_type(find_unreachable_orders(fur), list[UnreachableOrderSpan])
-    discovered = assert_type(discover_subsongs(fur), list[DiscoveredSubsong])
+    assert_type(linfo.termination_reason, TerminationReason)
+    unreach = assert_type(find_unreachable_orders(fur, max_steps=10_000), list[UnreachableOrderSpan])
+    if unreach:
+        assert_type(unreach[0].start_order, int)
+        assert_type(unreach[0].orders, tuple[int, ...])
+        assert_type(unreach[0].has_notes, bool)
+    discovered = assert_type(
+        discover_subsongs(fur, 0, include_empty=False, max_steps=10_000),
+        list[DiscoveredSubsong],
+    )
     assert_type(discovered[0].duration_seconds, float)
 
     _ = (
@@ -303,6 +321,7 @@ def check_core_types() -> None:
         FurnaceSubsong,
         FurnaceWavetable,
         LoopRules,
+        LegatoMode,
         NoteEndReason,
         PlaybackRowView,
         PlayedRow,

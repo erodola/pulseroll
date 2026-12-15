@@ -185,7 +185,7 @@ from .analysis import (
     get_loop_info,
 )
 from .song import UNSET, Song
-from .timeline import NoteEndReason, NoteEvent
+from .timeline import LegatoMode, NoteEndReason, NoteEvent
 from .timing import EventKind, LoopRules, PlayedRow, TerminationReason, TimingEvent, TimingSetup, simulate
 from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from .views import (
@@ -317,6 +317,7 @@ __all__ = [
     "INST_VRC6",
     "INST_VRC7",
     "InstrumentProbeResult",
+    "LegatoMode",
     "LoopInfo",
     "LoopRules",
     "N163Feature",
@@ -390,4 +391,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

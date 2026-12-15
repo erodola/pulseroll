@@ -54,4 +54,4 @@ jobs:
         run: mypy src/pulseroll
 
       - name: Type-check public API usage (tests/typing_smoke.py)
-        run: mypy tests/typing_smoke.py
+        run: mypy --strict tests/typing_smoke.py
