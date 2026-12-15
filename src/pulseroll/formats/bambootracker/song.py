@@ -318,6 +318,7 @@ class BambooTrackerSong(Song):
                 halt_stops_immediately=True,
                 stop_at_order_end=False,
             ),
+            state_key=lambda: (state["tempo"], state["speed"], state["in_groove"]),
         )
 
     def export_instrument(self, index: int) -> BTMInstrument:

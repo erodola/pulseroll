@@ -769,7 +769,7 @@ class RADSong(Song):
                 order = nxt_opt
                 if used_jump:
                     last_cycle_cause = "backward_jump"
-                elif wrapped or line_jump is None:
+                elif wrapped:
                     last_cycle_cause = "order_wrap"
 
     def iter_playback_rows(
@@ -780,7 +780,10 @@ class RADSong(Song):
         max_steps: int = 250_000,
         start_order: int | None = None,
     ) -> Iterator[PlaybackRowView]:
-        """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``."""
+        """Simulate Reality AdLib Tracker playback including order-list jump markers, ``Dxx``, and ``Fxx``.
+
+        Pass ``start_order`` to override ``subsong.start_order``.
+        """
         sub_idx, sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         start_ord = self._validate_start_order(sub, start_order)

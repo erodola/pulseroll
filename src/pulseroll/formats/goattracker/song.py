@@ -500,7 +500,8 @@ class GoatTrackerSong(Song):
             return
 
         # Per-channel playback state (including sticky GoatTracker order-list transposes)
-        raw_start = sub.start_order if start_order is None else start_order
+        raw_start = max(0, sub.start_order if start_order is None else start_order)
+        has_exact_start_ch = any(active[c] and raw_start < len(ch_orders[c].steps) for c in range(n_ch))
         step_idx: list[int] = [0] * n_ch
         rep_rem: list[int] = [0] * n_ch
         active_tr: list[int] = [0] * n_ch
@@ -508,7 +509,19 @@ class GoatTrackerSong(Song):
             if not active[ch]:
                 continue
             ol = ch_orders[ch]
-            init_s = min(max(0, raw_start), len(ol.steps) - 1)
+            n_steps = len(ol.steps)
+            if raw_start < n_steps:
+                init_s = raw_start
+            else:
+                # Shorter channel past raw_start: halting channels already finished; under an
+                # explicit start_order override where another channel owns raw_start, leave
+                # shorter channels inactive so they do not replay step 0 or pollute visited_orders.
+                is_looping = 0 <= ol.loop_step < n_steps
+                if (not is_looping) or (start_order is not None and has_exact_start_ch):
+                    active[ch] = False
+                    continue
+                loop_len = n_steps - ol.loop_step
+                init_s = ol.loop_step + ((raw_start - ol.loop_step) % loop_len)
             step_idx[ch] = init_s
             rep_rem[ch] = ol.steps[init_s].repeat - 1
             tr_val = 0
@@ -516,6 +529,24 @@ class GoatTrackerSong(Song):
                 if ol.steps[k].transpose is not None:
                     tr_val = ol.steps[k].transpose  # type: ignore[assignment]
             active_tr[ch] = tr_val
+
+        if not any(active):
+            _emit_outcome(
+                _PlaybackOutcome(
+                    loops=False,
+                    intro_seconds=0.0,
+                    loop_seconds=0.0,
+                    total_seconds=0.0,
+                    loop_target=None,
+                    termination_reason="empty",
+                    visited_rows=0,
+                    visited_orders=(),
+                    intro_ticks=0,
+                    loop_ticks=0,
+                    total_ticks=0,
+                )
+            )
+            return
 
         row_pos = [0] * n_ch
         tempo = [init_tempo] * n_ch
@@ -525,7 +556,10 @@ class GoatTrackerSong(Song):
         looping_chs = [
             ch for ch in range(n_ch) if active[ch] and 0 <= ch_orders[ch].loop_step < len(ch_orders[ch].steps)
         ]
-        primary_ch = next(ch for ch in range(n_ch) if active[ch])
+        primary_ch = next(
+            (ch for ch in range(n_ch) if active[ch] and raw_start < len(ch_orders[ch].steps)),
+            next(ch for ch in range(n_ch) if active[ch]),
+        )
         visited_orders: set[int] = set()
         visited_pass1: dict[tuple[object, ...], int] = {}
         visited_loop: set[tuple[object, ...]] = set()
@@ -601,8 +635,8 @@ class GoatTrackerSong(Song):
                         loop_t = max(0, tick - intro_t)
                         ref_loop_ch = (
                             primary_ch
-                            if primary_ch in looping_chs
-                            else (looping_chs[0] if looping_chs else primary_ch)
+                            if (primary_ch in due and primary_ch in looping_chs)
+                            else next((c for c in due if c in looping_chs), due[0])
                         )
                         pass1_recorded = True
                         _emit_outcome(
@@ -790,7 +824,7 @@ class GoatTrackerSong(Song):
         (``0xD0..0xDF``), variable pattern lengths, global tempo (``F00..F7F``),
         per-channel tempo (``F80..FFF``), and speed-table funktempo (``Exx``)
         using GoatTracker 2's two-phase tick-0 command execution and counter
-        reload rules.
+        reload rules. Pass ``start_order`` to override ``subsong.start_order``.
         """
         idx, sub = self._resolve_subsong(subsong)
         want_cells, limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)

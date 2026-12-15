@@ -654,3 +654,122 @@ def test_v121_timeline_delay_cut_legato_echo_and_format_controls() -> None:
         mix_evs = list(gt_mix.iter_note_events(max_loops=ml))
         assert sorted({e.loop_iteration for e in mix_evs}) == list(range(ml))
         assert len(mix_evs) == 11 + ml  # 10 intro C-4 + 1 G-4 + ml steady-state C-4 loops
+
+
+def test_v122_timeline_and_vt2_turbosound_regressions() -> None:
+    # 1. #135(1): Loop-boundary entry_legato must NOT resurrect intro-only legato disabled in loop body
+    fur = FurnaceSong(n_rows=4, speeds=(6,))
+    fur.orders.append_order([1] + [0] * (fur.n_channels - 1))
+    fur.set_cell(0, 0, 0, note="A-3", instrument=0, effects=[Effect("EA", 1)])  # intro turns legato ON
+    fur.set_cell(1, 0, 0, note="C-4", instrument=0)                            # loop start
+    fur.set_cell(1, 1, 0, effects=[Effect("EA", 0)])                           # loop turns legato OFF
+    fur.set_cell(1, 2, 0, note="D-4", instrument=0)
+    fur.set_cell(1, 3, 0, effects=[Effect("0B", 1)])
+    merge_evs = list(fur.iter_note_events(max_loops=2, legato_mode="merge"))
+    assert [(e.loop_iteration, e.order_idx, e.row, e.note) for e in merge_evs] == [
+        (0, 0, 0, "A-3"),
+        (0, 1, 2, "D-4"),
+        (1, 1, 0, "C-4"),
+        (1, 1, 2, "D-4"),
+    ]
+    split_evs = list(fur.iter_note_events(max_loops=2, legato_mode="split"))
+    iter1_c4 = [e for e in split_evs if e.loop_iteration == 1 and e.order_idx == 1 and e.row == 0]
+    assert len(iter1_c4) == 1 and iter1_c4[0].is_legato is False
+
+    # Same reproducer on FamiTracker 304 (intro) -> 300 (loop)
+    ftm_leg = FTMSong(n_rows=4, speed=6, tempo=150)
+    ftm_leg.orders.append_order([1] + [0] * (ftm_leg.n_channels - 1))
+    ftm_leg.set_cell(0, 0, 0, note="A-3", instrument=0, effects=[Effect("3", 4)])
+    ftm_leg.set_cell(1, 0, 0, note="C-4", instrument=0)
+    ftm_leg.set_cell(1, 1, 0, effects=[Effect("3", 0)])
+    ftm_leg.set_cell(1, 2, 0, note="D-4", instrument=0)
+    ftm_leg.set_cell(1, 3, 0, effects=[Effect("B", 1)])
+    ftm_merge = list(ftm_leg.iter_note_events(max_loops=2, legato_mode="merge"))
+    assert any(e.loop_iteration == 1 and e.order_idx == 1 and e.row == 0 and e.note == "C-4" for e in ftm_merge)
+    ftm_split = list(ftm_leg.iter_note_events(max_loops=2, legato_mode="split"))
+    ftm_i1_c4 = [e for e in ftm_split if e.loop_iteration == 1 and e.order_idx == 1 and e.row == 0]
+    assert len(ftm_i1_c4) == 1 and ftm_i1_c4[0].is_legato is False
+
+    # 2. #135(2): 0CC/Dn-FTM echo buffer pushes & recalls cut and release (BambooTracker stays pitch-only)
+    ftm_echo = FTMSong(n_rows=6, variant="0cc")
+    ftm_echo.set_cell(0, 0, 0, note="C-4", instrument=0)
+    ftm_echo.set_cell(0, 1, 0, note="cut")
+    ftm_echo.set_cell(0, 2, 0, note="E-4", instrument=0)
+    ftm_echo.set_cell(0, 3, 0, note="^1")  # recalls cut -> cuts E-4!
+    ftm_echo.set_cell(0, 4, 0, note="G-4", instrument=0)
+    ftm_echo.set_cell(0, 5, 0, note="release")
+    assert [(e.row, e.note, e.end_reason) for e in ftm_echo.iter_note_events()] == [
+        (0, "C-4", "note_cut"),
+        (2, "E-4", "note_cut"),
+        (4, "G-4", "release"),
+    ]
+
+    ftm_rel_echo = FTMSong(n_rows=4, variant="0cc")
+    ftm_rel_echo.set_cell(0, 0, 0, note="C-4", instrument=0)
+    ftm_rel_echo.set_cell(0, 1, 0, note="release")
+    ftm_rel_echo.set_cell(0, 2, 0, note="E-4", instrument=0)
+    ftm_rel_echo.set_cell(0, 3, 0, note="^1")  # recalls release -> releases E-4!
+    assert [(e.row, e.note, e.end_reason) for e in ftm_rel_echo.iter_note_events()] == [
+        (0, "C-4", "release"),
+        (2, "E-4", "release"),
+    ]
+
+    # 3. #137: VT2 TurboSound dual-chip start_order validation/omission, horizon sync, get_duration/get_loop_info
+    vt1 = VT2Song(n_rows=4, speed=6)  # 24t / 50Hz = 0.48s per order
+    vt1.orders.append_order([1, 1, 1])
+    vt1.orders.append_order([2, 2, 2])
+    vt1.set_cell(0, 0, 0, note="C-4", instrument=0)
+    vt1.set_cell(2, 0, 0, note="E-4", instrument=0)
+
+    vt2 = VT2Song(n_rows=4, speed=3)  # 12t / 50Hz = 0.24s (1 order only)
+    vt2.set_cell(0, 0, 0, note="G-5", instrument=0)
+    vt1.second_chip = vt2
+
+    # Invalid start_order raises consistent TypeError (not raw '<' comparison TypeError)
+    with pytest.raises(TypeError, match="start_order"):
+        list(vt1.iter_note_events(start_order="bad"))  # type: ignore[arg-type]
+
+    # Out-of-range start_order for shorter Chip 2 omits Chip 2 instead of rewinding to order 0
+    evs_so2 = list(vt1.iter_note_events(start_order=2))
+    assert all(e.channel < 3 for e in evs_so2)
+    assert [(e.channel, e.order_idx, e.note) for e in evs_so2[:1]] == [(0, 2, "E-4")]
+
+    # Synchronized horizon under max_seconds: Chip 1 = 0.48s, Chip 2 = 0.24s, max_seconds = 0.40s
+    vt_a = VT2Song(n_rows=4, speed=6)  # 0.48s
+    vt_a.set_cell(0, 0, 0, note="C-4", instrument=0)
+    vt_b = VT2Song(n_rows=4, speed=3)  # 0.24s
+    vt_b.set_cell(0, 0, 0, note="G-5", instrument=0)
+    vt_a.second_chip = vt_b
+    sync_evs = list(vt_a.iter_note_events(max_loops=1, max_seconds=0.40))
+    ch2_evs = [e for e in sync_evs if e.channel == 3]
+    assert len(ch2_evs) == 2
+    assert ch2_evs[-1].end_seconds == pytest.approx(0.40)
+
+    # Longer Chip 2 dominates get_duration() & get_loop_info() and syncs Chip 1 in iter_note_events()
+    vt_short = VT2Song(n_rows=4, speed=3)  # 0.24s
+    vt_short.set_cell(0, 0, 0, note="C-4", instrument=0)
+    vt_long = VT2Song(n_rows=16, speed=6)  # 1.92s
+    vt_long.set_cell(0, 0, 0, note="A-4", instrument=0)
+    vt_short.second_chip = vt_long
+    assert vt_short.get_duration() == pytest.approx(1.92)
+    ts_li = get_loop_info(vt_short)
+    assert ts_li.total_seconds == pytest.approx(1.92)
+    ts_all = list(vt_short.iter_note_events(max_loops=1))
+    assert max(e.end_seconds for e in ts_all if e.channel == 0) == pytest.approx(1.92)
+    assert max(e.end_seconds for e in ts_all if e.channel == 3) == pytest.approx(1.92)
+
+    # Empty Chip 1 + non-empty Chip 2
+    vt_empty1 = VT2Song(n_rows=4, speed=3)
+    vt_empty1.subsong.orders._rows.clear()
+    vt_empty1.second_chip = vt_long
+    assert vt_empty1.get_duration() == pytest.approx(1.92)
+    assert get_loop_info(vt_empty1).total_seconds == pytest.approx(1.92)
+
+    # 4. #139(4): out-of-range start_order on iter_note_events() and 0-order song
+    with pytest.raises(ValueError, match="start_order"):
+        list(fur.iter_note_events(start_order=99))
+    fur_zero = FurnaceSong(n_rows=4)
+    fur_zero.subsong.orders._rows.clear()
+    with pytest.raises(ValueError, match="start_order"):
+        list(fur_zero.iter_note_events(start_order=1))
+    assert list(fur_zero.iter_note_events(start_order=0)) == []

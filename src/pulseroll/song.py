@@ -1060,10 +1060,26 @@ class Song(ABC):
         del cell
         return _CellNoteControls()
 
+    def _echo_buffer_includes_cut_release(self) -> bool:
+        """Return ``True`` if ``cut``/``release`` entries push onto the 4-slot echo buffer (0CC/Dn-FTM)."""
+        return False
+
     def _order_jump_slots(self, subsong_idx: int) -> frozenset[int]:
         """Return order indices that hold order-list jump markers rather than playable patterns."""
         del subsong_idx
         return frozenset()
+
+    def _combine_loop_outcome(
+        self,
+        sub_idx: int,
+        outcome1: _PlaybackOutcome,
+        *,
+        start_order: int | None,
+        max_steps: int,
+    ) -> _PlaybackOutcome:
+        """Hook allowing multi-chip formats (e.g. VT2 TurboSound) to reconcile chip loop outcomes."""
+        del sub_idx, start_order, max_steps
+        return outcome1
 
     def _simulate_playback_rows(
         self,
@@ -1122,7 +1138,13 @@ class Song(ABC):
         max_steps: int = 250_000,
         start_order: int | None = None,
     ) -> Iterator[PlaybackRowView]:
-        """Yield :class:`PlaybackRowView` snapshots in playback order without materializing empty cells."""
+        """Yield :class:`~pulseroll.views.PlaybackRowView` snapshots in playback order without materializing empty cells.
+
+        :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
+        :param include_cells: When ``True``, include immutable per-channel cell snapshots on each row.
+        :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
+        :param start_order: Optional 0-based order index overriding ``subsong.start_order``.
+        """
         idx, sub = self._resolve_subsong(subsong)
         want_cells, steps_limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
         start_ord = self._validate_start_order(sub, start_order)
@@ -1155,7 +1177,8 @@ class Song(ABC):
 
         :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
         :param max_loops: Number of steady-state loop iterations to simulate (default ``1``,
-            matching :meth:`get_duration`; ignored if the song halts before looping).
+            matching :func:`~pulseroll.analysis.get_loop_info`'s ``total_seconds``; ignored
+            if the song halts before looping).
         :param max_seconds: Optional playback horizon in seconds; active notes are
             truncated cleanly at ``max_seconds``.
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
@@ -1182,7 +1205,12 @@ class Song(ABC):
         max_steps: int = 250_000,
         start_order: int | None = None,
     ) -> float:
-        """Compute total playback duration of ``subsong`` in seconds up to halt or first loop."""
+        """Compute first-pass playback duration of ``subsong`` in seconds up to halt or first revisit.
+
+        :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
+        :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
+        :param start_order: Optional 0-based order index overriding ``subsong.start_order``.
+        """
         end = 0.0
         for row in self.iter_playback_rows(
             subsong=subsong,

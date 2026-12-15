@@ -51,7 +51,7 @@ jobs:
           python -m pip install . mypy==2.4.1
 
       - name: Type-check the package
-        run: mypy src/pulseroll
+        run: mypy --strict src/pulseroll
 
       - name: Type-check public API usage (tests/typing_smoke.py)
         run: mypy --strict tests/typing_smoke.py

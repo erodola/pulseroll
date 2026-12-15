@@ -4,6 +4,17 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-15
+
+Follow-up audit fixes for `v1.2.1` timeline legato/echo semantics, steady-state loop cycle detection, VT2 TurboSound dual-chip synchronization, hidden-subsong discovery, GoatTracker edge cases, and docs/CI alignment (`#135`, `#136`, `#137`, `#138`, `#139`).
+
+### Fixed
+- **Timeline legato & 0CC/Dn-FTM echo buffer (`#135`)**: Prevented loop-boundary `entry_legato` restoration from resurrecting intro-only sticky legato explicitly disabled in the loop body (`cur and ent`), and pushed/recalled `"cut"` and `"release"` entries in 0CC/Dn-FamiTracker's 4-slot echo buffer (keeping BambooTracker pitch-only).
+- **Timing cycle detection & AHX/HVL (`#136`)**: Stopped non-wrapping sequential `order_idx += 1` advances from overwriting `termination_reason="backward_jump"` with `"order_wrap"` in `timing.py` and `RADSong`; included `loop_start` in steady-state `state_key` (`timing.py` & `A2MSong`); added optional `TimingSetup.state_key` callback so BambooTracker closure timing state and AHX `pos_jump_hi_state` participate in steady-state cycle detection; fixed AHX/HVL `jump_out_of_range_restarts=not stop_at_end`, `start_order` override recomputing `stop_at_end`, and same-order wrap resetting `pos_jump_hi_state`.
+- **VT2 TurboSound dual-chip sync (`#137`)**: Validated `start_order` eagerly in `VT2Song.iter_note_events()`, omitted `second_chip` instead of silently rewinding to order `0` when `start_order >= chip2.n_orders`, synchronized dual-chip `max_loops`/`max_seconds` horizons across differing chip lengths, and reconciled `VT2Song.get_duration()` and `get_loop_info()` across both chips.
+- **Discovery & GoatTracker edge cases (`#138`)**: Stopped `discover_subsongs(include_empty=False)` from marking skipped blank orders as `covered` (preserving hidden tracks that loop back into blank rest bars), excluded empty-buffer echo tokens from `has_notes`, avoided clamping shorter/halted GoatTracker channels on `start_order` (selecting `primary_ch` with exact `start_order` so non-primary hidden subsongs are preserved), and selected polyrhythmic GoatTracker `loop_target` from due channels to match `loop_iteration == 1`.
+- **Docs, hygiene & CI (`#139`)**: Aligned all 5 doc/docstring descriptions of first-pass `get_duration()` vs steady-state `get_loop_info()`/`iter_note_events()`, documented `start_order` and fixed `:class:`~pulseroll.views.PlaybackRowView`` xref, deduplicated `_validate_start_order` in `timeline.py`, and upgraded `.github/workflows/lint.yml` to `mypy --strict src/pulseroll`.
+
 ## [1.2.1] - 2026-12-15
 
 Audit fixes for `v1.2.0` note-event timeline, steady-state loop simulation, custom format simulators (GoatTracker 2, RAD, A2M, AHX/HVL, VT2 TurboSound), hidden-subsong discovery, and documentation/CI hygiene (`#128`, `#129`, `#130`, `#131`, `#132`, `#133`).

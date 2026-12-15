@@ -17,7 +17,7 @@ __all__ = [
     "get_loop_info",
 ]
 
-_NON_TRIGGER_NOTES = frozenset({"", "off", "cut", "release", "macro_release", "keyon"})
+_NON_TRIGGER_NOTES = frozenset({"", "off", "cut", "release", "macro_release", "keyon", "echo", "^0", "^1", "^2", "^3"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +62,7 @@ class DiscoveredSubsong:
 
     @property
     def duration_seconds(self) -> float:
-        """Total first-pass duration in seconds (``loop_info.total_seconds``)."""
+        """Total duration in seconds through the first steady-state loop (``loop_info.total_seconds``)."""
         return self.loop_info.total_seconds
 
 
@@ -104,7 +104,8 @@ def _simulate_for_loop_info(
         if first_order is None:
             first_order = step.row_view.order_idx
     if outcome_out:
-        return _outcome_to_loop_info(sub_idx, outcome_out[0]), first_order
+        combined = song._combine_loop_outcome(sub_idx, outcome_out[0], start_order=start_order, max_steps=max_steps)
+        return _outcome_to_loop_info(sub_idx, combined), first_order
     return (
         LoopInfo(
             subsong=sub_idx,
@@ -203,7 +204,8 @@ def _simulate_hidden_candidate(
         )
 
     if outcome_out:
-        return _outcome_to_loop_info(sub_idx, outcome_out[0]), first_order
+        combined = song._combine_loop_outcome(sub_idx, outcome_out[0], start_order=start_order, max_steps=max_steps)
+        return _outcome_to_loop_info(sub_idx, combined), first_order
     return (
         LoopInfo(
             subsong=sub_idx,
@@ -407,8 +409,8 @@ def discover_subsongs(
             if candidate in covered or candidate in jump_slots:
                 continue
             if not include_empty_flag and not _order_has_content(song, rep_idx, candidate)[0]:
-                # Skip leading blank separator/padding orders so they do not inflate hidden tracks.
-                covered.add(candidate)
+                # Skip leading blank separator/padding orders without marking them covered,
+                # so a later hidden subsong jumping back into a blank rest bar is not truncated.
                 continue
             cand_info, cand_first = _simulate_hidden_candidate(
                 song,

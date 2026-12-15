@@ -319,6 +319,9 @@ class FTMSong(Song):
                 return "S5B"
         return "2A03"
 
+    def _echo_buffer_includes_cut_release(self) -> bool:
+        return True
+
     def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None

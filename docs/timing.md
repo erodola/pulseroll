@@ -4,15 +4,15 @@
 
 ## Architecture
 
-Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `RADSong`, and `A2MSong`) override `Song.iter_playback_rows()` directly while exposing the exact same `PlaybackRowView` and `get_duration()` interface:
+Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `RADSong`, and `A2MSong`) override `Song.iter_playback_rows()` directly while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
 
 ```python
 from pulseroll import load_song
 
 song = load_song("module.fur")
-duration = song.get_duration(subsong=0)
+duration = song.get_duration(subsong=0, start_order=None)
 
-for row in song.iter_playback_rows(subsong=0, include_cells=False):
+for row in song.iter_playback_rows(subsong=0, include_cells=False, start_order=None):
     print(
         f"visit={row.visit_idx} ord={row.order_idx} row={row.row} "
         f"t={row.start_sec:.3f}..{row.end_sec:.3f}s ticks={row.ticks} hz={row.tick_hz:.2f}"
@@ -41,7 +41,7 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 - `subsong=None` defaults to `song.current_subsong`; pass `start_order` to render any hidden subsong discovered by `discover_subsongs()`.
 - `legato_mode="merge"` (default) keeps legato/tone-portamento continuations merged into the sounding note; `legato_mode="split"` closes the preceding note with `end_reason="legato"` and emits each slurred target pitch with `is_legato=True`.
 - On TurboSound dual-chip `VT2Song` modules, `VT2Song.iter_note_events(include_second_chip=True)` merges Chip 1 (channels `0..2`, `"AY-3-8910 #1"`) and Chip 2 (channels `3..5`, `"AY-3-8910 #2"`) chronologically; pass `include_second_chip=False` for Chip 1 alone.
-- Supports multi-loop rollout (`max_loops > 1`) and exact duration clamping (`max_seconds`), while agreeing with `get_duration()` at `max_loops=1`.
+- Supports multi-loop rollout (`max_loops > 1`) and exact duration clamping (`max_seconds`), matching `get_loop_info().total_seconds` at `max_loops=1` (and `get_duration()` whenever timing state does not change mid-loop).
 
 ```python
 from pulseroll import FurnaceSong
@@ -62,7 +62,7 @@ assert events[0].end_reason == "key_off"
 
 `pulseroll` provides three analysis helpers built on the exact same timing simulator:
 
-- **`get_loop_info(song, subsong=None, *, max_steps=250_000, start_order=None)`** analyzes one subsong (`subsong=None` defaults to `song.current_subsong`) and returns a `LoopInfo` with `intro_seconds`, `loop_seconds`, `total_seconds` (matching `get_duration()`), `loops`, `loop_target` (`(order_idx, row)` or `None`), `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, or `"empty"`), and tick/order counts.
+- **`get_loop_info(song, subsong=None, *, max_steps=250_000, start_order=None)`** analyzes one subsong (`subsong=None` defaults to `song.current_subsong`) and returns a `LoopInfo` with `intro_seconds`, `loop_seconds`, `total_seconds` (`intro_seconds + loop_seconds`, matching `get_duration()` whenever timing state is periodic across pass 1), `loops`, `loop_target` (`(order_idx, row)` or `None`), `termination_reason` (`"backward_jump"`, `"order_wrap"`, `"halt"`, `"order_end"`, or `"empty"`), and tick/order counts.
 - **`find_unreachable_orders(song, subsong=None, *, max_steps=250_000)`** scans **all** subsongs when `subsong=None` (or the specified subsong when an integer is given, always unioning sibling declared subsongs on shared `OrderMatrix` formats such as AHX/HVL) and returns contiguous `UnreachableOrderSpan` entries for playable order indices never visited from declared entry points (excluding RAD/A2M order-jump marker slots).
 - **`discover_subsongs(song, subsong=None, *, include_empty=False, max_steps=250_000)`** scans **all** subsongs when `subsong=None` (or the specified subsong when given), tracing declared entry points (`is_declared=True`) plus every uncovered hidden unreachable order component (`is_declared=False`) without absorbing already-covered orders, along with its `LoopInfo` and `duration_seconds`.
 
@@ -140,7 +140,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 - **Variable pattern lengths & loop order**: Each `[PatternN]` may have its own row count (`1..256`), and `PlayOrder` marks the loop restart position via `L` (`restart_order`).
 - **Effects**:
   - `Bxxx` (`param >= 1`): Updates playback speed to `param` ticks per row.
-  - TurboSound dual-chip modules expose timing independently on `song` and `song.second_chip`.
+  - TurboSound dual-chip modules synchronize `song` and `song.second_chip` across `iter_note_events(include_second_chip=True)`, `get_duration()`, and `get_loop_info()`, while still allowing per-chip inspection via `song.second_chip` or `include_second_chip=False`.
 
 ### GoatTracker 2 (`.sng`)
 
