@@ -6,7 +6,7 @@ import io
 import os
 from typing import BinaryIO
 
-from . import _io, probe as _probe
+from . import _containers, _io, probe as _probe
 from .errors import FormatError, UnsupportedFormatError
 from .song import Song
 
@@ -17,31 +17,44 @@ def load_song(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
     filename: str = "",
+    max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Song:
     """Detect the module format, instantiate the matching :class:`Song` subclass, and load it.
 
-    Reads paths and binary streams once (no seeking required). For binary streams,
-    an explicit ``filename`` hint always wins over ``stream.name``.
+    Transparently streams single-module ``.gz``, ``.bz2``, ``.xz``/``.lzma``,
+    and ``.zip`` containers within ``max_decompressed_bytes`` (64 MiB default)
+    without buffering oversized compressed archives into memory. Reads paths and
+    binary streams once (no seeking required). For binary streams, an explicit
+    ``filename`` hint always wins over ``stream.name``.
     """
+    limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
     _probe._ensure_builtins_registered()
-    data = _io.read(source)
     name = _probe._detection_name(source, filename)
     label = name or "<stream>"
 
-    detected = _probe._detect_format_from_data(name, data)
+    data, unwrapped = _containers.read_unwrapped_source(
+        source,
+        filename=name,
+        max_decompressed_bytes=limit,
+        classifier=_probe._is_probable_module_prefix,
+        known_extensions=_probe._known_module_extensions(),
+    )
+    inner_name = (unwrapped.inner_filename or name) if unwrapped is not None else name
+
+    detected = _probe._detect_format_from_data(inner_name, data, _allow_container=False)
     if detected is None:
         raise FormatError(f"Unrecognized chip-tracker module format: {label!r}.")
 
     spec = _probe._BY_NAME[detected]
     if spec.factory is None:
-        result = _probe._probe_data(label, data, name)
+        result = _probe._probe_data(label, data, inner_name, _allow_container=False)
         details = "; ".join(result.errors) if result.errors else "format loader is not implemented."
         raise UnsupportedFormatError(f"Unsupported {detected.upper()} module ({label!r}): {details}")
 
     song = spec.factory()
     song._preloaded = (source, data)
     try:
-        song.load(source, filename=filename)
+        song.load(source, filename=inner_name)
     finally:
         song._preloaded = None
     return song
@@ -51,6 +64,11 @@ def load_song_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
     filename: str = "",
+    max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Song:
-    """Load a chip-tracker module from in-memory bytes."""
-    return load_song(io.BytesIO(_io.as_payload(data)), filename=filename)
+    """Load a chip-tracker module (or compressed single-module container) from in-memory bytes."""
+    return load_song(
+        io.BytesIO(_io.as_payload(data)),
+        filename=filename,
+        max_decompressed_bytes=max_decompressed_bytes,
+    )

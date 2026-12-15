@@ -132,6 +132,7 @@ from .formats.goattracker import (
     GoatTableEntry,
     GoatTrackerSong,
 )
+from .formats.opl import IBKBank, SBIInstrument
 from .formats.rad import (
     RADInstrument,
     RADOPLOperator,
@@ -146,6 +147,15 @@ from .formats.vt2 import (
     VT2Sample,
     VT2SampleLine,
     VT2Song,
+)
+from .instruments import (
+    InstrumentProbeResult,
+    detect_instrument_format,
+    detect_instrument_format_from_bytes,
+    load_instrument,
+    load_instrument_from_bytes,
+    probe_instrument,
+    probe_instrument_bytes,
 )
 from .loader import load_song, load_song_from_bytes
 from .pcm import (
@@ -289,12 +299,14 @@ __all__ = [
     "GoatTableEntry",
     "GoatTrackerSong",
     "HVLSong",
+    "IBKBank",
     "INST_2A03",
     "INST_FDS",
     "INST_N163",
     "INST_S5B",
     "INST_VRC6",
     "INST_VRC7",
+    "InstrumentProbeResult",
     "LoopRules",
     "N163Feature",
     "NESFeature",
@@ -312,6 +324,7 @@ __all__ = [
     "RawBlock",
     "RawFeatureBlock",
     "RowView",
+    "SBIInstrument",
     "SNESFeature",
     "SampleBuffer",
     "SampleMapFeature",
@@ -338,8 +351,12 @@ __all__ = [
     "decode_dpcm_1bit",
     "detect_format",
     "detect_format_from_bytes",
+    "detect_instrument_format",
+    "detect_instrument_format_from_bytes",
     "encode_dpcm_1bit",
     "floats_to_pcm",
+    "load_instrument",
+    "load_instrument_from_bytes",
     "load_song",
     "load_song_from_bytes",
     "merge_xy",
@@ -349,8 +366,10 @@ __all__ = [
     "pcm_to_numpy",
     "probe_bytes",
     "probe_file",
+    "probe_instrument",
+    "probe_instrument_bytes",
     "simulate",
     "split_xy",
 ]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -180,16 +180,16 @@ def test_goattracker_stereo_multisubsong_and_bulk_editing() -> None:
     sub1 = song.add_subsong()
     assert sub1 == 1 and song.n_subsongs == 2
     # Shared pool across subsongs
-    song.subsongs[0].set_track(0, 7, Track(4))
-    song.subsongs[0].set_track(0, 9, Track(6))  # unused pattern 9
+    song.subsongs[0].set_track(0, 15, Track(4))
+    song.subsongs[0].set_track(0, 19, Track(6))  # unused pattern 19
     song.instruments = [GoatInstrument(name="Unused"), GoatInstrument(name="Used")]
-    song.set_order_list(0, GoatOrderList([GoatOrderStep(7, repeat=2)], loop_step=0), subsong=1)
+    song.set_order_list(0, GoatOrderList([GoatOrderStep(15, repeat=2)], loop_step=0), subsong=1)
     song.set_note(0, 0, 0, "D-4", instrument=1, subsong=1)
 
     # Compact unused tracks across BOTH subsongs
     t_map = song.remove_unused_tracks()
-    assert (None, 0) in t_map and (None, 7) in t_map and (None, 9) not in t_map
-    assert song.get_order_list(0, subsong=1).steps[0].pattern == t_map[(None, 7)]
+    assert (None, 0) in t_map and (None, 15) in t_map and (None, 19) not in t_map
+    assert song.get_order_list(0, subsong=1).steps[0].pattern == t_map[(None, 15)]
     assert song.get_cell(0, 0, 0, subsong=1).note == "D-4"
 
     # Compact unused instruments across BOTH subsongs

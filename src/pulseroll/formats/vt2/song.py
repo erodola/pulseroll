@@ -432,7 +432,7 @@ class VT2Song(Song):
         *,
         filename: str = "",
     ) -> None:
-        raw = self._read_source_bytes(source)
+        raw = self._read_source_bytes(source, filename=filename)
         load_vt2_into(self, raw)
 
     def to_bytes(self) -> bytes:

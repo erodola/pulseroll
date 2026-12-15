@@ -219,13 +219,47 @@ class FurnaceSong(Song):
             loop_rules=LoopRules(reset_loops_on_order_change=True),
         )
 
+    def export_instrument(self, index: int) -> FurnaceInstrument:
+        """Return a standalone deep copy of the instrument at 0-based ``index``."""
+        import copy
+
+        if not self.instruments:
+            raise IndexError("FurnaceSong has no instruments.")
+        idx = validate_int(index, min_value=0, name="index")
+        if idx >= len(self.instruments):
+            raise IndexError(f"FurnaceSong instrument index {idx} out of range (0..{len(self.instruments) - 1}).")
+        return copy.deepcopy(self.instruments[idx])
+
+    def import_instrument(self, inst: FurnaceInstrument, *, index: int | None = None) -> int:
+        """Import a :class:`FurnaceInstrument` into this song and return its 0-based slot index.
+
+        When ``index`` is ``None``, appends a new slot (up to ``MAX_INSTRUMENTS``).
+        When ``index`` is provided, replaces ``instruments[index]`` (or appends if ``index == len``).
+        """
+        import copy
+
+        if not isinstance(inst, FurnaceInstrument):
+            raise TypeError(f"Expected FurnaceInstrument, got {type(inst).__name__}.")
+        cloned = copy.deepcopy(inst)
+        if index is None:
+            if len(self.instruments) >= self.MAX_INSTRUMENTS:
+                raise ValueError(f"FurnaceSong instrument count cannot exceed {self.MAX_INSTRUMENTS}.")
+            self.instruments.append(cloned)
+            return len(self.instruments) - 1
+        idx = validate_int(index, min_value=0, max_value=min(len(self.instruments), self.MAX_INSTRUMENTS - 1), name="index")
+        if idx == len(self.instruments):
+            self.instruments.append(cloned)
+        else:
+            self.instruments[idx] = cloned
+        return idx
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        raw = self._read_source_bytes(source)
+        raw = self._read_source_bytes(source, filename=filename)
         load_furnace_into(self, raw)
 
     def to_bytes(self) -> bytes:

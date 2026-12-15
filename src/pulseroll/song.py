@@ -11,6 +11,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any, BinaryIO, ClassVar, Literal, TypeVar
 
 from . import _diff, _io
+from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
 from ._validation import (
     SPECIAL_NOTES,
     note_to_semitone,
@@ -108,6 +109,7 @@ class Song(ABC):
         self.samples: list[Any] = []
         self.load_warnings: list[str] = []
         self._preloaded: tuple[object, bytes] | None = None
+        self._max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES
 
     # ------------------------------------------------------------------
     # Subsong management and convenience properties
@@ -1441,10 +1443,26 @@ class Song(ABC):
     def _read_source_bytes(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int | None = None,
     ) -> bytes:
         if self._preloaded is not None and self._preloaded[0] is source:
             return self._preloaded[1]
-        return _io.read(source)
+        from . import _containers, probe as _probe
+
+        limit = _containers.validate_max_decompressed_bytes(
+            self._max_decompressed_bytes if max_decompressed_bytes is None else max_decompressed_bytes
+        )
+        eff_name = _probe._detection_name(source, filename)
+        payload, _ = _containers.read_unwrapped_source(
+            source,
+            filename=eff_name,
+            max_decompressed_bytes=limit,
+            classifier=_probe._is_probable_module_prefix,
+            known_extensions=_probe._known_module_extensions(),
+        )
+        return payload
 
     @abstractmethod
     def load(
@@ -1472,10 +1490,18 @@ class Song(ABC):
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> TSong:
         """Instantiate and load a song from a path or readable binary stream."""
+        from . import _containers
+
+        limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
         song = cls()
-        song.load(source, filename=filename)
+        song._max_decompressed_bytes = limit
+        try:
+            song.load(source, filename=filename)
+        finally:
+            song._max_decompressed_bytes = DEFAULT_MAX_DECOMPRESSED_BYTES
         return song
 
     @classmethod
@@ -1484,8 +1510,16 @@ class Song(ABC):
         data: bytes | bytearray | memoryview,
         *,
         filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> TSong:
         """Instantiate and load a song from in-memory bytes."""
+        from . import _containers
+
+        limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
         song = cls()
-        song.load(io.BytesIO(_io.as_payload(data)), filename=filename)
+        song._max_decompressed_bytes = limit
+        try:
+            song.load(io.BytesIO(_io.as_payload(data)), filename=filename)
+        finally:
+            song._max_decompressed_bytes = DEFAULT_MAX_DECOMPRESSED_BYTES
         return song

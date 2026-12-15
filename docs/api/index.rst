@@ -25,6 +25,15 @@ Loading & Probing
 .. automodule:: pulseroll.probe
    :members:
 
+Standalone Instruments & Patches
+--------------------------------
+
+.. automodule:: pulseroll.instruments
+   :members:
+
+.. automodule:: pulseroll.formats.opl
+   :members:
+
 Core Data Model
 ---------------
 

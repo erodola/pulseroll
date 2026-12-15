@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import array
+import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
+from ... import _io
 from ..._validation import validate_int
 from ...pcm import SampleBuffer, decode_dpcm_1bit, encode_dpcm_1bit, numpy_to_pcm
 
@@ -146,6 +148,48 @@ class FTMInstrument:
     n163_wave_size: int = 0
     n163_wave_pos: int = 0
     n163_waves: list[list[int]] = field(default_factory=list)
+    # Standalone .fti embedded sequence definitions (seq_type 0..4 -> FTMSequence) and DPCM samples
+    embedded_sequences: dict[int, FTMSequence] = field(default_factory=dict)
+    embedded_samples: list[FTMDPCMSample] = field(default_factory=list)
+
+    def to_bytes(self) -> bytes:
+        """Serialize this instrument to standalone FamiTracker 2.4 ``.fti`` bytes."""
+        from .patch import serialize_fti
+
+        return serialize_fti(self)
+
+    def save(self, target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO) -> None:
+        """Write this instrument as a standalone ``.fti`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes())
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> FTMInstrument:
+        """Parse an :class:`FTMInstrument` from in-memory ``.fti`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_fti
+
+        return parse_fti(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> FTMInstrument:
+        """Load an :class:`FTMInstrument` from a standalone ``.fti`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_fti
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_fti(raw)
 
 
 @dataclass(slots=True)

@@ -11,7 +11,7 @@ from ...effects import Effect
 from ...song import Song
 from ...timing import TimingSetup, _check_step_limit, _validate_playback_options
 from ...types import Cell, Subsong, Track
-from ...views import CellView, PlaybackRowView
+from ...views import CellView, PlaybackRowView, SongDifference
 from .codec import build_subsong_orders, load_goattracker_into, serialize_goattracker
 from .effects import decode_goattracker_effect
 from .instruments import (
@@ -162,6 +162,26 @@ class GoatTrackerSong(Song):
                 return i
         raise ValueError("Subsong does not belong to this GoatTrackerSong.")
 
+    @property
+    def n_orders(self) -> int:
+        """Number of order steps in the active subtune (synchronized with :attr:`order_lists`)."""
+        return self._effective_n_orders(self.subsong)
+
+    def diff(
+        self,
+        other: Song,
+        *,
+        buffers: bool = True,
+        max_differences: int | None = None,
+    ) -> list[SongDifference]:
+        """Compare this song against ``other``, syncing order matrices from :attr:`order_lists` first."""
+        for i in range(len(self.subsongs)):
+            self.sync_orders_from_order_lists(subsong=i)
+        if isinstance(other, GoatTrackerSong):
+            for i in range(len(other.subsongs)):
+                other.sync_orders_from_order_lists(subsong=i)
+        return super().diff(other, buffers=buffers, max_differences=max_differences)
+
     def _effective_n_orders(self, sub: Subsong) -> int:
         sub_idx = self._subsong_index(sub)
         return max((len(ol.steps) for ol in self.order_lists[sub_idx]), default=0)
@@ -220,7 +240,22 @@ class GoatTrackerSong(Song):
         base = self.subsongs[0]
         n_ch = base.n_channels
         shared_pool = self._shared_pool()
-        ch_orders = [GoatOrderList(steps=[GoatOrderStep(0)], loop_step=0) for _ in range(n_ch)]
+        used_pats: set[int] = set(shared_pool.keys())
+        for sub_ols in self.order_lists:
+            for ol in sub_ols:
+                for step in ol.steps:
+                    used_pats.add(step.pattern)
+        # Allocate fresh distinct patterns so the new subtune does not alias subsong 0 or across channels
+        fresh_pats: list[int] = []
+        for cand in range(MAX_GT_PATTERNS):
+            if cand not in used_pats:
+                fresh_pats.append(cand)
+                shared_pool[cand] = Track(base.n_rows)
+                if len(fresh_pats) == n_ch:
+                    break
+        while len(fresh_pats) < n_ch:
+            fresh_pats.append(0)
+        ch_orders = [GoatOrderList(steps=[GoatOrderStep(p)], loop_step=0) for p in fresh_pats]
         self.order_lists.append(ch_orders)
         matrix, restart = build_subsong_orders(ch_orders, n_channels=n_ch)
         new_sub = Subsong(
@@ -602,14 +637,127 @@ class GoatTrackerSong(Song):
                 if active[ch]:
                     tick_rem[ch] -= dt
 
+    def export_instrument(self, index: int) -> GoatInstrument:
+        """Return a self-contained :class:`GoatInstrument` copy for 0-based slot ``index``.
+
+        Populates ``wave_table``, ``pulse_table``, ``filter_table``, and
+        ``speed_table`` with the reachable slices from this song's tables (with
+        ``0xFF`` jump targets normalized to 1-based slice indices), ready for
+        ``.to_bytes()`` / ``.save()`` as a standalone ``.ins`` file.
+        """
+        from .patch import extract_table_slice
+
+        if not self.instruments:
+            raise IndexError("GoatTrackerSong has no instruments.")
+        idx = validate_int(index, min_value=0, name="index")
+        if idx >= len(self.instruments):
+            raise IndexError(f"GoatTrackerSong instrument index {idx} out of range (0..{len(self.instruments) - 1}).")
+        inst = self.instruments[idx].copy()
+        inst.wave_table = extract_table_slice(self.wave_table, inst.wave_ptr)
+        inst.pulse_table = extract_table_slice(self.pulse_table, inst.pulse_ptr)
+        inst.filter_table = extract_table_slice(self.filter_table, inst.filter_ptr)
+        inst.speed_table = extract_table_slice(self.speed_table, inst.speed_ptr, is_speed_table=True)
+        inst.wave_ptr = 1 if inst.wave_table else 0
+        inst.pulse_ptr = 1 if inst.pulse_table else 0
+        inst.filter_ptr = 1 if inst.filter_table else 0
+        inst.speed_ptr = 1 if inst.speed_table else 0
+        return inst
+
+    def import_instrument(self, inst: GoatInstrument, *, index: int | None = None) -> int:
+        """Import a :class:`GoatInstrument` (and relocate any embedded table slices) into this song.
+
+        Appends any embedded ``wave_table``, ``pulse_table``, ``filter_table``,
+        and ``speed_table`` slices onto this song's global tables atomically,
+        relocates ``0xFF`` jump targets, updates the instrument's table pointers,
+        and returns its 0-based slot index.
+        """
+        from .instruments import MAX_GT_TABLE_LEN
+
+        if not isinstance(inst, GoatInstrument):
+            raise TypeError(f"Expected GoatInstrument, got {type(inst).__name__}.")
+        if index is None:
+            if len(self.instruments) >= MAX_GT_INSTRUMENTS:
+                raise ValueError(f"GoatTrackerSong instrument count cannot exceed {MAX_GT_INSTRUMENTS}.")
+            slot = len(self.instruments)
+        else:
+            slot = validate_int(
+                index,
+                min_value=0,
+                max_value=min(len(self.instruments), MAX_GT_INSTRUMENTS - 1),
+                name="index",
+            )
+
+        cloned = inst.copy()
+
+        # Pre-check capacity across all 4 tables before mutating any of them (atomic import)
+        specs = (
+            ("wave_table", self.wave_table, cloned.wave_table, False),
+            ("pulse_table", self.pulse_table, cloned.pulse_table, False),
+            ("filter_table", self.filter_table, cloned.filter_table, False),
+            ("speed_table", self.speed_table, cloned.speed_table, True),
+        )
+        for tbl_name, song_tbl, slice_tbl, _is_spd in specs:
+            if slice_tbl and len(song_tbl) + len(slice_tbl) > MAX_GT_TABLE_LEN:
+                raise ValueError(
+                    f"GoatTrackerSong {tbl_name} does not have room for {len(slice_tbl)} rows "
+                    f"(currently {len(song_tbl)}/{MAX_GT_TABLE_LEN})."
+                )
+
+        def _append_table(
+            song_tbl: list[GoatTableEntry],
+            slice_tbl: list[GoatTableEntry],
+            *,
+            is_speed: bool = False,
+        ) -> int:
+            if not slice_tbl:
+                return 0
+            start = len(song_tbl)
+            n_slice = len(slice_tbl)
+            for entry in slice_tbl:
+                if not is_speed and entry.left == 0xFF and entry.right != 0:
+                    if 1 <= entry.right <= n_slice:
+                        song_tbl.append(GoatTableEntry(left=0xFF, right=start + entry.right))
+                    else:
+                        song_tbl.append(GoatTableEntry(left=0xFF, right=0))
+                else:
+                    song_tbl.append(entry.copy())
+            return start + 1
+
+        if cloned.wave_table:
+            cloned.wave_ptr = _append_table(self.wave_table, cloned.wave_table)
+        elif cloned.wave_ptr > len(self.wave_table):
+            cloned.wave_ptr = 0
+        if cloned.pulse_table:
+            cloned.pulse_ptr = _append_table(self.pulse_table, cloned.pulse_table)
+        elif cloned.pulse_ptr > len(self.pulse_table):
+            cloned.pulse_ptr = 0
+        if cloned.filter_table:
+            cloned.filter_ptr = _append_table(self.filter_table, cloned.filter_table)
+        elif cloned.filter_ptr > len(self.filter_table):
+            cloned.filter_ptr = 0
+        if cloned.speed_table:
+            cloned.speed_ptr = _append_table(self.speed_table, cloned.speed_table, is_speed=True)
+        elif cloned.speed_ptr > len(self.speed_table):
+            cloned.speed_ptr = 0
+
+        cloned.wave_table = []
+        cloned.pulse_table = []
+        cloned.filter_table = []
+        cloned.speed_table = []
+
+        if slot == len(self.instruments):
+            self.instruments.append(cloned)
+        else:
+            self.instruments[slot] = cloned
+        return slot
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        del filename
-        data = self._read_source_bytes(source)
+        data = self._read_source_bytes(source, filename=filename)
         load_goattracker_into(self, data)
 
     def to_bytes(self) -> bytes:

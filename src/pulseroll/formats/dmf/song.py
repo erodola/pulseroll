@@ -246,13 +246,49 @@ class DMFSong(Song):
             loop_rules=LoopRules(reset_loops_on_order_change=True),
         )
 
+    def export_instrument(self, index: int) -> DMFInstrument:
+        """Return a standalone deep copy of the instrument at 0-based ``index`` with ``dmp_system`` set."""
+        import copy
+
+        from .patch import dmf_system_id_to_dmp_system
+
+        if not self.instruments:
+            raise IndexError("DMFSong has no instruments.")
+        idx = validate_int(index, min_value=0, name="index")
+        if idx >= len(self.instruments):
+            raise IndexError(f"DMFSong instrument index {idx} out of range (0..{len(self.instruments) - 1}).")
+        cloned = copy.deepcopy(self.instruments[idx])
+        if cloned.dmp_system is None:
+            cloned.dmp_system = dmf_system_id_to_dmp_system(self.system_id)
+        return cloned
+
+    def import_instrument(self, inst: DMFInstrument, *, index: int | None = None) -> int:
+        """Import a :class:`DMFInstrument` into this song and return its 0-based slot index."""
+        import copy
+
+        if not isinstance(inst, DMFInstrument):
+            raise TypeError(f"Expected DMFInstrument, got {type(inst).__name__}.")
+        cloned = copy.deepcopy(inst)
+        cloned.dmp_system = None
+        if index is None:
+            if len(self.instruments) >= self.MAX_INSTRUMENTS:
+                raise ValueError(f"DMFSong instrument count cannot exceed {self.MAX_INSTRUMENTS}.")
+            self.instruments.append(cloned)
+            return len(self.instruments) - 1
+        idx = validate_int(index, min_value=0, max_value=min(len(self.instruments), self.MAX_INSTRUMENTS - 1), name="index")
+        if idx == len(self.instruments):
+            self.instruments.append(cloned)
+        else:
+            self.instruments[idx] = cloned
+        return idx
+
     def load(
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str = "",
     ) -> None:
-        raw = self._read_source_bytes(source)
+        raw = self._read_source_bytes(source, filename=filename)
         load_dmf_into(self, raw)
 
     def to_bytes(self) -> bytes:

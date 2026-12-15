@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import array
+import os
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
+from ... import _io
 from ..._binary import BinaryReader, BinaryWriter, check_alloc_bound
 from ..._validation import validate_format_int, validate_int
 from ...errors import FormatError
@@ -250,6 +252,53 @@ class FurnaceInstrument:
     raw_features: list[RawFeatureBlock] = field(default_factory=list)
     legacy_raw: RawBlock | None = None
     _legacy_snapshot: tuple[str, int] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def to_bytes(self, *, legacy: bool = False) -> bytes:
+        """Serialize this instrument to standalone Furnace ``.fui`` bytes."""
+        from .patch import serialize_fui
+
+        return serialize_fui(self, legacy=legacy)
+
+    def save(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        legacy: bool = False,
+    ) -> None:
+        """Write this instrument as a standalone ``.fui`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes(legacy=legacy))
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> FurnaceInstrument:
+        """Parse a :class:`FurnaceInstrument` from in-memory ``.fui`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_fui
+
+        return parse_fui(
+            _unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes),
+            max_decompressed_bytes=max_decompressed_bytes,
+        )
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> FurnaceInstrument:
+        """Load a :class:`FurnaceInstrument` from a standalone ``.fui`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_fui
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_fui(raw, max_decompressed_bytes=max_decompressed_bytes)
 
 
 def _decode_furnace_wave(raw: bytes) -> list[int]:
@@ -510,30 +559,72 @@ def _parse_fm_feature(r: BinaryReader) -> FMFeature:
     )
 
 
+def _req_int(val: object, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise FormatError(f"Expected int for {name}, got {type(val).__name__}.")
+    return val
+
+
 def _write_fm_feature(fm: FMFeature) -> bytes:
+    if not isinstance(fm, FMFeature):
+        raise FormatError(f"Expected FMFeature, got {type(fm).__name__}.")
+    if not isinstance(fm.operators, (list, tuple)):
+        raise FormatError(f"Expected list of FMOperator for FMFeature.operators, got {type(fm.operators).__name__}.")
     if len(fm.operators) > 4:
         raise FormatError(f"FMFeature supports at most 4 operators, got {len(fm.operators)}.")
     w = BinaryWriter()
     op_count = len(fm.operators)
     en_bits = 0
     for i, op in enumerate(fm.operators):
+        if not isinstance(op, FMOperator):
+            raise FormatError(f"Expected FMOperator at FMFeature.operators[{i}], got {type(op).__name__}.")
         if op.enabled:
             en_bits |= 1 << i
     w.write_u8(((en_bits & 0x0F) << 4) | (op_count & 0x0F))
-    w.write_u8(((fm.alg & 0x07) << 4) | (fm.fb & 0x07))
-    w.write_u8(((fm.fms_res & 0x03) << 6) | ((fm.opz_t & 1) << 5) | ((fm.ams & 0x03) << 3) | (fm.fms & 0x07))
-    w.write_u8(((fm.opz_sel & 0x03) << 6) | ((1 if fm.ops_4 else 0) << 5) | (fm.opll_preset & 0x1F))
-    if fm.has_block or fm.block != 0:
-        w.write_u8(fm.block & 0xFF)
+    w.write_u8(((_req_int(fm.alg, "FMFeature.alg") & 0x07) << 4) | (_req_int(fm.fb, "FMFeature.fb") & 0x07))
+    w.write_u8(
+        ((_req_int(fm.fms_res, "FMFeature.fms_res") & 0x03) << 6)
+        | ((_req_int(fm.opz_t, "FMFeature.opz_t") & 1) << 5)
+        | ((_req_int(fm.ams, "FMFeature.ams") & 0x03) << 3)
+        | (_req_int(fm.fms, "FMFeature.fms") & 0x07)
+    )
+    w.write_u8(
+        ((_req_int(fm.opz_sel, "FMFeature.opz_sel") & 0x03) << 6)
+        | ((1 if fm.ops_4 else 0) << 5)
+        | (_req_int(fm.opll_preset, "FMFeature.opll_preset") & 0x1F)
+    )
+    block = _req_int(fm.block, "FMFeature.block")
+    if fm.has_block or block != 0:
+        w.write_u8(block & 0xFF)
     for op in fm.operators:
-        w.write_u8(((op.ksr & 1) << 7) | ((op.dt & 0x07) << 4) | (op.mult & 0x0F))
-        w.write_u8(((op.sus & 1) << 7) | (op.tl & 0x7F))
-        w.write_u8(((op.rs & 0x03) << 6) | ((op.vib & 1) << 5) | (op.ar & 0x1F))
-        w.write_u8(((op.am & 1) << 7) | ((op.ksl & 0x03) << 5) | (op.dr & 0x1F))
-        w.write_u8(((op.egt & 1) << 7) | ((op.kvs & 0x03) << 5) | (op.d2r & 0x1F))
-        w.write_u8(((op.sl & 0x0F) << 4) | (op.rr & 0x0F))
-        w.write_u8(((op.dvb & 0x0F) << 4) | (op.ssg & 0x0F))
-        w.write_u8(((op.dam & 0x07) << 5) | ((op.dt2 & 0x03) << 3) | (op.ws & 0x07))
+        w.write_u8(
+            ((_req_int(op.ksr, "FMOperator.ksr") & 1) << 7)
+            | ((_req_int(op.dt, "FMOperator.dt") & 0x07) << 4)
+            | (_req_int(op.mult, "FMOperator.mult") & 0x0F)
+        )
+        w.write_u8(((_req_int(op.sus, "FMOperator.sus") & 1) << 7) | (_req_int(op.tl, "FMOperator.tl") & 0x7F))
+        w.write_u8(
+            ((_req_int(op.rs, "FMOperator.rs") & 0x03) << 6)
+            | ((_req_int(op.vib, "FMOperator.vib") & 1) << 5)
+            | (_req_int(op.ar, "FMOperator.ar") & 0x1F)
+        )
+        w.write_u8(
+            ((_req_int(op.am, "FMOperator.am") & 1) << 7)
+            | ((_req_int(op.ksl, "FMOperator.ksl") & 0x03) << 5)
+            | (_req_int(op.dr, "FMOperator.dr") & 0x1F)
+        )
+        w.write_u8(
+            ((_req_int(op.egt, "FMOperator.egt") & 1) << 7)
+            | ((_req_int(op.kvs, "FMOperator.kvs") & 0x03) << 5)
+            | (_req_int(op.d2r, "FMOperator.d2r") & 0x1F)
+        )
+        w.write_u8(((_req_int(op.sl, "FMOperator.sl") & 0x0F) << 4) | (_req_int(op.rr, "FMOperator.rr") & 0x0F))
+        w.write_u8(((_req_int(op.dvb, "FMOperator.dvb") & 0x0F) << 4) | (_req_int(op.ssg, "FMOperator.ssg") & 0x0F))
+        w.write_u8(
+            ((_req_int(op.dam, "FMOperator.dam") & 0x07) << 5)
+            | ((_req_int(op.dt2, "FMOperator.dt2") & 0x03) << 3)
+            | (_req_int(op.ws, "FMOperator.ws") & 0x07)
+        )
     return w.to_bytes()
 
 
@@ -597,6 +688,15 @@ def _parse_macro_feature(r: BinaryReader, *, budget: list[int] | None = None) ->
 
 
 def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
+    if not isinstance(macros, (list, tuple)):
+        raise FormatError(f"Expected list of FurnaceMacro, got {type(macros).__name__}.")
+    for i, m in enumerate(macros):
+        if not isinstance(m, FurnaceMacro):
+            raise FormatError(f"Expected FurnaceMacro at macros[{i}], got {type(m).__name__}.")
+        if not isinstance(m.header_extra, (bytes, bytearray)):
+            raise FormatError(f"Expected bytes for FurnaceMacro.header_extra, got {type(m.header_extra).__name__}.")
+        if not isinstance(m.data, (list, tuple)):
+            raise FormatError(f"Expected list of int for FurnaceMacro.data, got {type(m.data).__name__}.")
     extra_len = max((len(m.header_extra) for m in macros), default=0)
     hdr_len = 8 + extra_len
     if hdr_len > 0xFFFF:
@@ -610,31 +710,35 @@ def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
             )
         if len(m.data) > 255:
             raise FormatError(f"Furnace macro length {len(m.data)} exceeds maximum (255).")
+        flags = _req_int(m.flags, "FurnaceMacro.flags")
         w.write_u8(m.code)
         w.write_u8(len(m.data))
-        w.write_u8(m.loop & 0xFF)
-        w.write_u8(m.release & 0xFF)
-        w.write_u8(m.mode & 0xFF)
-        w.write_u8(m.flags & 0xFF)
-        w.write_u8(m.delay & 0xFF)
-        w.write_u8(m.speed & 0xFF)
+        w.write_u8(_req_int(m.loop, "FurnaceMacro.loop") & 0xFF)
+        w.write_u8(_req_int(m.release, "FurnaceMacro.release") & 0xFF)
+        w.write_u8(_req_int(m.mode, "FurnaceMacro.mode") & 0xFF)
+        w.write_u8(flags & 0xFF)
+        w.write_u8(_req_int(m.delay, "FurnaceMacro.delay") & 0xFF)
+        w.write_u8(_req_int(m.speed, "FurnaceMacro.speed") & 0xFF)
         if extra_len > 0:
-            w.write_bytes(m.header_extra)
+            w.write_bytes(bytes(m.header_extra))
             if len(m.header_extra) < extra_len:
                 w.write_zeros(extra_len - len(m.header_extra))
-        ws_code = m.word_size_code
+        ws_code = (flags >> 6) & 0x03
         if ws_code == 0:
             for v in m.data:
-                w.write_u8(v & 0xFF)
+                w.write_u8(_req_int(v, "FurnaceMacro.data[]") & 0xFF)
         elif ws_code == 1:
             for v in m.data:
-                w.write_i8(max(-128, min(127, v)))
+                iv = _req_int(v, "FurnaceMacro.data[]")
+                w.write_i8(max(-128, min(127, iv)))
         elif ws_code == 2:
             for v in m.data:
-                w.write_i16le(max(-32768, min(32767, v)))
+                iv = _req_int(v, "FurnaceMacro.data[]")
+                w.write_i16le(max(-32768, min(32767, iv)))
         else:
             for v in m.data:
-                w.write_i32le(max(-0x80000000, min(0x7FFFFFFF, v)))
+                iv = _req_int(v, "FurnaceMacro.data[]")
+                w.write_i32le(max(-0x80000000, min(0x7FFFFFFF, iv)))
     w.write_u8(0xFF)
     return w.to_bytes()
 
@@ -661,15 +765,17 @@ def _parse_c64_feature(r: BinaryReader) -> C64Feature:
 
 
 def _write_c64_feature(c: C64Feature) -> bytes:
+    if not isinstance(c, C64Feature):
+        raise FormatError(f"Expected C64Feature, got {type(c).__name__}.")
     w = BinaryWriter()
-    w.write_u8(c.flags1 & 0xFF)
-    w.write_u8(c.flags2 & 0xFF)
-    w.write_u8(((c.attack & 0x0F) << 4) | (c.decay & 0x0F))
-    w.write_u8(((c.sustain & 0x0F) << 4) | (c.release & 0x0F))
-    w.write_u16le(c.duty & 0xFFFF)
-    w.write_u16le(c.cutoff_res & 0xFFFF)
+    w.write_u8(_req_int(c.flags1, "C64Feature.flags1") & 0xFF)
+    w.write_u8(_req_int(c.flags2, "C64Feature.flags2") & 0xFF)
+    w.write_u8(((_req_int(c.attack, "C64Feature.attack") & 0x0F) << 4) | (_req_int(c.decay, "C64Feature.decay") & 0x0F))
+    w.write_u8(((_req_int(c.sustain, "C64Feature.sustain") & 0x0F) << 4) | (_req_int(c.release, "C64Feature.release") & 0x0F))
+    w.write_u16le(_req_int(c.duty, "C64Feature.duty") & 0xFFFF)
+    w.write_u16le(_req_int(c.cutoff_res, "C64Feature.cutoff_res") & 0xFFFF)
     if c.extra_byte is not None:
-        w.write_u8(c.extra_byte & 0xFF)
+        w.write_u8(_req_int(c.extra_byte, "C64Feature.extra_byte") & 0xFF)
     return w.to_bytes()
 
 
@@ -697,17 +803,27 @@ def _parse_gb_feature(r: BinaryReader, *, budget: list[int] | None = None) -> GB
 
 
 def _write_gb_feature(g: GBFeature) -> bytes:
+    if not isinstance(g, GBFeature):
+        raise FormatError(f"Expected GBFeature, got {type(g).__name__}.")
+    if not isinstance(g.hw_seq, (list, tuple)):
+        raise FormatError(f"Expected list of GBHwSeqEntry for GBFeature.hw_seq, got {type(g.hw_seq).__name__}.")
     if len(g.hw_seq) > 255:
         raise FormatError(f"Game Boy hardware sequence length {len(g.hw_seq)} exceeds maximum (255).")
     w = BinaryWriter()
-    w.write_u8(((g.env_len & 0x07) << 5) | ((g.env_dir & 1) << 4) | (g.env_vol & 0x0F))
-    w.write_u8(g.sound_len & 0xFF)
-    w.write_u8(g.flags & 0xFF)
+    w.write_u8(
+        ((_req_int(g.env_len, "GBFeature.env_len") & 0x07) << 5)
+        | ((_req_int(g.env_dir, "GBFeature.env_dir") & 1) << 4)
+        | (_req_int(g.env_vol, "GBFeature.env_vol") & 0x0F)
+    )
+    w.write_u8(_req_int(g.sound_len, "GBFeature.sound_len") & 0xFF)
+    w.write_u8(_req_int(g.flags, "GBFeature.flags") & 0xFF)
     w.write_u8(len(g.hw_seq))
-    for entry in g.hw_seq:
-        w.write_u8(entry.command & 0xFF)
-        w.write_u8(entry.param1 & 0xFF)
-        w.write_u8(entry.param2 & 0xFF)
+    for i, entry in enumerate(g.hw_seq):
+        if not isinstance(entry, GBHwSeqEntry):
+            raise FormatError(f"Expected GBHwSeqEntry at GBFeature.hw_seq[{i}], got {type(entry).__name__}.")
+        w.write_u8(_req_int(entry.command, "GBHwSeqEntry.command") & 0xFF)
+        w.write_u8(_req_int(entry.param1, "GBHwSeqEntry.param1") & 0xFF)
+        w.write_u8(_req_int(entry.param2, "GBHwSeqEntry.param2") & 0xFF)
     return w.to_bytes()
 
 
@@ -730,18 +846,29 @@ def _parse_sm_feature(r: BinaryReader, *, budget: list[int] | None = None) -> Sa
 
 
 def _write_sm_feature(s: SampleMapFeature, *, format_version: int = 245) -> bytes:
+    if not isinstance(s, SampleMapFeature):
+        raise FormatError(f"Expected SampleMapFeature, got {type(s).__name__}.")
+    flags = _req_int(s.flags, "SampleMapFeature.flags")
     w = BinaryWriter()
-    w.write_u16le(s.init_sample & 0xFFFF)
-    w.write_u8(s.flags & 0xFF)
-    w.write_u8(s.wave_len & 0xFF)
-    if s.flags & 1:
+    w.write_u16le(_req_int(s.init_sample, "SampleMapFeature.init_sample") & 0xFFFF)
+    w.write_u8(flags & 0xFF)
+    w.write_u8(_req_int(s.wave_len, "SampleMapFeature.wave_len") & 0xFF)
+    if flags & 1:
+        if not isinstance(s.sample_map, (list, tuple)):
+            raise FormatError(f"Expected list for SampleMapFeature.sample_map, got {type(s.sample_map).__name__}.")
         expected = 180 if format_version >= 246 else 120
         if len(s.sample_map) > expected:
             raise FormatError(
                 f"Furnace SM sample_map length {len(s.sample_map)} exceeds {expected} entries for version {format_version}."
             )
         for idx in range(expected):
-            note, smp = s.sample_map[idx] if idx < len(s.sample_map) else (0, 0xFFFF)
+            if idx < len(s.sample_map):
+                pair = s.sample_map[idx]
+                if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                    raise FormatError(f"Expected (note, sample) 2-tuple at sample_map[{idx}].")
+                note, smp = _req_int(pair[0], "sample_map.note"), _req_int(pair[1], "sample_map.sample")
+            else:
+                note, smp = 0, 0xFFFF
             w.write_u16le(note & 0xFFFF)
             w.write_u16le(smp & 0xFFFF)
     return w.to_bytes()
@@ -757,11 +884,13 @@ def _parse_ld_feature(r: BinaryReader) -> OPLDrumsFeature:
 
 
 def _write_ld_feature(ld: OPLDrumsFeature) -> bytes:
+    if not isinstance(ld, OPLDrumsFeature):
+        raise FormatError(f"Expected OPLDrumsFeature, got {type(ld).__name__}.")
     w = BinaryWriter()
-    w.write_u8(ld.fixed_freq & 0xFF)
-    w.write_u16le(ld.kick_freq & 0xFFFF)
-    w.write_u16le(ld.snare_hat_freq & 0xFFFF)
-    w.write_u16le(ld.tom_top_freq & 0xFFFF)
+    w.write_u8(_req_int(ld.fixed_freq, "OPLDrumsFeature.fixed_freq") & 0xFF)
+    w.write_u16le(_req_int(ld.kick_freq, "OPLDrumsFeature.kick_freq") & 0xFFFF)
+    w.write_u16le(_req_int(ld.snare_hat_freq, "OPLDrumsFeature.snare_hat_freq") & 0xFFFF)
+    w.write_u16le(_req_int(ld.tom_top_freq, "OPLDrumsFeature.tom_top_freq") & 0xFFFF)
     return w.to_bytes()
 
 
@@ -775,13 +904,15 @@ def _parse_sn_feature(r: BinaryReader) -> SNESFeature:
 
 
 def _write_sn_feature(sn: SNESFeature) -> bytes:
+    if not isinstance(sn, SNESFeature):
+        raise FormatError(f"Expected SNESFeature, got {type(sn).__name__}.")
     w = BinaryWriter()
-    w.write_u8(sn.attack_decay & 0xFF)
-    w.write_u8(sn.sustain_release & 0xFF)
-    w.write_u8(sn.flags & 0xFF)
-    w.write_u8(sn.gain & 0xFF)
+    w.write_u8(_req_int(sn.attack_decay, "SNESFeature.attack_decay") & 0xFF)
+    w.write_u8(_req_int(sn.sustain_release, "SNESFeature.sustain_release") & 0xFF)
+    w.write_u8(_req_int(sn.flags, "SNESFeature.flags") & 0xFF)
+    w.write_u8(_req_int(sn.gain, "SNESFeature.gain") & 0xFF)
     if sn.decay2_sustain_mode is not None:
-        w.write_u8(sn.decay2_sustain_mode & 0xFF)
+        w.write_u8(_req_int(sn.decay2_sustain_mode, "SNESFeature.decay2_sustain_mode") & 0xFF)
     return w.to_bytes()
 
 
@@ -812,19 +943,23 @@ def _parse_n1_feature(r: BinaryReader) -> N163Feature:
 
 
 def _write_n1_feature(n1: N163Feature) -> bytes:
+    if not isinstance(n1, N163Feature):
+        raise FormatError(f"Expected N163Feature, got {type(n1).__name__}.")
     w = BinaryWriter()
-    w.write_i32le(n1.wave)
-    w.write_u8(n1.wave_pos & 0xFF)
-    w.write_u8(n1.wave_len & 0xFF)
-    w.write_u8(n1.wave_mode & 0xFF)
+    w.write_i32le(validate_format_int(n1.wave, min_value=-0x80000000, max_value=0x7FFFFFFF, name="N163Feature.wave"))
+    w.write_u8(_req_int(n1.wave_pos, "N163Feature.wave_pos") & 0xFF)
+    w.write_u8(_req_int(n1.wave_len, "N163Feature.wave_len") & 0xFF)
+    w.write_u8(_req_int(n1.wave_mode, "N163Feature.wave_mode") & 0xFF)
     if n1.has_extra or n1.per_ch_pos_len or n1.ch_wave_pos or n1.ch_wave_len:
+        if not isinstance(n1.ch_wave_pos, (tuple, list)) or not isinstance(n1.ch_wave_len, (tuple, list)):
+            raise FormatError("N163Feature.ch_wave_pos and ch_wave_len must be sequences of int.")
         per_ch = bool(n1.per_ch_pos_len or n1.ch_wave_pos or n1.ch_wave_len)
         w.write_u8(1 if per_ch else 0)
         if per_ch:
             for v in (list(n1.ch_wave_pos) + [0] * 8)[:8]:
-                w.write_u8(v & 0xFF)
+                w.write_u8(_req_int(v, "N163Feature.ch_wave_pos[]") & 0xFF)
             for v in (list(n1.ch_wave_len) + [0] * 8)[:8]:
-                w.write_u8(v & 0xFF)
+                w.write_u8(_req_int(v, "N163Feature.ch_wave_len[]") & 0xFF)
     return w.to_bytes()
 
 
@@ -837,12 +972,17 @@ def _parse_fd_feature(r: BinaryReader) -> FDSFeature:
 
 
 def _write_fd_feature(fd: FDSFeature) -> bytes:
+    if not isinstance(fd, FDSFeature):
+        raise FormatError(f"Expected FDSFeature, got {type(fd).__name__}.")
+    if not isinstance(fd.mod_table, (list, tuple)):
+        raise FormatError(f"Expected list of int for FDSFeature.mod_table, got {type(fd.mod_table).__name__}.")
     w = BinaryWriter()
-    w.write_i32le(fd.mod_speed)
-    w.write_i32le(fd.mod_depth)
-    w.write_u8(fd.init_mod_table & 0xFF)
-    for v in (fd.mod_table + [0] * 32)[:32]:
-        w.write_i8(max(-128, min(127, v)))
+    w.write_i32le(validate_format_int(fd.mod_speed, min_value=-0x80000000, max_value=0x7FFFFFFF, name="FDSFeature.mod_speed"))
+    w.write_i32le(validate_format_int(fd.mod_depth, min_value=-0x80000000, max_value=0x7FFFFFFF, name="FDSFeature.mod_depth"))
+    w.write_u8(_req_int(fd.init_mod_table, "FDSFeature.init_mod_table") & 0xFF)
+    for v in (list(fd.mod_table) + [0] * 32)[:32]:
+        iv = _req_int(v, "FDSFeature.mod_table[]")
+        w.write_i8(max(-128, min(127, iv)))
     return w.to_bytes()
 
 
@@ -863,18 +1003,20 @@ def _parse_ws_feature(r: BinaryReader) -> WaveSynthFeature:
 
 
 def _write_ws_feature(ws: WaveSynthFeature) -> bytes:
+    if not isinstance(ws, WaveSynthFeature):
+        raise FormatError(f"Expected WaveSynthFeature, got {type(ws).__name__}.")
     w = BinaryWriter()
-    w.write_i32le(ws.wave1)
-    w.write_i32le(ws.wave2)
-    w.write_u8(ws.rate_divider & 0xFF)
-    w.write_u8(ws.effect & 0xFF)
-    w.write_u8(ws.enabled & 0xFF)
-    w.write_u8(ws.is_global & 0xFF)
-    w.write_u8(ws.speed & 0xFF)
-    w.write_u8(ws.param1 & 0xFF)
-    w.write_u8(ws.param2 & 0xFF)
-    w.write_u8(ws.param3 & 0xFF)
-    w.write_u8(ws.param4 & 0xFF)
+    w.write_i32le(validate_format_int(ws.wave1, min_value=-0x80000000, max_value=0x7FFFFFFF, name="WaveSynthFeature.wave1"))
+    w.write_i32le(validate_format_int(ws.wave2, min_value=-0x80000000, max_value=0x7FFFFFFF, name="WaveSynthFeature.wave2"))
+    w.write_u8(_req_int(ws.rate_divider, "WaveSynthFeature.rate_divider") & 0xFF)
+    w.write_u8(_req_int(ws.effect, "WaveSynthFeature.effect") & 0xFF)
+    w.write_u8(_req_int(ws.enabled, "WaveSynthFeature.enabled") & 0xFF)
+    w.write_u8(_req_int(ws.is_global, "WaveSynthFeature.is_global") & 0xFF)
+    w.write_u8(_req_int(ws.speed, "WaveSynthFeature.speed") & 0xFF)
+    w.write_u8(_req_int(ws.param1, "WaveSynthFeature.param1") & 0xFF)
+    w.write_u8(_req_int(ws.param2, "WaveSynthFeature.param2") & 0xFF)
+    w.write_u8(_req_int(ws.param3, "WaveSynthFeature.param3") & 0xFF)
+    w.write_u8(_req_int(ws.param4, "WaveSynthFeature.param4") & 0xFF)
     return w.to_bytes()
 
 
@@ -895,16 +1037,27 @@ def _parse_ne_feature(r: BinaryReader, *, budget: list[int] | None = None) -> NE
 
 
 def _write_ne_feature(ne: NESFeature, *, format_version: int = 245) -> bytes:
+    if not isinstance(ne, NESFeature):
+        raise FormatError(f"Expected NESFeature, got {type(ne).__name__}.")
+    use_map = _req_int(ne.use_sample_map, "NESFeature.use_sample_map")
     w = BinaryWriter()
-    w.write_u8(ne.use_sample_map & 0xFF)
-    if ne.use_sample_map:
+    w.write_u8(use_map & 0xFF)
+    if use_map:
+        if not isinstance(ne.dpcm_map, (list, tuple)):
+            raise FormatError(f"Expected list for NESFeature.dpcm_map, got {type(ne.dpcm_map).__name__}.")
         expected = 180 if format_version >= 246 else 120
         if len(ne.dpcm_map) > expected:
             raise FormatError(
                 f"Furnace NE dpcm_map length {len(ne.dpcm_map)} exceeds {expected} entries for version {format_version}."
             )
         for idx in range(expected):
-            pitch, delta = ne.dpcm_map[idx] if idx < len(ne.dpcm_map) else (0, 0)
+            if idx < len(ne.dpcm_map):
+                pair = ne.dpcm_map[idx]
+                if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                    raise FormatError(f"Expected (pitch, delta) 2-tuple at dpcm_map[{idx}].")
+                pitch, delta = _req_int(pair[0], "dpcm_map.pitch"), _req_int(pair[1], "dpcm_map.delta")
+            else:
+                pitch, delta = 0, 0
             w.write_u8(pitch & 0xFF)
             w.write_u8(delta & 0xFF)
     return w.to_bytes()
@@ -1043,8 +1196,20 @@ def serialize_instrument_block(inst: FurnaceInstrument) -> tuple[bytes, bytes]:
     inst_type = validate_format_int(inst.type, min_value=0, max_value=0xFFFF, name="FurnaceInstrument.type")
     out_ver = max(fmt_ver, 127)
     if (
-        (inst.sample_map is not None and (inst.sample_map.flags & 1) and len(inst.sample_map.sample_map) > 120)
-        or (inst.nes_dpcm is not None and inst.nes_dpcm.use_sample_map and len(inst.nes_dpcm.dpcm_map) > 120)
+        (
+            isinstance(inst.sample_map, SampleMapFeature)
+            and isinstance(inst.sample_map.flags, int)
+            and not isinstance(inst.sample_map.flags, bool)
+            and (inst.sample_map.flags & 1)
+            and isinstance(inst.sample_map.sample_map, (list, tuple))
+            and len(inst.sample_map.sample_map) > 120
+        )
+        or (
+            isinstance(inst.nes_dpcm, NESFeature)
+            and inst.nes_dpcm.use_sample_map
+            and isinstance(inst.nes_dpcm.dpcm_map, (list, tuple))
+            and len(inst.nes_dpcm.dpcm_map) > 120
+        )
     ):
         out_ver = max(out_ver, 246)
 

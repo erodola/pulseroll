@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import array
 import copy as _copy
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
+from ... import _io
 from ..._validation import validate_bool, validate_float, validate_int, validate_optional_int
 from ...pcm import SampleBuffer, numpy_to_pcm
 from ...types import OrderMatrix, Subsong, Track
@@ -761,6 +763,10 @@ class BTMInstrument:
     # Drumkit fields (inst_type == BTM_INST_DRUMKIT)
     drumkit: list[BTMDrumkitEntry] = field(default_factory=list)
 
+    # Standalone .bti embedded synthesis properties and ADPCM samples
+    embedded_properties: BTMProperties | None = None
+    embedded_samples: list[BTMADPCMSample] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         self.index = validate_int(self.index, min_value=0, max_value=127, name="index")
         if not isinstance(self.name, str):
@@ -804,6 +810,54 @@ class BTMInstrument:
         for i, entry in enumerate(self.drumkit):
             if not isinstance(entry, BTMDrumkitEntry):
                 raise TypeError(f"Expected BTMDrumkitEntry at drumkit[{i}], got {type(entry).__name__}.")
+        if self.embedded_properties is not None and not isinstance(self.embedded_properties, BTMProperties):
+            raise TypeError(
+                f"Expected BTMProperties or None for embedded_properties, got {type(self.embedded_properties).__name__}."
+            )
+        if not isinstance(self.embedded_samples, list):
+            raise TypeError(f"Expected list for embedded_samples, got {type(self.embedded_samples).__name__}.")
+        for i, smp in enumerate(self.embedded_samples):
+            if not isinstance(smp, BTMADPCMSample):
+                raise TypeError(f"Expected BTMADPCMSample at embedded_samples[{i}], got {type(smp).__name__}.")
+
+    def to_bytes(self) -> bytes:
+        """Serialize this instrument to standalone BambooTracker ``.bti`` bytes."""
+        from .patch import serialize_bti
+
+        return serialize_bti(self)
+
+    def save(self, target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO) -> None:
+        """Write this instrument as a standalone ``.bti`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes())
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> BTMInstrument:
+        """Parse a :class:`BTMInstrument` from in-memory ``.bti`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_bti
+
+        return parse_bti(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> BTMInstrument:
+        """Load a :class:`BTMInstrument` from a standalone ``.bti`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_bti
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_bti(raw)
 
 
 @dataclass

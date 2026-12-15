@@ -6,6 +6,7 @@ mypy (reading ``pulseroll/py.typed``) and directly via ``python -I``.
 
 from __future__ import annotations
 
+import io
 from typing import TYPE_CHECKING, Any
 
 import pulseroll
@@ -71,6 +72,8 @@ from pulseroll import (
     GoatTableEntry,
     GoatTrackerSong,
     HVLSong,
+    IBKBank,
+    InstrumentProbeResult,
     LoopRules,
     OrderMatrix,
     PListEntry,
@@ -83,6 +86,7 @@ from pulseroll import (
     RADRiff,
     RADSong,
     RowView,
+    SBIInstrument,
     SampleBuffer,
     Song,
     SongDifference,
@@ -99,6 +103,12 @@ from pulseroll import (
     VT2SampleLine,
     VT2Song,
     Wavetable,
+    detect_instrument_format,
+    detect_instrument_format_from_bytes,
+    load_instrument,
+    load_instrument_from_bytes,
+    probe_instrument,
+    probe_instrument_bytes,
 )
 
 if TYPE_CHECKING:
@@ -212,6 +222,41 @@ def check_core_types() -> None:
     a2m.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
     assert_type(a2m.to_bytes(), bytes)
     assert_type(a2m.copy(), A2MSong)
+
+    # Standalone instrument & patch I/O (v1.1.0)
+    sbi = assert_type(SBIInstrument(name="Piano", fm_data=A2MFMOPLData()), SBIInstrument)
+    sbi_raw = assert_type(sbi.to_bytes(), bytes)
+    assert_type(SBIInstrument.from_bytes(sbi_raw, max_decompressed_bytes=65536), SBIInstrument)
+    assert_type(detect_instrument_format_from_bytes(sbi_raw, max_decompressed_bytes=65536), str | None)
+    assert_type(probe_instrument_bytes(sbi_raw, max_decompressed_bytes=65536), InstrumentProbeResult)
+    _loaded_patch = load_instrument_from_bytes(sbi_raw, max_decompressed_bytes=65536)
+    assert_type(detect_instrument_format(io.BytesIO(sbi_raw), max_decompressed_bytes=65536), str | None)
+    assert_type(probe_instrument(io.BytesIO(sbi_raw), max_decompressed_bytes=65536), InstrumentProbeResult)
+    _loaded_patch_s = load_instrument(io.BytesIO(sbi_raw), max_decompressed_bytes=65536)
+    assert_type(pulseroll.detect_format(io.BytesIO(raw), max_decompressed_bytes=65536), str | None)
+    assert_type(pulseroll.detect_format_from_bytes(raw, max_decompressed_bytes=65536), str | None)
+    assert_type(pulseroll.probe_file(io.BytesIO(raw), max_decompressed_bytes=65536), ProbeResult)
+    assert_type(pulseroll.probe_bytes(raw, max_decompressed_bytes=65536), ProbeResult)
+    assert_type(pulseroll.load_song(io.BytesIO(raw), max_decompressed_bytes=65536), Song)
+    assert_type(pulseroll.load_song_from_bytes(raw, max_decompressed_bytes=65536), Song)
+    assert_type(FurnaceSong.from_file(io.BytesIO(raw), max_decompressed_bytes=65536), FurnaceSong)
+    assert_type(FurnaceSong.from_bytes(raw, max_decompressed_bytes=65536), FurnaceSong)
+    bank = assert_type(IBKBank(), IBKBank)
+    assert_type(bank[0], SBIInstrument)
+    assert_type(IBKBank.from_bytes(bank.to_bytes(), max_decompressed_bytes=65536), IBKBank)
+    fur_inst = assert_type(FurnaceInstrument(name="Square"), FurnaceInstrument)
+    fur_slot = assert_type(fur.import_instrument(fur_inst), int)
+    assert_type(fur.export_instrument(fur_slot), FurnaceInstrument)
+    ftm_slot = assert_type(ftm.import_instrument(FTMInstrument(index=0, name="Pulse2")), int)
+    assert_type(ftm.export_instrument(ftm_slot), FTMInstrument)
+    assert_type(a2m.import_instrument(sbi), int)
+    assert_type(a2m.export_instrument(0), A2MInstrument)
+    assert_type(rad.import_instrument(sbi), int)
+    assert_type(rad.export_instrument(0), RADInstrument)
+    assert_type(dmf.export_instrument(0), DMFInstrument)
+    assert_type(gt.export_instrument(0), GoatInstrument)
+    assert_type(btm.export_instrument(0), BTMInstrument)
+    _ = (_loaded_patch, _loaded_patch_s)
 
     _ = (
         A2MFMRegEntry,

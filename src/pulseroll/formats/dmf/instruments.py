@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import array
 import functools
+import os
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
+from ... import _io
 from ..._validation import validate_bool, validate_int, validate_optional_int
 from ...pcm import SampleBuffer, Wavetable, as_pcm, numpy_to_pcm
 from .systems import dmf_rate_to_hz, dmf_scaled_sample_length, hz_to_dmf_rate
@@ -122,13 +124,68 @@ class DMFInstrument:
     wave_macro: DMFMacro = field(default_factory=DMFMacro)
     c64: DMFC64Params | None = None
     gb: DMFGBParams | None = None
+    dmp_system: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str):
             raise TypeError(f"Expected str for DMFInstrument.name, got {type(self.name).__name__}.")
         self.mode = validate_int(self.mode, min_value=0, max_value=1, name="mode")
+        if self.dmp_system is not None:
+            sys_val = validate_int(self.dmp_system, min_value=1, max_value=0xFF, name="dmp_system")
+            if sys_val not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 0x17):
+                from .patch import _EXTENDED_TO_DMP_SYSTEM
+
+                if sys_val in _EXTENDED_TO_DMP_SYSTEM:
+                    sys_val = _EXTENDED_TO_DMP_SYSTEM[sys_val]
+                else:
+                    raise ValueError(f"Unsupported dmp_system code 0x{sys_val:02X}.")
+            self.dmp_system = sys_val
         if self.mode == 1 and self.fm is None:
             self.fm = DMFFMParams()
+
+    def to_bytes(self, *, system: int | None = None) -> bytes:
+        """Serialize this instrument to standalone DefleMask v11 ``.dmp`` bytes."""
+        from .patch import serialize_dmp
+
+        return serialize_dmp(self, system=system)
+
+    def save(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        system: int | None = None,
+    ) -> None:
+        """Write this instrument as a standalone ``.dmp`` file to a path or writable stream."""
+        _io.write(target, self.to_bytes(system=system))
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> DMFInstrument:
+        """Parse a :class:`DMFInstrument` from in-memory ``.dmp`` bytes (including compressed containers)."""
+        from ...instruments import _unwrap_instrument_bytes
+        from .patch import parse_dmp
+
+        return parse_dmp(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+
+    @classmethod
+    def from_file(
+        cls,
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
+        *,
+        filename: str = "",
+        max_decompressed_bytes: int = 64 * 1024 * 1024,
+    ) -> DMFInstrument:
+        """Load a :class:`DMFInstrument` from a standalone ``.dmp`` path or stream (including compressed containers)."""
+        from ...instruments import _read_instrument_source_bytes
+        from .patch import parse_dmp
+
+        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        return parse_dmp(raw)
 
 
 @functools.lru_cache(maxsize=None)
