@@ -46,10 +46,16 @@ Core Data Model
 .. automodule:: pulseroll.song
    :members:
 
-Timing Engine
--------------
+Timing Engine & Analysis
+------------------------
 
 .. automodule:: pulseroll.timing
+   :members:
+
+.. automodule:: pulseroll.timeline
+   :members:
+
+.. automodule:: pulseroll.analysis
    :members:
 
 PCM & Wavetables

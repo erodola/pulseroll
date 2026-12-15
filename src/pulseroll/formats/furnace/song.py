@@ -9,15 +9,17 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import RawBlock
+from ...views import CellView
 from .blocks import (
     CANONICAL_FUR_VERSION,
     FurnaceSubsong,
     load_furnace_into,
     serialize_furnace,
 )
-from .chips import FurnaceChip
+from .chips import FurnaceChip, chip_name
 from .effects import FURNACE_GLOBAL_EFFECTS, decode_furnace_effect, extract_timing_events
 from .instruments import FurnaceInstrument, FurnaceSample, FurnaceWavetable
 
@@ -171,6 +173,44 @@ class FurnaceSong(Song):
         if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
             raise ValueError(f"Furnace effect code must be 2 hex digits or '..', got {fx.code!r}.")
         return fx
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx
+        offset = 0
+        for chip in self.chips:
+            if offset <= channel < offset + chip.channels:
+                return chip_name(chip.chip_id)
+            offset += chip.channels
+        return self.system or None
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        delay: int | None = None
+        cut: int | None = None
+        release: int | None = None
+        tone_porta = False
+        legato_set: bool | None = None
+        for fx in cell.effects:
+            if fx is None or fx.code == "..":
+                continue
+            code = fx.code.upper()
+            val = 0 if fx.param is None else fx.param
+            if code == "ED":
+                delay = val
+            elif code == "EC":
+                cut = val
+            elif code == "FC":
+                release = val
+            elif code == "EA":
+                legato_set = val != 0
+            elif code == "03":
+                tone_porta = val > 0
+        return _CellNoteControls(
+            note_delay=delay,
+            note_cut=cut,
+            note_release=release,
+            tone_portamento=tone_porta,
+            legato_set=legato_set,
+        )
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]

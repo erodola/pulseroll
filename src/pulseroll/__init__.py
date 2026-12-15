@@ -176,8 +176,17 @@ from .probe import (
     probe_bytes,
     probe_file,
 )
+from .analysis import (
+    DiscoveredSubsong,
+    LoopInfo,
+    UnreachableOrderSpan,
+    discover_subsongs,
+    find_unreachable_orders,
+    get_loop_info,
+)
 from .song import UNSET, Song
-from .timing import EventKind, LoopRules, PlayedRow, TimingEvent, TimingSetup, simulate
+from .timeline import NoteEndReason, NoteEvent
+from .timing import EventKind, LoopRules, PlayedRow, TerminationReason, TimingEvent, TimingSetup, simulate
 from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from .views import (
     CellView,
@@ -263,6 +272,7 @@ __all__ = [
     "DMF_SYSTEM_SMS",
     "DMF_SYSTEM_SMS_OPLL",
     "DMF_SYSTEM_YMU759",
+    "DiscoveredSubsong",
     "EXP_FDS",
     "EXP_MMC5",
     "EXP_N163",
@@ -307,9 +317,12 @@ __all__ = [
     "INST_VRC6",
     "INST_VRC7",
     "InstrumentProbeResult",
+    "LoopInfo",
     "LoopRules",
     "N163Feature",
     "NESFeature",
+    "NoteEndReason",
+    "NoteEvent",
     "OPLDrumsFeature",
     "OrderMatrix",
     "PListEntry",
@@ -333,11 +346,13 @@ __all__ = [
     "SongView",
     "Subsong",
     "SubsongView",
+    "TerminationReason",
     "TimingEvent",
     "TimingSetup",
     "Track",
     "TruncatedDataError",
     "UNSET",
+    "UnreachableOrderSpan",
     "UnsupportedFormatError",
     "VT2Ornament",
     "VT2Sample",
@@ -353,8 +368,11 @@ __all__ = [
     "detect_format_from_bytes",
     "detect_instrument_format",
     "detect_instrument_format_from_bytes",
+    "discover_subsongs",
     "encode_dpcm_1bit",
+    "find_unreachable_orders",
     "floats_to_pcm",
+    "get_loop_info",
     "load_instrument",
     "load_instrument_from_bytes",
     "load_song",
@@ -372,4 +390,4 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from ._validation import validate_bool, validate_float, validate_int
 
@@ -14,6 +14,7 @@ __all__ = [
     "EventKind",
     "LoopRules",
     "PlayedRow",
+    "TerminationReason",
     "TimingEvent",
     "TimingSetup",
     "simulate",
@@ -93,6 +94,27 @@ class PlayedRow(NamedTuple):
     jumped: bool
 
 
+#: Literal union of pass-1 playback termination causes reported in :class:`~pulseroll.LoopInfo`.
+TerminationReason = Literal["backward_jump", "order_wrap", "halt", "order_end", "empty"]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlaybackOutcome:
+    """Internal summary recorded at the end of pass 1 of playback simulation."""
+
+    loops: bool
+    intro_seconds: float
+    loop_seconds: float
+    total_seconds: float
+    loop_target: tuple[int, int] | None
+    termination_reason: TerminationReason
+    visited_rows: int
+    visited_orders: tuple[int, ...]
+    intro_ticks: int
+    loop_ticks: int
+    total_ticks: int
+
+
 def _validate_playback_options(*, include_cells: object, max_steps: object) -> tuple[bool, int]:
     """Validate common ``iter_playback_rows`` arguments ``(include_cells, max_steps)``."""
     return (
@@ -114,14 +136,43 @@ def _default_tick_seconds(tick_hz: float, virtual_tempo: tuple[int, int]) -> flo
     return (vden / vnum) / tick_hz
 
 
-def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[PlayedRow]:
-    """Yield :class:`PlayedRow` entries in playback order until halt or loop revisit.
+def _simulate_with_outcome(
+    setup: TimingSetup,
+    *,
+    max_loops: int = 1,
+    max_steps: int = 250_000,
+    outcome_out: list[_PlaybackOutcome] | None = None,
+) -> Iterator[tuple[PlayedRow, int]]:
+    """Yield ``(PlayedRow, loop_iteration)`` tuples and record pass-1 :class:`_PlaybackOutcome`.
 
-    :raises RuntimeError: If playback exceeds ``max_steps`` visited rows.
+    When ``max_loops == 1``, behavior matches :func:`simulate` identically. When
+    ``max_loops > 1`` and the subsong loops, simulation continues cleanly across
+    ``max_loops`` loop iterations carrying active speed/tempo/groove state.
     """
+    loops_limit = validate_int(max_loops, min_value=1, name="max_loops")
     step_limit = validate_int(max_steps, min_value=1, name="max_steps")
     n_orders = validate_int(setup.n_orders, min_value=0, name="n_orders")
+
+    def _emit_outcome(res: _PlaybackOutcome) -> None:
+        if outcome_out is not None and not outcome_out:
+            outcome_out.append(res)
+
     if n_orders == 0:
+        _emit_outcome(
+            _PlaybackOutcome(
+                loops=False,
+                intro_seconds=0.0,
+                loop_seconds=0.0,
+                total_seconds=0.0,
+                loop_target=None,
+                termination_reason="empty",
+                visited_rows=0,
+                visited_orders=(),
+                intro_ticks=0,
+                loop_ticks=0,
+                total_ticks=0,
+            )
+        )
         return
 
     tick_hz = validate_float(setup.tick_hz, min_value=0.001, name="tick_hz")
@@ -143,26 +194,53 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
     row = 0
     groove_step = 0
     elapsed = 0.0
+    total_ticks = 0
     visit_idx = 0
     jumped = False
     consecutive_empty = 0
     pending_halt = False
+    last_cycle_cause: Literal["order_wrap", "backward_jump"] = "backward_jump"
 
     loop_start: dict[int, int] = {}
-    loop_count: dict[int, int] = {}
-    visited: set[tuple[int, int, tuple[tuple[int, int], ...]]] = set()
+    loop_count: dict[tuple[int, int], int] = {}
+    visited_pass1: dict[tuple[int, int, tuple[tuple[int, int, int], ...]], tuple[float, int]] = {}
+    visited_orders: set[int] = set()
+    loop_iter = 0
+    loop_anchor: tuple[int, int, tuple[tuple[int, int, int], ...]] | None = None
+    visited_loop: set[tuple[int, int, tuple[tuple[int, int, int], ...]]] = set()
 
     tick_fn = setup.tick_duration or _default_tick_seconds
     row_fn = setup.row_duration
     rules = setup.loop_rules
 
+    def _finish_non_loop(reason: TerminationReason) -> None:
+        if loop_iter == 0:
+            eff_reason: TerminationReason = "empty" if visit_idx == 0 else reason
+            _emit_outcome(
+                _PlaybackOutcome(
+                    loops=False,
+                    intro_seconds=elapsed,
+                    loop_seconds=0.0,
+                    total_seconds=elapsed,
+                    loop_target=None,
+                    termination_reason=eff_reason,
+                    visited_rows=visit_idx,
+                    visited_orders=tuple(sorted(visited_orders)),
+                    intro_ticks=total_ticks,
+                    loop_ticks=0,
+                    total_ticks=total_ticks,
+                )
+            )
+
     while True:
         if order_idx >= n_orders or order_idx < 0:
             if rules.stop_at_order_end and order_idx >= n_orders:
+                _finish_non_loop("order_end")
                 return
             order_idx = restart_order
             row = 0
             jumped = True
+            last_cycle_cause = "order_wrap"
             if rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()
@@ -171,6 +249,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         if n_rows <= 0:
             consecutive_empty += 1
             if consecutive_empty >= n_orders:
+                _finish_non_loop("empty")
                 return
             order_idx += 1
             row = 0
@@ -179,11 +258,43 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         if row >= n_rows:
             row = 0
 
-        loops_key = tuple(sorted((ch, cnt) for ch, cnt in loop_count.items() if cnt > 0))
+        loops_key = tuple(sorted((ch, r, cnt) for (ch, r), cnt in loop_count.items() if cnt > 0))
         state_key = (order_idx, row, loops_key)
-        if state_key in visited:
-            return
-        visited.add(state_key)
+        if loop_iter == 0:
+            if state_key in visited_pass1:
+                intro_sec, intro_t = visited_pass1[state_key]
+                reason: TerminationReason = last_cycle_cause
+                _emit_outcome(
+                    _PlaybackOutcome(
+                        loops=True,
+                        intro_seconds=intro_sec,
+                        loop_seconds=elapsed - intro_sec,
+                        total_seconds=elapsed,
+                        loop_target=(order_idx, row),
+                        termination_reason=reason,
+                        visited_rows=visit_idx,
+                        visited_orders=tuple(sorted(visited_orders)),
+                        intro_ticks=intro_t,
+                        loop_ticks=total_ticks - intro_t,
+                        total_ticks=total_ticks,
+                    )
+                )
+                if loops_limit <= 1:
+                    return
+                loop_iter = 1
+                loop_anchor = state_key
+                visited_loop = {state_key}
+            else:
+                visited_pass1[state_key] = (elapsed, total_ticks)
+                visited_orders.add(order_idx)
+        else:
+            if state_key == loop_anchor or state_key in visited_loop:
+                loop_iter += 1
+                if loop_iter >= loops_limit:
+                    return
+                visited_loop = {state_key}
+            else:
+                visited_loop.add(state_key)
 
         _check_step_limit(visit_idx, step_limit)
 
@@ -243,15 +354,16 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             elif kind is EventKind.LOOP_END:
                 if ev.arg > 0 and loop_jump_row is None:
                     ch = ev.channel
-                    remaining = loop_count.get(ch, 0)
+                    lk = (ch, row)
+                    remaining = loop_count.get(lk, 0)
                     if remaining == 0:
-                        loop_count[ch] = ev.arg
+                        loop_count[lk] = ev.arg
                         loop_jump_row = loop_start.get(ch, 0)
                     elif remaining > 1:
-                        loop_count[ch] = remaining - 1
+                        loop_count[lk] = remaining - 1
                         loop_jump_row = loop_start.get(ch, 0)
                     else:
-                        loop_count.pop(ch, None)
+                        loop_count.pop(lk, None)
 
         base_speed = active_speeds[groove_step % len(active_speeds)]
         ticks = 0 if halt_before_ticks else (base_speed * (1 + row_delay) + fine_delay)
@@ -263,22 +375,27 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         start_sec = elapsed
         end_sec = elapsed + dur
         elapsed = end_sec
+        total_ticks += ticks
 
-        yield PlayedRow(
-            visit_idx=visit_idx,
-            order_idx=order_idx,
-            row=row,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            ticks=ticks,
-            tick_hz=tick_hz * (virtual_tempo[0] / virtual_tempo[1]),
-            jumped=jumped,
+        yield (
+            PlayedRow(
+                visit_idx=visit_idx,
+                order_idx=order_idx,
+                row=row,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                ticks=ticks,
+                tick_hz=tick_hz * (virtual_tempo[0] / virtual_tempo[1]),
+                jumped=jumped,
+            ),
+            loop_iter,
         )
         visit_idx += 1
         groove_step = (groove_step + 1) % len(active_speeds)
 
         if halt:
             if rules.halt_stops_immediately:
+                _finish_non_loop("halt")
                 return
             pending_halt = True
 
@@ -286,22 +403,26 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
         if loop_jump_row is not None:
             row = loop_jump_row
             jumped = True
+            last_cycle_cause = "backward_jump"
             continue
 
         if jump_target is not None or break_target is not None:
             if pending_halt:
+                _finish_non_loop("halt")
                 return
             next_order = jump_target if jump_target is not None else order_idx + 1
             next_row = break_target if break_target is not None else 0
             wrapped = False
             if next_order < 0 or next_order >= n_orders:
                 if rules.stop_at_order_end and next_order >= n_orders:
+                    _finish_non_loop("order_end")
                     return
                 if rules.jump_out_of_range_restarts:
                     next_order = restart_order
                     next_row = break_target if (jump_target is None and break_target is not None) else 0
                     wrapped = True
                 else:
+                    _finish_non_loop("order_end")
                     return
             if (next_order != order_idx or wrapped) and rules.reset_loops_on_order_change:
                 loop_start.clear()
@@ -309,6 +430,10 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             order_idx = next_order
             row = next_row
             jumped = True
+            if wrapped and jump_target is None:
+                last_cycle_cause = "order_wrap"
+            elif jump_target is not None:
+                last_cycle_cause = "backward_jump"
             continue
 
         if row + 1 < n_rows:
@@ -316,6 +441,7 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             jumped = False
         else:
             if pending_halt:
+                _finish_non_loop("halt")
                 return
             order_idx += 1
             row = 0
@@ -323,3 +449,12 @@ def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[Played
             if rules.reset_loops_on_order_change:
                 loop_start.clear()
                 loop_count.clear()
+
+
+def simulate(setup: TimingSetup, *, max_steps: int = 250_000) -> Iterator[PlayedRow]:
+    """Yield :class:`PlayedRow` entries in playback order until halt or loop revisit.
+
+    :raises RuntimeError: If playback exceeds ``max_steps`` visited rows.
+    """
+    for played, _loop_iter in _simulate_with_outcome(setup, max_loops=1, max_steps=max_steps):
+        yield played

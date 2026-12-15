@@ -8,8 +8,10 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_int
 from ...effects import Effect
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Subsong, Track
+from ...views import CellView
 from .codec import load_ahx_or_hvl, serialize_ahx, serialize_hvl
 from .effects import AHX_GLOBAL_EFFECTS, decode_ahx_effect, extract_ahx_timing_events
 from .instruments import AHXInstrument
@@ -122,6 +124,29 @@ class _AHXBaseSong(Song):
         )
         self.subsongs.append(new_sub)
         return len(self.subsongs) - 1
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx, channel
+        return "Paula"
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        delay: int | None = None
+        cut: int | None = None
+        tone_porta = False
+        for fx in cell.effects:
+            if fx is None:
+                continue
+            code = fx.code.upper()
+            if code in ("3", "5"):
+                tone_porta = True
+            elif code == "E" and fx.param is not None:
+                hi = (fx.param >> 4) & 0x0F
+                lo = fx.param & 0x0F
+                if hi == 0xC:
+                    cut = lo
+                elif hi == 0xD:
+                    delay = lo
+        return _CellNoteControls(note_delay=delay, note_cut=cut, tone_portamento=tone_porta)
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]

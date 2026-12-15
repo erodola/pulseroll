@@ -8,8 +8,10 @@ from typing import BinaryIO
 from ..._validation import validate_int
 from ...effects import Effect
 from ...song import Song
+from ...timeline import _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import OrderMatrix
+from ...views import CellView
 from .codec import load_btm_into, serialize_btm
 from .effects import BTM_GLOBAL_EFFECTS, _btm_tempo_tick_hz, decode_btm_effect, extract_btm_timing_events
 from .instruments import (
@@ -248,6 +250,34 @@ class BambooTrackerSong(Song):
         if code == "--" and fx.param is None:
             return None
         return Effect(code, fx.param)
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx, channel
+        return "YM2608"
+
+    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+        delay: int | None = None
+        cut: int | None = None
+        release: int | None = None
+        tone_porta = False
+        for fx in cell.effects:
+            if fx is None or fx.param is None:
+                continue
+            code = fx.code.upper()
+            if code == "0G":
+                delay = fx.param
+            elif code == "ES":
+                cut = fx.param
+            elif code == "0S":
+                release = fx.param
+            elif code == "03":
+                tone_porta = fx.param > 0
+        return _CellNoteControls(
+            note_delay=delay,
+            note_cut=cut,
+            note_release=release,
+            tone_portamento=tone_porta,
+        )
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         _, sub = self._resolve_subsong(subsong_idx)

@@ -16,7 +16,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **Per-channel order matrices** (`orders[order_idx, channel] -> track_idx`), with native per-entry transposes, repeats, and jump markers where supported.
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader, editor, view, and ASCII dump.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
-- **Frame/tick/groove playback timing** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, and pattern loops).
+- **Frame/tick/groove playback timing & analysis** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, pattern loops, full-simulation `iter_note_events()` timeline, `get_loop_info()`, `find_unreachable_orders()`, and `discover_subsongs()`).
 - **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through, standalone patch I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`), transparent compressed-container loading (`.gz`, `.bz2`, `.xz`, `.lzma`, single-module `.zip`), and 100% byte-for-byte save stability.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge), strict bounds/anti-DoS hardening, PEP 561 `py.typed` typing annotations, and a frozen `v1.x` SemVer API.
 
