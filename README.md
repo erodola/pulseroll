@@ -158,7 +158,7 @@ Run tests, linter, type checker, distribution checks, and documentation build:
 ```bash
 uv run --with pytest python -m pytest -q tests
 uvx ruff check src tests benchmarks
-uv run --with mypy==2.4.1 mypy src/pulseroll
+uv run --with mypy==2.4.1 mypy --strict src/pulseroll
 uv run --with mypy==2.4.1 mypy --strict tests/typing_smoke.py
 uv run --with build --with twine python -m build
 uv run --with twine python -m twine check --strict dist/*

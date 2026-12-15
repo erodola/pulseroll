@@ -580,12 +580,226 @@ def _parse_gt2(data: bytes) -> _ParsedGT2:
     raise err_3ch
 
 
+def _scan_gt2_variant(
+    data: bytes,
+    *,
+    n_channels: int,
+    progress_out: list[int] | None = None,
+) -> tuple[dict[str, object], int]:
+    """Validate GoatTracker 2 structure and collect probe metadata without allocating cells/tracks."""
+    n = len(data)
+    if n < 101:
+        raise TruncatedDataError(f"Truncated GoatTracker 2 header ({n} bytes; minimum 101).")
+    magic = data[:4]
+    if magic not in GT2_SUPPORTED_MAGICS:
+        raise FormatError(f"Unsupported GoatTracker magic {magic!r}.")
+
+    pos = 4
+    try:
+        title = data[4:36].rstrip(b"\x00").decode("latin-1")
+        author = data[36:68].rstrip(b"\x00").decode("latin-1")
+        copyright_text = data[68:100].rstrip(b"\x00").decode("latin-1")
+        pos = 100
+
+        n_subsongs = data[pos]
+        pos += 1
+        if not (1 <= n_subsongs <= MAX_GT_SONGS):
+            raise FormatError(f"Invalid GoatTracker 2 subsong count {n_subsongs} (expected 1..{MAX_GT_SONGS}).")
+
+        for sub_idx in range(n_subsongs):
+            for ch_idx in range(n_channels):
+                if pos >= n:
+                    raise TruncatedDataError("Truncated GoatTracker 2 order list length.")
+                length = data[pos]
+                pos += 1
+                if length < 1:
+                    raise FormatError(
+                        f"Invalid GoatTracker 2 order list length 0 at subsong {sub_idx}, channel {ch_idx}."
+                    )
+                if pos + length + 1 > n:
+                    raise TruncatedDataError("Truncated GoatTracker 2 order list body.")
+                end_marker = data[pos + length - 1]
+                if end_marker != _LOOP_SONG:
+                    raise FormatError(
+                        f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) missing 0xFF end marker "
+                        f"(got 0x{end_marker:02X})."
+                    )
+                body_end = pos + length - 1
+                for k in range(pos, body_end):
+                    b = data[k]
+                    if b >= MAX_GT_PATTERNS and not (_REPEAT_BASE <= b <= _REPEAT_END) and not (_TRANS_DOWN <= b <= _TRANS_MAX):
+                        raise FormatError(
+                            f"GoatTracker order list (subsong {sub_idx}, ch {ch_idx}) has invalid byte 0x{b:02X} at offset {k - pos}."
+                        )
+                pos += length + 1
+
+        if pos >= n:
+            raise TruncatedDataError("Truncated GoatTracker 2 instrument count.")
+        n_ins = data[pos]
+        pos += 1
+        if n_ins > MAX_GT_INSTRUMENTS:
+            raise FormatError(f"Invalid GoatTracker 2 instrument count {n_ins} (maximum {MAX_GT_INSTRUMENTS}).")
+
+        is_gts2 = magic == b"GTS2"
+        ins_bytes = n_ins * (9 + MAX_GT_INSTR_NAME_LEN)
+        if pos + ins_bytes > n:
+            raise TruncatedDataError("Truncated GoatTracker 2 instrument table.")
+
+        speed_table_gts2: list[GoatTableEntry] | None = [] if is_gts2 else None
+        if is_gts2:
+            assert speed_table_gts2 is not None
+            for i in range(n_ins):
+                vib_param = data[pos + i * 25 + 6]
+                _intern_speed_table_entry(speed_table_gts2, vib_param, "finevib")
+        pos += ins_bytes
+
+        n_tables = 3 if is_gts2 else 4
+        for _ in range(n_tables):
+            if pos >= n:
+                raise TruncatedDataError("Truncated GoatTracker 2 table length.")
+            tlen = data[pos]
+            pos += 1
+            if pos + 2 * tlen > n:
+                raise TruncatedDataError("Truncated GoatTracker 2 table data.")
+            pos += 2 * tlen
+
+        if pos >= n:
+            raise TruncatedDataError("Truncated GoatTracker 2 pattern count.")
+        n_pats = data[pos]
+        pos += 1
+        if not (1 <= n_pats <= MAX_GT_PATTERNS):
+            raise FormatError(f"Invalid GoatTracker 2 pattern count {n_pats} (expected 1..{MAX_GT_PATTERNS}).")
+
+        for pat_idx in range(n_pats):
+            if pos >= n:
+                raise TruncatedDataError(f"Truncated GoatTracker 2 pattern {pat_idx} length.")
+            plen = data[pos]
+            pos += 1
+            if not (2 <= plen <= MAX_GT_PATTERN_ROWS + 1):
+                raise FormatError(
+                    f"Invalid GoatTracker 2 pattern {pat_idx} stored length {plen} "
+                    f"(expected 2..{MAX_GT_PATTERN_ROWS + 1})."
+                )
+            byte_len = plen * 4
+            if pos + byte_len > n:
+                raise TruncatedDataError(f"Truncated GoatTracker 2 pattern {pat_idx} payload.")
+            n_rows = plen - 1
+            end_byte = data[pos + n_rows * 4]
+            if end_byte != _END_PATT:
+                raise FormatError(
+                    f"GoatTracker 2 pattern {pat_idx} missing 0xFF end sentinel at row {n_rows} (got 0x{end_byte:02X})."
+                )
+            p_end = pos + n_rows * 4
+            off = pos
+            while off < p_end:
+                note_b = data[off]
+                ins_b = data[off + 1]
+                cmd_b = data[off + 2]
+                if not (_FIRST_NOTE <= note_b <= _NOTE_KEYON):
+                    raise FormatError(f"Invalid GoatTracker 2 pattern note byte 0x{note_b:02X}.")
+                if ins_b > MAX_GT_INSTRUMENTS:
+                    raise FormatError(
+                        f"GoatTracker 2 pattern {pat_idx} row {(off - pos) // 4} instrument {ins_b} exceeds {MAX_GT_INSTRUMENTS}."
+                    )
+                if cmd_b > 0x0F:
+                    raise FormatError(
+                        f"GoatTracker 2 pattern {pat_idx} row {(off - pos) // 4} command 0x{cmd_b:02X} exceeds 0x0F."
+                    )
+                if is_gts2 and cmd_b in (_CMD_PORTAUP, _CMD_PORTADOWN, _CMD_TONEPORTA, _CMD_VIBRATO, _CMD_FUNKTEMPO):
+                    assert speed_table_gts2 is not None
+                    dat_b = data[off + 3]
+                    if cmd_b == _CMD_FUNKTEMPO:
+                        _intern_speed_table_entry(speed_table_gts2, dat_b, "funktempo")
+                    elif cmd_b == _CMD_VIBRATO:
+                        _intern_speed_table_entry(speed_table_gts2, dat_b, "finevib")
+                    else:
+                        _intern_speed_table_entry(speed_table_gts2, dat_b, "portamento")
+                off += 4
+            pos += byte_len
+
+        meta: dict[str, object] = {
+            "magic": magic.decode("ascii"),
+            "title": title,
+            "author": author,
+            "copyright": copyright_text,
+            "n_channels": n_channels,
+            "is_stereo": n_channels == 6,
+            "n_subsongs": n_subsongs,
+            "n_instruments": n_ins,
+            "n_patterns": n_pats,
+        }
+        return meta, n - pos
+    finally:
+        if progress_out is not None:
+            progress_out.append(pos)
+
+
+def _scan_gt2(data: bytes) -> dict[str, object]:
+    """Validate GoatTracker 2 (3ch or 6ch) and extract probe metadata without object allocations."""
+    if len(data) < 4:
+        raise TruncatedDataError("Truncated GoatTracker file (fewer than 4 bytes).")
+    magic = data[:4]
+    if magic == b"GTS!":
+        raise UnsupportedFormatError(
+            "GoatTracker 1.x ('GTS!') modules are not supported; supported versions are GoatTracker 2 ('GTS2'-'GTS5')."
+        )
+    if magic not in GT2_SUPPORTED_MAGICS:
+        raise FormatError(f"Not a GoatTracker 2 (.sng) module (magic {magic!r}).")
+
+    err_3ch: FormatError | None = None
+    prog_3ch: list[int] = []
+    err_3ch_trailing = False
+    gtultra_detected = False
+
+    try:
+        meta3, rem3 = _scan_gt2_variant(data, n_channels=3, progress_out=prog_3ch)
+        if rem3 == 0:
+            return meta3
+        if magic == b"GTS5" and data[len(data) - rem3] in _GTULTRA_CHUNK_IDS:
+            gtultra_detected = True
+        else:
+            err_3ch_trailing = True
+            err_3ch = FormatError(
+                f"Unexpected {rem3} trailing byte(s) in GoatTracker 2 module after pattern data."
+            )
+    except FormatError as exc:
+        err_3ch = exc
+
+    err_6ch: FormatError | None = None
+    prog_6ch: list[int] = []
+    if magic in (b"GTS3", b"GTS4", b"GTS5"):
+        try:
+            meta6, rem6 = _scan_gt2_variant(data, n_channels=6, progress_out=prog_6ch)
+            if rem6 == 0:
+                return meta6
+            if magic == b"GTS5" and data[len(data) - rem6] in _GTULTRA_CHUNK_IDS:
+                gtultra_detected = True
+            else:
+                err_6ch = FormatError(
+                    f"Unexpected {rem6} trailing byte(s) in 6-channel GoatTracker 2 module after pattern data."
+                )
+        except FormatError as exc:
+            err_6ch = exc
+
+    if gtultra_detected:
+        raise UnsupportedFormatError(
+            "GoatTracker Ultra (.sng) extended metadata chunks are not supported; "
+            "standard GoatTracker 2 ('GTS2'-'GTS5') files are supported."
+        )
+    assert err_3ch is not None
+    p3 = prog_3ch[0] if prog_3ch else 0
+    p6 = prog_6ch[0] if prog_6ch else 0
+    if err_6ch is not None and (p6 > p3 or (err_3ch_trailing and p6 >= p3)):
+        raise err_6ch
+    raise err_3ch
+
+
 def is_valid_goattracker(data: bytes) -> bool:
     """Stage 1 format detector for GoatTracker 2 (``.sng``) modules."""
     if len(data) < 101 or data[:4] not in GT2_SUPPORTED_MAGICS:
         return False
     try:
-        _parse_gt2(data)
+        _scan_gt2(data)
         return True
     except (FormatError, UnsupportedFormatError):
         return False
@@ -613,7 +827,7 @@ def probe_goattracker(path: str, data: bytes) -> ProbeResult:
             metadata={"magic": "GTS!"},
         )
     try:
-        parsed = _parse_gt2(data)
+        meta = _scan_gt2(data)
     except (UnsupportedFormatError, FormatError) as exc:
         return ProbeResult(
             path=path,
@@ -632,17 +846,7 @@ def probe_goattracker(path: str, data: bytes) -> ProbeResult:
         loader="GoatTrackerSong",
         warnings=(),
         errors=(),
-        metadata={
-            "magic": parsed.magic.decode("ascii"),
-            "title": parsed.title,
-            "author": parsed.author,
-            "copyright": parsed.copyright,
-            "n_channels": parsed.n_channels,
-            "is_stereo": parsed.n_channels == 6,
-            "n_subsongs": len(parsed.order_lists),
-            "n_instruments": len(parsed.instruments),
-            "n_patterns": len(parsed.patterns),
-        },
+        metadata=meta,
     )
 
 

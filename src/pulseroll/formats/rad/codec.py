@@ -563,12 +563,352 @@ def _parse_rad_raw(data: bytes) -> dict[str, object]:
     }
 
 
+def _scan_v2_pattern(
+    data: bytes,
+    pos: int,
+    *,
+    allow_chan_ge_9: bool,
+    single_cell_per_row: bool = False,
+    label: str,
+) -> tuple[int, bool]:
+    """Validate a RAD v2 pattern/riff byte-stream without allocating ``Cell`` or ``Effect`` objects."""
+    n = len(data)
+    if pos + 2 > n:
+        raise TruncatedDataError(f"Truncated {label} size header in RAD module.")
+    pat_size = data[pos] | (data[pos + 1] << 8)
+    pos += 2
+    if pat_size > n - pos:
+        raise TruncatedDataError(f"Truncated {label} payload ({pat_size} bytes) in RAD module.")
+    if pat_size == 0:
+        raise TruncatedDataError(f"Empty 0-byte {label} payload in RAD v2 module.")
+    pat_end = pos + pat_size
+
+    has_nonempty = False
+    seen_rows: set[int] | None = set() if single_cell_per_row else None
+    while True:
+        if pos >= pat_end:
+            raise TruncatedDataError(f"Truncated line header in RAD {label}.")
+        linedef = data[pos]
+        pos += 1
+        row = linedef & 0x7F
+        if row >= RAD_PATTERN_ROWS:
+            raise FormatError(f"Invalid row index {row} in RAD {label} (expected 0..63).")
+        if seen_rows is not None:
+            if row in seen_rows:
+                raise FormatError(f"Duplicate row {row} in single-cell RAD channel {label}.")
+            seen_rows.add(row)
+
+        while True:
+            if pos >= pat_end:
+                raise TruncatedDataError(f"Truncated channel header in RAD {label}.")
+            chandef = data[pos]
+            pos += 1
+            ch = chandef & 0x0F
+            if not allow_chan_ge_9 and ch >= RAD_N_CHANNELS:
+                raise FormatError(f"Invalid channel {ch} in RAD {label} (expected 0..8).")
+
+            cell_nonempty = False
+            if chandef & 0x40:
+                if pos >= pat_end:
+                    raise TruncatedDataError(f"Truncated note byte in RAD {label}.")
+                notenum = data[pos] & 0x0F
+                pos += 1
+                if notenum == 0 or notenum in (13, 14):
+                    raise FormatError(f"Invalid RAD v2 note number {notenum}.")
+                cell_nonempty = True
+            if chandef & 0x20:
+                if pos >= pat_end:
+                    raise TruncatedDataError(f"Truncated instrument byte in RAD {label}.")
+                inst_raw = data[pos]
+                pos += 1
+                if inst_raw == 0 or inst_raw > RAD_MAX_INSTRUMENTS:
+                    raise FormatError(f"Invalid instrument index {inst_raw} in RAD {label} (expected 1..127).")
+                cell_nonempty = True
+            if chandef & 0x10:
+                if pos + 2 > pat_end:
+                    raise TruncatedDataError(f"Truncated effect bytes in RAD {label}.")
+                fx_cmd = data[pos]
+                fx_param = data[pos + 1]
+                pos += 2
+                if fx_cmd > 31 or fx_param > 99:
+                    raise FormatError(f"Invalid effect ({fx_cmd}, {fx_param}) in RAD {label}.")
+                if fx_cmd != 0:
+                    rad_effect_code_from_int(fx_cmd)
+                    cell_nonempty = True
+            if cell_nonempty:
+                has_nonempty = True
+
+            if single_cell_per_row or (chandef & 0x80):
+                break
+        if linedef & 0x80:
+            break
+
+    if pos != pat_end:
+        raise FormatError(f"Extraneous trailing bytes in RAD {label} ({pat_end - pos} byte(s)).")
+    return pos, has_nonempty
+
+
+def _scan_v1_pattern(data: bytes, offset: int, *, min_offset: int, label: str) -> None:
+    """Validate a RAD v1 pattern byte-stream without allocating ``Cell`` or ``Effect`` objects."""
+    n = len(data)
+    if offset < min_offset:
+        raise FormatError(
+            f"RAD v1 {label} offset {offset} points before pattern data start ({min_offset})."
+        )
+    if offset >= n:
+        raise TruncatedDataError(f"RAD v1 {label} offset {offset} is past end of file ({n}).")
+    pos = offset
+    last_row = -1
+    while True:
+        if pos >= n:
+            raise TruncatedDataError(f"Truncated line header in RAD v1 {label}.")
+        linedef = data[pos]
+        pos += 1
+        row = linedef & 0x7F
+        if row >= RAD_PATTERN_ROWS:
+            raise FormatError(f"Invalid row index {row} in RAD v1 {label} (expected 0..63).")
+        if row <= last_row:
+            raise FormatError(f"Non-ascending or duplicate row {row} in RAD v1 {label} (previous={last_row}).")
+        last_row = row
+        seen_mask = 0
+        while True:
+            if pos + 3 > n:
+                raise TruncatedDataError(f"Truncated cell in RAD v1 {label}.")
+            chandef = data[pos]
+            b_note = data[pos + 1]
+            b_inst_fx = data[pos + 2]
+            pos += 3
+            ch = chandef & 0x0F
+            if ch >= RAD_N_CHANNELS:
+                raise FormatError(f"Invalid channel {ch} in RAD v1 {label} (expected 0..8).")
+            ch_bit = 1 << ch
+            if seen_mask & ch_bit:
+                raise FormatError(f"Duplicate channel {ch} on row {row} in RAD v1 {label}.")
+            seen_mask |= ch_bit
+            inst_num = (16 if (b_note & 0x80) else 0) | (b_inst_fx >> 4)
+            if inst_num > RAD_MAX_INSTRUMENTS_V1:
+                raise FormatError(f"Invalid RAD v1 instrument index {inst_num}.")
+            fx_cmd = b_inst_fx & 0x0F
+            if fx_cmd != 0:
+                if pos >= n:
+                    raise TruncatedDataError(f"Truncated effect parameter in RAD v1 {label}.")
+                pos += 1
+                rad_effect_code_from_int(fx_cmd)
+            if chandef & 0x80:
+                break
+        if linedef & 0x80:
+            break
+
+
+def _scan_rad_raw(data: bytes) -> dict[str, object]:
+    """Structurally validate a RAD v1.0/v2.1 module and extract probe metadata without object allocations."""
+    n = len(data)
+    if n < 16:
+        raise TruncatedDataError(f"Truncated RAD header ({n} bytes; minimum 18).")
+    if data[:16] != RAD_MAGIC:
+        raise FormatError("Missing 'RAD by REALiTY!!' magic header.")
+    if n < 17:
+        raise TruncatedDataError(f"Truncated RAD header ({n} bytes; minimum 18).")
+
+    ver_byte = data[16]
+    if ver_byte not in (RAD_VERSION_10, RAD_VERSION_21):
+        raise UnsupportedFormatError(
+            f"Unsupported RAD format version 0x{ver_byte:02X} (supported: 0x10 v1.0 and 0x21 v2.1)."
+        )
+    if n < 18:
+        raise TruncatedDataError(f"Truncated RAD header ({n} bytes; minimum 18).")
+    is_v2 = ver_byte == RAD_VERSION_21
+
+    pos = 17
+    flags = data[pos]
+    pos += 1
+    if is_v2 and (flags & 0x80):
+        raise FormatError(f"Invalid RAD v2 flags byte 0x{flags:02X} (bit 7 must be 0).")
+    if (not is_v2) and (flags & 0x20):
+        raise FormatError(f"Invalid RAD v1 flags byte 0x{flags:02X} (bit 5 must be 0).")
+
+    speed = flags & 0x1F
+    if speed < 1:
+        raise FormatError("Invalid RAD initial speed 0 (expected 1..31).")
+    slow_timer = bool(flags & 0x40)
+
+    bpm: int | None = None
+    if is_v2 and (flags & 0x20):
+        if pos + 2 > n:
+            raise TruncatedDataError("Truncated RAD v2 BPM field.")
+        bpm_val = data[pos] | (data[pos + 1] << 8)
+        pos += 2
+        if not (RAD_MIN_BPM <= bpm_val <= RAD_MAX_BPM):
+            raise FormatError(f"RAD BPM value {bpm_val} out of range {RAD_MIN_BPM}..{RAD_MAX_BPM}.")
+        bpm = bpm_val
+
+    if is_v2 or (flags & 0x80):
+        nul_pos = data.find(b"\x00", pos)
+        if nul_pos == -1:
+            raise TruncatedDataError("Unterminated RAD description string.")
+        desc_len = nul_pos - pos
+        if desc_len > _MAX_DESC_BYTES:
+            raise FormatError(f"RAD description ({desc_len} bytes) exceeds {_MAX_DESC_BYTES}-byte limit.")
+        pos = nul_pos + 1
+
+    n_instruments = 0
+    last_inst = 0
+    seen_insts: set[int] | None = None if is_v2 else set()
+    max_inst_num = RAD_MAX_INSTRUMENTS if is_v2 else RAD_MAX_INSTRUMENTS_V1
+    while True:
+        if pos >= n:
+            raise TruncatedDataError("Truncated RAD instrument table.")
+        inst_num = data[pos]
+        pos += 1
+        if inst_num == 0:
+            break
+        if is_v2:
+            if inst_num > max_inst_num or inst_num <= last_inst:
+                raise FormatError(
+                    f"Invalid or out-of-order RAD instrument number {inst_num} "
+                    f"(previous={last_inst}, max={max_inst_num})."
+                )
+            last_inst = inst_num
+            if pos >= n:
+                raise TruncatedDataError(f"Truncated RAD v2 instrument {inst_num} name length.")
+            name_len = data[pos]
+            pos += 1
+            if pos + name_len + 1 > n:
+                raise TruncatedDataError(f"Truncated RAD v2 instrument {inst_num} name/algorithm.")
+            pos += name_len
+            alg_byte = data[pos]
+            pos += 1
+            alg = alg_byte & 0x07
+            has_riff = bool(alg_byte & 0x80)
+            if alg == RAD_ALG_MIDI:
+                if pos + 6 > n:
+                    raise TruncatedDataError(f"Truncated RAD v2 MIDI instrument {inst_num}.")
+                if (data[pos + 1] >> 4) != 0:
+                    raise UnsupportedFormatError(
+                        f"Unsupported RAD MIDI instrument version {data[pos + 1] >> 4} in instrument {inst_num}."
+                    )
+                pos += 6
+            else:
+                if pos + 23 > n:
+                    raise TruncatedDataError(f"Truncated RAD v2 OPL instrument {inst_num}.")
+                vol = data[pos + 2]
+                if vol > 64:
+                    raise FormatError(f"Invalid RAD v2 instrument {inst_num} volume {vol} (expected 0..64).")
+                pos += 23
+            if has_riff:
+                pos, _ = _scan_v2_pattern(data, pos, allow_chan_ge_9=False, label=f"instrument {inst_num} riff")
+        else:
+            assert seen_insts is not None
+            if inst_num > max_inst_num or inst_num in seen_insts:
+                raise FormatError(
+                    f"Invalid or duplicate RAD v1 instrument number {inst_num} (max={max_inst_num})."
+                )
+            seen_insts.add(inst_num)
+            if pos + 11 > n:
+                raise TruncatedDataError(f"Truncated RAD v1 instrument {inst_num}.")
+            pos += 11
+        n_instruments += 1
+
+    if pos >= n:
+        raise TruncatedDataError("Truncated RAD order list size.")
+    order_size = data[pos]
+    pos += 1
+    if order_size > RAD_MAX_ORDERS:
+        raise FormatError(f"RAD order list size {order_size} out of range 0..{RAD_MAX_ORDERS}.")
+    if pos + order_size > n:
+        raise TruncatedDataError("Truncated RAD order list entries.")
+    max_pat = RAD_MAX_PATTERNS if is_v2 else RAD_MAX_PATTERNS_V1
+    for o_idx in range(order_size):
+        entry = data[pos + o_idx]
+        if entry & 0x80:
+            target = entry & 0x7F
+            if target >= order_size:
+                raise FormatError(
+                    f"RAD order jump marker at position {o_idx} targets out-of-range order {target} (len={order_size})."
+                )
+        elif entry >= max_pat:
+            raise FormatError(f"RAD order entry {entry} at position {o_idx} exceeds max pattern {max_pat - 1}.")
+    pos += order_size
+
+    n_patterns = 0
+    if is_v2:
+        seen_pats: set[int] = set()
+        while True:
+            if pos >= n:
+                raise TruncatedDataError("Truncated RAD v2 pattern table.")
+            pat_num = data[pos]
+            pos += 1
+            if pat_num == 0xFF:
+                break
+            if pat_num >= RAD_MAX_PATTERNS:
+                raise FormatError(f"Invalid RAD v2 pattern index {pat_num} (expected 0..99).")
+            if pat_num in seen_pats:
+                raise FormatError(f"Duplicate RAD v2 pattern index {pat_num}.")
+            seen_pats.add(pat_num)
+            pos, _ = _scan_v2_pattern(data, pos, allow_chan_ge_9=False, label=f"pattern {pat_num}")
+        n_patterns = len(seen_pats)
+    else:
+        if pos + 64 > n:
+            raise TruncatedDataError("Truncated RAD v1 32-entry pattern offset table.")
+        pat_data_start = pos + 64
+        validated_ptrs: set[int] = set()
+        for pat_num in range(RAD_MAX_PATTERNS_V1):
+            ptr = data[pos] | (data[pos + 1] << 8)
+            pos += 2
+            if ptr != 0:
+                if ptr not in validated_ptrs:
+                    _scan_v1_pattern(data, ptr, min_offset=pat_data_start, label=f"pattern {pat_num}")
+                    validated_ptrs.add(ptr)
+                n_patterns += 1
+
+    n_riffs = 0
+    if is_v2:
+        seen_riffs: set[int] = set()
+        while True:
+            if pos >= n:
+                raise TruncatedDataError("Truncated RAD v2 riff table.")
+            riff_id = data[pos]
+            pos += 1
+            if riff_id == 0xFF:
+                break
+            riff_track = (riff_id >> 4) & 0x0F
+            riff_chan = riff_id & 0x0F
+            if riff_track >= RAD_MAX_RIFF_TRACKS or riff_chan == 0 or riff_chan > RAD_N_CHANNELS:
+                raise FormatError(
+                    f"Invalid RAD v2 riff ID 0x{riff_id:02X} (track={riff_track}, chan={riff_chan})."
+                )
+            if riff_id in seen_riffs:
+                raise FormatError(f"Duplicate RAD v2 riff ID 0x{riff_id:02X}.")
+            seen_riffs.add(riff_id)
+            pos, has_cells = _scan_v2_pattern(
+                data,
+                pos,
+                allow_chan_ge_9=True,
+                single_cell_per_row=True,
+                label=f"riff 0x{riff_id:02X}",
+            )
+            if has_cells:
+                n_riffs += 1
+
+    return {
+        "version_str": "2.1" if is_v2 else "1.0",
+        "version_byte": ver_byte,
+        "speed": speed,
+        "slow_timer": slow_timer,
+        "bpm": bpm,
+        "n_instruments": n_instruments,
+        "n_orders": order_size,
+        "n_patterns": n_patterns,
+        "n_riffs": n_riffs,
+    }
+
+
 def is_valid_rad(data: bytes) -> bool:
     """Stage 1 format detector for Reality AdLib Tracker (``.rad`` v1.0 & v2.1) modules."""
     if len(data) < 18 or data[:16] != RAD_MAGIC or data[16] not in (RAD_VERSION_10, RAD_VERSION_21):
         return False
     try:
-        _parse_rad_raw(data)
+        _scan_rad_raw(data)
     except (FormatError, UnsupportedFormatError):
         return False
     return True
@@ -582,7 +922,7 @@ def is_damaged_rad(data: bytes) -> bool:
 def probe_rad(path: str, data: bytes) -> ProbeResult:
     """Lightweight structural probe for Reality AdLib Tracker (``.rad``) modules."""
     try:
-        parsed = _parse_rad_raw(data)
+        parsed = _scan_rad_raw(data)
     except UnsupportedFormatError as exc:
         ver_meta: dict[str, object] = {}
         if len(data) >= 17:
@@ -610,14 +950,6 @@ def probe_rad(path: str, data: bytes) -> ProbeResult:
     bpm = parsed["bpm"]
     slow = parsed["slow_timer"]
     hz = RAD_SLOW_TIMER_HZ if slow else (RAD_DEFAULT_HZ if bpm is None else (int(bpm) * 2.0 / 5.0))  # type: ignore[call-overload]
-    insts = parsed["instruments"]
-    order_pats = parsed["order_pats"]
-    patterns = parsed["patterns"]
-    riffs = parsed["riffs"]
-    assert isinstance(insts, list)
-    assert isinstance(order_pats, list)
-    assert isinstance(patterns, dict)
-    assert isinstance(riffs, dict)
 
     meta: dict[str, object] = {
         "version": parsed["version_str"],
@@ -627,10 +959,10 @@ def probe_rad(path: str, data: bytes) -> ProbeResult:
         "slow_timer": slow,
         "bpm": bpm,
         "tick_hz": hz,
-        "n_instruments": len(insts),
-        "n_orders": len(order_pats),
-        "n_patterns": len(patterns),
-        "n_riffs": len(riffs),
+        "n_instruments": parsed["n_instruments"],
+        "n_orders": parsed["n_orders"],
+        "n_patterns": parsed["n_patterns"],
+        "n_riffs": parsed["n_riffs"],
     }
     return ProbeResult(
         path=path,

@@ -71,5 +71,6 @@ def register() -> None:
             check_damaged=is_damaged_ftm,
             probe=probe_ftm,
             factory=FTMSong,
+            binary_prefixes=(b"FamiTracker Module", b"Dn-FamiTracker Module"),
         )
     )

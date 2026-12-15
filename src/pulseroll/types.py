@@ -230,6 +230,18 @@ class Track:
         assert self._sparse is not None
         return self._sparse.get(r, _EMPTY_CELL)
 
+    def _peek_fast(self, row: int) -> Cell | None:
+        """Internal zero-validation cell lookup returning ``None`` for empty or out-of-range rows."""
+        dense = self._cells
+        if dense is not None:
+            if 0 <= row < len(dense):
+                cell = dense[row]
+                if cell.note or cell.instrument is not None or cell.volume is not None or cell.effects:
+                    return cell
+            return None
+        sparse = self._sparse
+        return None if sparse is None else sparse.get(row)
+
     def get_cell(self, row: int) -> Cell:
         """Return the mutable :class:`Cell` at ``row``, allocating only that row if sparse."""
         r = self._validate_row(row)

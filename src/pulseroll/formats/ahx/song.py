@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
 from typing import BinaryIO
 
 from ..._validation import HEX_DIGITS_UPPER, validate_int
 from ...effects import Effect
 from ...song import Song
-from ...timeline import _CellNoteControls, _SimulatedStep
-from ...timing import LoopRules, TimingEvent, TimingSetup, _PlaybackOutcome, _simulate_with_outcome
-from ...types import Subsong, Track
-from ...views import CellView, PlaybackRowView
+from ...timeline import _CellNoteControls
+from ...timing import LoopRules, TimingEvent, TimingSetup
+from ...types import Cell, Subsong, Track
+from ...views import CellView
 from .codec import load_ahx_or_hvl, serialize_ahx, serialize_hvl
 from .effects import AHX_GLOBAL_EFFECTS, decode_ahx_effect, extract_ahx_timing_events
 from .instruments import AHXInstrument
@@ -130,7 +129,7 @@ class _AHXBaseSong(Song):
         del subsong_idx, channel
         return "Paula"
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
         tone_porta = False
@@ -158,6 +157,7 @@ class _AHXBaseSong(Song):
         sub = self.subsongs[subsong_idx]
         trkl = sub.n_rows
         pos_jump_hi_state = [0]
+        row_entry_hi = [0]
         last_order = [-1]
         last_row = [-1]
 
@@ -168,6 +168,7 @@ class _AHXBaseSong(Song):
                 pos_jump_hi_state[0] = 0
             last_order[0] = order_idx
             last_row[0] = row
+            row_entry_hi[0] = pos_jump_hi_state[0]
             fxs = self._collect_row_effects(sub, order_idx, row)
             if not fxs:
                 return []
@@ -179,11 +180,12 @@ class _AHXBaseSong(Song):
             )
 
         eff_start = sub.start_order if start_order_override is None else start_order_override
-        # Standard subsong 0 (or any subsong whose restart_order lies within its own range)
+        eff_restart = sub.restart_order if sub.restart_order < sub.n_orders else 0
+        # Standard subsong 0 (or any subsong whose effective restart_order lies within its own range)
         # wraps to ht_Restart (restart_order) at the end of the position list. Non-zero subsongs
-        # (or start_order overrides above restart_order) stop cleanly at n_orders instead of
+        # (or start_order overrides above eff_restart) stop cleanly at n_orders instead of
         # spilling into an earlier subsong.
-        stop_at_end = eff_start > 0 and sub.restart_order < eff_start
+        stop_at_end = eff_start > 0 and eff_restart < eff_start
         return TimingSetup(
             n_orders=sub.n_orders,
             n_rows_for_order=lambda _o: trkl,
@@ -191,51 +193,18 @@ class _AHXBaseSong(Song):
             tick_hz=50.0 * self.speed_multiplier,
             speeds=(6,),
             start_order=eff_start,
-            restart_order=sub.restart_order,
+            restart_order=eff_restart,
             loop_rules=LoopRules(
                 reset_loops_on_order_change=True,
                 jump_out_of_range_restarts=not stop_at_end,
                 halt_stops_immediately=True,
                 stop_at_order_end=stop_at_end,
             ),
-            state_key=lambda: pos_jump_hi_state[0],
+            state_key=lambda: (row_entry_hi[0], pos_jump_hi_state[0]),
         )
 
-    def _simulate_playback_rows(
-        self,
-        subsong_idx: int,
-        *,
-        start_order: int | None = None,
-        max_loops: int = 1,
-        max_steps: int = 250_000,
-        include_cells: bool = False,
-        outcome_out: list[_PlaybackOutcome] | None = None,
-        steady_state_loops: bool = False,
-    ) -> Iterator[_SimulatedStep]:
-        sub = self.subsongs[subsong_idx]
-        setup = self._timing_setup(subsong_idx, start_order_override=start_order)
-        for played, loop_iter in _simulate_with_outcome(
-            setup,
-            max_loops=max_loops,
-            max_steps=max_steps,
-            outcome_out=outcome_out,
-            steady_state_loops=steady_state_loops,
-        ):
-            cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if include_cells else ()
-            yield _SimulatedStep(
-                row_view=PlaybackRowView(
-                    visit_idx=played.visit_idx,
-                    subsong_idx=subsong_idx,
-                    order_idx=played.order_idx,
-                    row=played.row,
-                    start_sec=played.start_sec,
-                    end_sec=played.end_sec,
-                    ticks=played.ticks,
-                    tick_hz=played.tick_hz,
-                    cells=cells,
-                ),
-                loop_iteration=loop_iter,
-            )
+    def _timing_setup_with_start(self, subsong_idx: int, start_order: int | None) -> TimingSetup:
+        return self._timing_setup(subsong_idx, start_order_override=start_order)
 
 
 class AHXSong(_AHXBaseSong):

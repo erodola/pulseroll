@@ -36,6 +36,7 @@ def register() -> None:
             check_damaged=is_damaged_ahx,
             probe=probe_ahx,
             factory=AHXSong,
+            binary_prefixes=(b"THX",),
         )
     )
     _register_format(
@@ -47,5 +48,6 @@ def register() -> None:
             check_damaged=is_damaged_hvl,
             probe=probe_hvl,
             factory=HVLSong,
+            binary_prefixes=(b"HVL",),
         )
     )

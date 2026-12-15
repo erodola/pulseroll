@@ -62,6 +62,7 @@ from pulseroll import (  # noqa: E402
     Track,
     VT2Song,
     detect_format,
+    get_loop_info,
     load_song_from_bytes,
     probe_file,
 )
@@ -95,6 +96,8 @@ ALL_OPS: tuple[str, ...] = (
     "decode_effect",
     "to_ascii",
     "duration",
+    "get_loop_info",
+    "iter_note_events",
     "bulk_edit",
 )
 
@@ -436,6 +439,23 @@ def _run_format_ops(
     def _op_duration() -> str:
         return _sha12_text(f"{base_song.get_duration():.6f}")
 
+    def _op_get_loop_info() -> str:
+        li = get_loop_info(base_song)
+        return _sha12_text(
+            f"{li.loops}:{li.intro_seconds:.6f}:{li.loop_seconds:.6f}:{li.total_seconds:.6f}:{li.termination_reason}"
+        )
+
+    def _op_iter_note_events() -> str:
+        count = 0
+        dur_acc = 0.0
+        midi_acc = 0
+        for ev in base_song.iter_note_events(max_loops=1):
+            count += 1
+            dur_acc += ev.duration_seconds
+            if ev.midi_note is not None:
+                midi_acc += ev.midi_note
+        return _sha12_text(f"{count}:{dur_acc:.6f}:{midi_acc}")
+
     def _op_bulk_edit() -> str:
         s: Song = base_song.copy()
         n_rows = min(32, s.subsong.n_rows)
@@ -465,6 +485,8 @@ def _run_format_ops(
         "decode_effect": _op_decode_effect,
         "to_ascii": _op_to_ascii,
         "duration": _op_duration,
+        "get_loop_info": _op_get_loop_info,
+        "iter_note_events": _op_iter_note_events,
         "bulk_edit": _op_bulk_edit,
     }
 

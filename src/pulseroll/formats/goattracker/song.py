@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import struct
 from collections.abc import Iterator
 from typing import BinaryIO
 
@@ -10,8 +11,8 @@ from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
 from ...timeline import _CellNoteControls, _SimulatedStep
-from ...timing import TimingSetup, _check_step_limit, _PlaybackOutcome, _validate_playback_options
-from ...types import Cell, Subsong, Track
+from ...timing import TimingSetup, _check_step_limit, _LoopTracker
+from ...types import _EMPTY_CELL, Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView, SongDifference
 from .codec import build_subsong_orders, load_goattracker_into, serialize_goattracker
 from .effects import decode_goattracker_effect
@@ -433,24 +434,15 @@ class GoatTrackerSong(Song):
         return DEFAULT_GT_TEMPO * self._speed_multiplier - 1
 
     def _timing_setup(self, subsong: int) -> TimingSetup:
-        # Provided for base-class completeness; GoatTrackerSong overrides iter_playback_rows()
-        # with the full per-channel GoatTracker 2 frame/tick sequencer.
-        _, sub = self._resolve_subsong(subsong)
-        return TimingSetup(
-            n_orders=sub.n_orders,
-            n_rows_for_order=lambda o: sub.n_rows,
-            row_events=lambda o, r: [],
-            tick_hz=sub.tick_hz,
-            speeds=(self._initial_tempo_register() + 1,),
-            start_order=sub.start_order,
-            restart_order=sub.restart_order,
+        raise NotImplementedError(
+            "GoatTrackerSong overrides _simulate_playback_rows() directly for its asynchronous per-channel sequencer."
         )
 
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "SID"
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         tone_porta = any(
             fx is not None and fx.code.upper() == "3"
             for fx in cell.effects
@@ -465,8 +457,10 @@ class GoatTrackerSong(Song):
         max_loops: int = 1,
         max_steps: int = 250_000,
         include_cells: bool = False,
-        outcome_out: list[_PlaybackOutcome] | None = None,
+        include_raw_cells: bool = False,
         steady_state_loops: bool = False,
+        tracker: _LoopTracker | None = None,
+        yield_steps: bool = True,
     ) -> Iterator[_SimulatedStep]:
         sub = self.subsongs[subsong_idx]
         ch_orders = self.order_lists[subsong_idx]
@@ -475,32 +469,17 @@ class GoatTrackerSong(Song):
         tick_hz = sub.tick_hz
         init_tempo = self._initial_tempo_register()
         funktable = [9 * self._speed_multiplier - 1, 6 * self._speed_multiplier - 1]
-
-        def _emit_outcome(res: _PlaybackOutcome) -> None:
-            if outcome_out is not None and not outcome_out:
-                outcome_out.append(res)
+        trk = tracker if tracker is not None else _LoopTracker(max_loops=max_loops)
+        trk.max_loops = max_loops
 
         active = [bool(ol.steps) for ol in ch_orders]
         if not any(active):
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=0.0,
-                    loop_seconds=0.0,
-                    total_seconds=0.0,
-                    loop_target=None,
-                    termination_reason="empty",
-                    visited_rows=0,
-                    visited_orders=(),
-                    intro_ticks=0,
-                    loop_ticks=0,
-                    total_ticks=0,
-                )
-            )
+            trk.record_empty()
             return
 
         # Per-channel playback state (including sticky GoatTracker order-list transposes)
         raw_start = max(0, sub.start_order if start_order is None else start_order)
+        is_explicit_override = start_order is not None and start_order != sub.start_order
         has_exact_start_ch = any(active[c] and raw_start < len(ch_orders[c].steps) for c in range(n_ch))
         step_idx: list[int] = [0] * n_ch
         rep_rem: list[int] = [0] * n_ch
@@ -514,10 +493,11 @@ class GoatTrackerSong(Song):
                 init_s = raw_start
             else:
                 # Shorter channel past raw_start: halting channels already finished; under an
-                # explicit start_order override where another channel owns raw_start, leave
-                # shorter channels inactive so they do not replay step 0 or pollute visited_orders.
+                # explicit start_order override (differing from sub.start_order) where another
+                # channel owns raw_start, leave shorter channels inactive so they do not replay
+                # step 0 or pollute visited_orders.
                 is_looping = 0 <= ol.loop_step < n_steps
-                if (not is_looping) or (start_order is not None and has_exact_start_ch):
+                if (not is_looping) or (is_explicit_override and has_exact_start_ch):
                     active[ch] = False
                     continue
                 loop_len = n_steps - ol.loop_step
@@ -531,21 +511,7 @@ class GoatTrackerSong(Song):
             active_tr[ch] = tr_val
 
         if not any(active):
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=0.0,
-                    loop_seconds=0.0,
-                    total_seconds=0.0,
-                    loop_target=None,
-                    termination_reason="empty",
-                    visited_rows=0,
-                    visited_orders=(),
-                    intro_ticks=0,
-                    loop_ticks=0,
-                    total_ticks=0,
-                )
-            )
+            trk.record_empty()
             return
 
         row_pos = [0] * n_ch
@@ -553,127 +519,127 @@ class GoatTrackerSong(Song):
         tick_rem = [0] * n_ch
         halt_end_tick = [0] * n_ch
         pass1_done_at: list[int | None] = [None if active[c] else 0 for c in range(n_ch)]
-        looping_chs = [
+        looping_chs = {
             ch for ch in range(n_ch) if active[ch] and 0 <= ch_orders[ch].loop_step < len(ch_orders[ch].steps)
-        ]
+        }
         primary_ch = next(
             (ch for ch in range(n_ch) if active[ch] and raw_start < len(ch_orders[ch].steps)),
             next(ch for ch in range(n_ch) if active[ch]),
         )
-        visited_orders: set[int] = set()
-        visited_pass1: dict[tuple[object, ...], int] = {}
-        visited_loop: set[tuple[object, ...]] = set()
-        loop_anchor: tuple[object, ...] | None = None
-        loop_iter = 0
-        pass1_recorded = False
         tick = 0
         visit_idx = 0
+
+        # Compact binary state_key encoder (~115 bytes vs 855 bytes of nested tuples on 6ch)
+        pack_key = struct.Struct("<" + "BHHBbHI" * n_ch + "HH").pack
+        key_args = [0] * (n_ch * 7 + 2)
+        speed_table = self.speed_table
+        n_speed_table = len(speed_table)
+        ch_range = range(n_ch)
 
         while True:
             if not steady_state_loops and all(done is not None for done in pass1_done_at):
                 target_end_1 = max(done for done in pass1_done_at if done is not None)
                 if tick >= target_end_1:
                     break
-            due = [ch for ch in range(n_ch) if active[ch] and tick_rem[ch] == 0]
+            due = [ch for ch in ch_range if active[ch] and tick_rem[ch] == 0]
             if not due:
                 break
 
             _check_step_limit(visit_idx, max_steps)
 
             # Capture current coordinates, sticky transposes & cells BEFORE advancing
-            snap_step = [step_idx[ch] for ch in range(n_ch)]
-            snap_row = [row_pos[ch] for ch in range(n_ch)]
+            snap_step = step_idx[:]
+            snap_row = row_pos[:]
             snap_tr = tuple(active_tr)
             snap_pat: list[int] = [
                 ch_orders[ch].steps[snap_step[ch]].pattern if (active[ch] and ch_orders[ch].steps) else 0
-                for ch in range(n_ch)
+                for ch in ch_range
             ]
 
             due_cells: dict[int, Cell] = {}
+            due_tracks: dict[int, Track | None] = {}
             for ch in due:
                 tr = pool.get(snap_pat[ch])
-                cell = tr.peek_cell(snap_row[ch]) if (tr is not None and snap_row[ch] < tr.n_rows) else Cell()
-                due_cells[ch] = cell
+                due_tracks[ch] = tr
+                cell = None if tr is None else tr._peek_fast(snap_row[ch])
+                due_cells[ch] = _EMPTY_CELL if cell is None else cell
 
             # Phase 1: Execute all due channels' Tick-0 timing commands (Exx, Fxx) before cycle check & tick reload
             for ch in due:
-                cell = due_cells[ch]
-                for fx in cell.effects:
+                fxs = due_cells[ch].effects
+                if not fxs:
+                    continue
+                for fx in fxs:
                     if fx is None or fx.param is None:
                         continue
-                    code = fx.code.upper()
+                    code = fx.code
                     dat = fx.param
-                    if code == "E":
-                        if 1 <= dat <= len(self.speed_table):
-                            entry = self.speed_table[dat - 1]
+                    if code in ("E", "e"):
+                        if 1 <= dat <= n_speed_table:
+                            entry = speed_table[dat - 1]
                             funktable[0] = max(0, entry.left - 1)
                             funktable[1] = max(0, entry.right - 1)
-                        for c2 in range(n_ch):
+                        for c2 in ch_range:
                             tempo[c2] = 0
-                    elif code == "F":
+                    elif code in ("F", "f"):
                         nt = dat & 0x7F
                         if nt >= 3:
                             nt -= 1
                         if dat >= 0x80:
                             tempo[ch] = nt
                         else:
-                            for c2 in range(n_ch):
+                            for c2 in ch_range:
                                 tempo[c2] = nt
 
             # Exact multi-channel state-machine cycle detection (when steady_state_loops=True).
             if steady_state_loops:
-                ch_state = tuple(
-                    (True, snap_step[c], snap_row[c], rep_rem[c], snap_tr[c], tempo[c], tick_rem[c])
-                    if active[c]
-                    else (False, max(0, halt_end_tick[c] - tick))
-                    for c in range(n_ch)
+                base = 0
+                for c in ch_range:
+                    if active[c]:
+                        key_args[base] = 1
+                        key_args[base + 1] = snap_step[c]
+                        key_args[base + 2] = snap_row[c]
+                        key_args[base + 3] = rep_rem[c]
+                        key_args[base + 4] = snap_tr[c]
+                        key_args[base + 5] = tempo[c]
+                        key_args[base + 6] = tick_rem[c]
+                    else:
+                        rem_h = halt_end_tick[c] - tick
+                        key_args[base] = 0
+                        key_args[base + 1] = 0
+                        key_args[base + 2] = 0
+                        key_args[base + 3] = 0
+                        key_args[base + 4] = 0
+                        key_args[base + 5] = 0
+                        key_args[base + 6] = rem_h if rem_h > 0 else 0
+                    base += 7
+                key_args[base] = funktable[0]
+                key_args[base + 1] = funktable[1]
+                state_key = pack_key(*key_args)
+
+                ref_loop_ch = (
+                    primary_ch
+                    if (primary_ch in due and primary_ch in looping_chs)
+                    else next((c for c in due if c in looping_chs), due[0])
                 )
-                state_key: tuple[object, ...] = (ch_state, funktable[0], funktable[1])
-                if loop_iter == 0:
-                    if state_key in visited_pass1:
-                        intro_t = visited_pass1[state_key]
-                        loop_t = max(0, tick - intro_t)
-                        ref_loop_ch = (
-                            primary_ch
-                            if (primary_ch in due and primary_ch in looping_chs)
-                            else next((c for c in due if c in looping_chs), due[0])
-                        )
-                        pass1_recorded = True
-                        _emit_outcome(
-                            _PlaybackOutcome(
-                                loops=True,
-                                intro_seconds=intro_t / tick_hz,
-                                loop_seconds=loop_t / tick_hz,
-                                total_seconds=tick / tick_hz,
-                                loop_target=(snap_step[ref_loop_ch], snap_row[ref_loop_ch]),
-                                termination_reason="order_wrap",
-                                visited_rows=visit_idx,
-                                visited_orders=tuple(sorted(visited_orders)),
-                                intro_ticks=intro_t,
-                                loop_ticks=loop_t,
-                                total_ticks=tick,
-                            )
-                        )
-                        if max_loops <= 1:
-                            break
-                        loop_iter = 1
-                        loop_anchor = state_key
-                        visited_loop = {state_key}
-                    else:
-                        visited_pass1[state_key] = tick
-                        for ch in due:
-                            visited_orders.add(snap_step[ch])
-                else:
-                    if state_key == loop_anchor or state_key in visited_loop:
-                        loop_iter += 1
-                        if loop_iter >= max_loops:
-                            break
-                        visited_loop = {state_key}
-                    else:
-                        visited_loop.add(state_key)
+                ref_step_ch = primary_ch if primary_ch in due_cells else due[0]
+                if not trk.check_state(
+                    state_key,
+                    elapsed=tick / tick_hz,
+                    total_ticks=tick,
+                    visit_idx=visit_idx,
+                    loop_target=(snap_step[ref_loop_ch], snap_row[ref_loop_ch]),
+                    reason="order_wrap",
+                    orders_for_visited=(snap_step[ch] for ch in due),
+                    first_order_candidate=snap_step[ref_step_ch],
+                ):
+                    break
             else:
+                if trk.first_order is None:
+                    ref_step_ch = primary_ch if primary_ch in due_cells else due[0]
+                    trk.first_order = snap_step[ref_step_ch]
                 for ch in due:
-                    visited_orders.add(snap_step[ch])
+                    trk.visited_orders.add(snap_step[ch])
 
             # Phase 2: Reload tick counters and advance row/order/transpose state for all due channels
             for ch in due:
@@ -684,7 +650,7 @@ class GoatTrackerSong(Song):
                     tempo[ch] ^= 1
                 tick_rem[ch] = r_ticks
 
-                tr = pool.get(snap_pat[ch])
+                tr = due_tracks[ch]
                 pat_rows = tr.n_rows if tr is not None else sub.n_rows
                 row_pos[ch] += 1
                 if row_pos[ch] >= pat_rows:
@@ -730,7 +696,7 @@ class GoatTrackerSong(Song):
                                 active_tr[ch] = nxt_step.transpose
 
             # Determine next wake delta: active channels wake at tick_rem; if all halted, span remaining final ticks
-            active_rems = [tick_rem[ch] for ch in range(n_ch) if active[ch]]
+            active_rems = [tick_rem[ch] for ch in ch_range if active[ch]]
             if active_rems:
                 dt = min(active_rems)
             else:
@@ -743,100 +709,73 @@ class GoatTrackerSong(Song):
             if dt <= 0:
                 break
 
-            start_sec = tick / tick_hz
-            end_sec = (tick + dt) / tick_hz
+            if yield_steps:
+                start_sec = tick / tick_hz
+                end_sec = (tick + dt) / tick_hz
 
-            cells_tuple: tuple[CellView, ...] = ()
-            if include_cells:
-                cv_list: list[CellView] = []
-                for ch in range(n_ch):
-                    if ch in due_cells:
-                        c = due_cells[ch]
-                        cv_list.append(
-                            CellView(
-                                snap_step[ch],
-                                snap_row[ch],
-                                ch,
-                                snap_pat[ch],
-                                c.note,
-                                c.instrument,
-                                c.volume,
-                                c.effects,
+                cells_tuple: tuple[CellView, ...] = ()
+                if include_cells:
+                    cv_list: list[CellView] = []
+                    for ch in ch_range:
+                        if ch in due_cells:
+                            dc = due_cells[ch]
+                            cv_list.append(
+                                CellView(
+                                    snap_step[ch],
+                                    snap_row[ch],
+                                    ch,
+                                    snap_pat[ch],
+                                    dc.note,
+                                    dc.instrument,
+                                    dc.volume,
+                                    dc.effects,
+                                )
                             )
-                        )
-                    else:
-                        cv_list.append(CellView(snap_step[ch], snap_row[ch], ch, snap_pat[ch], "", None, None, ()))
-                cells_tuple = tuple(cv_list)
+                        else:
+                            cv_list.append(CellView(snap_step[ch], snap_row[ch], ch, snap_pat[ch], "", None, None, ()))
+                    cells_tuple = tuple(cv_list)
 
-            ref_ch = primary_ch if primary_ch in due_cells else due[0]
-            yield _SimulatedStep(
-                row_view=PlaybackRowView(
-                    visit_idx=visit_idx,
-                    subsong_idx=subsong_idx,
-                    order_idx=snap_step[ref_ch],
-                    row=snap_row[ref_ch],
-                    start_sec=start_sec,
-                    end_sec=end_sec,
-                    ticks=dt,
-                    tick_hz=tick_hz,
-                    cells=cells_tuple,
-                ),
-                loop_iteration=loop_iter,
-                transposes=snap_tr,
-            )
+                raw_cells: tuple[tuple[int, int, int, Cell], ...] | None = None
+                if include_raw_cells:
+                    raw_cells = tuple(
+                        (ch, snap_step[ch], snap_row[ch], dc)
+                        for ch, dc in due_cells.items()
+                        if dc is not _EMPTY_CELL
+                    )
+
+                ref_ch = primary_ch if primary_ch in due_cells else due[0]
+                yield _SimulatedStep(
+                    row_view=PlaybackRowView(
+                        visit_idx=visit_idx,
+                        subsong_idx=subsong_idx,
+                        order_idx=snap_step[ref_ch],
+                        row=snap_row[ref_ch],
+                        start_sec=start_sec,
+                        end_sec=end_sec,
+                        ticks=dt,
+                        tick_hz=tick_hz,
+                        cells=cells_tuple,
+                    ),
+                    loop_iteration=trk.loop_iter,
+                    transposes=snap_tr,
+                    raw_cells=raw_cells,
+                    step_orders=tuple(snap_step[ch] for ch in due),
+                )
             visit_idx += 1
 
             tick += dt
-            for ch in range(n_ch):
+            for ch in ch_range:
                 if active[ch]:
                     tick_rem[ch] -= dt
 
-        if not pass1_recorded:
+        if trk.outcome is None:
             final_t = max(tick, max(halt_end_tick, default=0))
-            final_sec = final_t / tick_hz
-            _emit_outcome(
-                _PlaybackOutcome(
-                    loops=False,
-                    intro_seconds=final_sec,
-                    loop_seconds=0.0,
-                    total_seconds=final_sec,
-                    loop_target=None,
-                    termination_reason="empty" if visit_idx == 0 else "order_end",
-                    visited_rows=visit_idx,
-                    visited_orders=tuple(sorted(visited_orders)),
-                    intro_ticks=final_t,
-                    loop_ticks=0,
-                    total_ticks=final_t,
-                )
+            trk.finish_non_loop(
+                "order_end",
+                elapsed=final_t / tick_hz,
+                total_ticks=final_t,
+                visit_idx=visit_idx,
             )
-
-    def iter_playback_rows(
-        self,
-        *,
-        subsong: int | None = None,
-        include_cells: bool = False,
-        max_steps: int = 250_000,
-        start_order: int | None = None,
-    ) -> Iterator[PlaybackRowView]:
-        """Simulate GoatTracker 2's per-channel frame/tick sequencer for ``subsong``.
-
-        Faithfully models independent per-channel order lists, pattern repeats
-        (``0xD0..0xDF``), variable pattern lengths, global tempo (``F00..F7F``),
-        per-channel tempo (``F80..FFF``), and speed-table funktempo (``Exx``)
-        using GoatTracker 2's two-phase tick-0 command execution and counter
-        reload rules. Pass ``start_order`` to override ``subsong.start_order``.
-        """
-        idx, sub = self._resolve_subsong(subsong)
-        want_cells, limit = _validate_playback_options(include_cells=include_cells, max_steps=max_steps)
-        start_ord = self._validate_start_order(sub, start_order)
-        for step in self._simulate_playback_rows(
-            idx,
-            start_order=start_ord,
-            max_loops=1,
-            max_steps=limit,
-            include_cells=want_cells,
-        ):
-            yield step.row_view
 
     def export_instrument(self, index: int) -> GoatInstrument:
         """Return a self-contained :class:`GoatInstrument` copy for 0-based slot ``index``.

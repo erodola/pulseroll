@@ -48,31 +48,25 @@ class _FormatSpec:
     probe: Callable[[str, bytes], ProbeResult]
     factory: Callable[[], Song] | None = None
     header_bounded: bool = False
+    binary_prefixes: tuple[bytes, ...] = ()
+    needs_extended_head: bool = False
+    might_match_head: Callable[[bytes, str], bool] | None = None
 
 
 _INITIAL_PEEK_BYTES = 4096
 _EXTENDED_PEEK_BYTES = 65536
 _MAX_PROBE_READ_BYTES = DEFAULT_MAX_DECOMPRESSED_BYTES
-_BUILTIN_FORMAT_NAMES = frozenset({"fur", "ftm", "ahx", "hvl", "dmf", "vt2", "goattracker", "btm", "rad", "a2m"})
-_KNOWN_BINARY_PREFIXES = (
-    b"-Furnace module-",
-    b".DelekDefleMask.",
-    b"FamiTracker Module",
-    b"Dn-FamiTracker Module",
-    b"THX",
-    b"HVL",
-    b"GTS!",
-    b"GTS2",
-    b"GTS3",
-    b"GTS4",
-    b"GTS5",
-    b"BambooTrackerMod",
-    b"RAD by REALiTY!!",
-    b"_A2module_",
-)
 _REGISTRY: list[_FormatSpec] = []
 _BY_NAME: dict[str, _FormatSpec] = {}
 _BUILTINS_LOADED: bool = False
+
+
+def _is_zlib_header(head: bytes, _filename: str = "") -> bool:
+    """Return True if ``head`` starts with a valid RFC 1950 zlib header."""
+    if len(head) < 2:
+        return False
+    b0 = head[0]
+    return (b0 & 0x0F) == 8 and (b0 >> 4) <= 7 and (((b0 << 8) | head[1]) % 31) == 0
 
 
 def _register_format(spec: _FormatSpec) -> None:
@@ -90,18 +84,6 @@ def _ensure_builtins_registered() -> None:
     from . import formats
 
     formats.register_all()
-
-
-def _detection_name(source: object, filename: str) -> str:
-    if _io.is_reader(source):
-        return _io.stream_name(source, filename)
-    if isinstance(source, bytes) and b"\x00" in source:
-        _io._validate_path_source(source)
-    if filename:
-        return os.fsdecode(filename)
-    if isinstance(source, (str, bytes, os.PathLike)):
-        return os.fsdecode(source)
-    return ""
 
 
 def _known_module_extensions() -> tuple[str, ...]:
@@ -124,6 +106,29 @@ def _is_probable_module_prefix(name: str, data: bytes) -> bool:
             if lower.endswith(spec.extensions):
                 return True
     return False
+
+
+def _detect_format_for_load(name: str, data: bytes) -> str | None:
+    """Fast single-parse format detection for :func:`load_song`.
+
+    When every registered format advertises its own head-matching metadata and
+    ``data`` matches a unique unambiguous ``binary_prefixes`` signature on a
+    supported format, dispatches directly to that format's loader (avoiding a
+    duplicate pre-parse pass) while falling back to full two-stage detection
+    otherwise.
+    """
+    _ensure_builtins_registered()
+    if all(spec.binary_prefixes or spec.might_match_head is not None for spec in _REGISTRY):
+        matched: _FormatSpec | None = None
+        for spec in _REGISTRY:
+            if spec.binary_prefixes and data.startswith(spec.binary_prefixes):
+                if matched is not None:
+                    matched = None
+                    break
+                matched = spec
+        if matched is not None and matched.factory is not None:
+            return matched.name
+    return _detect_format_from_data(name, data, _allow_container=False)
 
 
 def _detect_format_from_data(
@@ -177,18 +182,6 @@ def _detect_format_from_data(
     return None
 
 
-def _attach_container_meta(
-    res: ProbeResult,
-    container: str,
-    archive_member: str | None = None,
-) -> ProbeResult:
-    meta = dict(res.metadata)
-    meta["container"] = container
-    if archive_member is not None:
-        meta["archive_member"] = archive_member
-    return replace(res, metadata=meta)
-
-
 def _probe_data(
     display_path: str,
     data: bytes,
@@ -225,37 +218,31 @@ def _probe_data(
             name = unwrapped.inner_filename or name
             archive_member = unwrapped.archive_member
 
+    def _finalize(res: ProbeResult) -> ProbeResult:
+        if res.path != display_path:
+            res = replace(res, path=display_path)
+        if container_kind is not None:
+            res = _containers.attach_container_meta(res, container_kind, archive_member)
+        return res
+
     first_damaged: ProbeResult | None = None
     for spec in _REGISTRY:
         if not spec.check_damaged(data):
             continue
         res = spec.probe(name or display_path, data)
         if res.supported:
-            if res.path != display_path:
-                res = replace(res, path=display_path)
-            if container_kind is not None:
-                res = _attach_container_meta(res, container_kind, archive_member)
-            return res
+            return _finalize(res)
         if first_damaged is None:
             first_damaged = res
 
     if first_damaged is not None:
-        if first_damaged.path != display_path:
-            first_damaged = replace(first_damaged, path=display_path)
-        if container_kind is not None:
-            first_damaged = _attach_container_meta(first_damaged, container_kind, archive_member)
-        return first_damaged
+        return _finalize(first_damaged)
 
     lower = name.lower()
     if lower:
         for spec in _REGISTRY:
             if lower.endswith(spec.extensions):
-                res = spec.probe(name or display_path, data)
-                if res.path != display_path:
-                    res = replace(res, path=display_path)
-                if container_kind is not None:
-                    res = _attach_container_meta(res, container_kind, archive_member)
-                return res
+                return _finalize(spec.probe(name or display_path, data))
 
     meta: dict[str, object] = {}
     if container_kind is not None:
@@ -273,52 +260,44 @@ def _probe_data(
     )
 
 
-def _detect_header_bounded_spec(head: bytes) -> _FormatSpec | None:
-    """Return a header-bounded spec if ``head`` cleanly validates under Stage 1."""
-    _ensure_builtins_registered()
-    for spec in _REGISTRY:
-        if spec.header_bounded and spec.check_valid(head):
-            return spec
-    return None
-
-
 def _might_need_extended_head(head: bytes) -> bool:
-    """Return True if ``head`` looks like an uncompressed header-bounded container needing >4 KiB."""
-    return head.startswith(b"-Furnace module-") or head.startswith(b".DelekDefleMask.")
+    """Return True if ``head`` matches an uncompressed format that may require >4 KiB for header validation."""
+    _ensure_builtins_registered()
+    return any(
+        spec.needs_extended_head and spec.binary_prefixes and head.startswith(spec.binary_prefixes)
+        for spec in _REGISTRY
+    )
 
 
 def _might_be_known_format(head: bytes, filename: str = "") -> bool:
     """Return True if ``head`` could plausibly belong to any registered format or compressed container."""
     _ensure_builtins_registered()
-    if any(spec.name not in _BUILTIN_FORMAT_NAMES for spec in _REGISTRY):
-        return True
     if not head:
         return False
     if _containers.detect_container_kind(head, filename) is not None:
         return True
-    if head.startswith(_KNOWN_BINARY_PREFIXES):
-        return True
-    # Valid RFC 1950 zlib header (compressed .fur or .dmf)
-    if len(head) >= 2:
-        b0 = head[0]
-        if (b0 & 0x0F) == 8 and (b0 >> 4) <= 7 and (((b0 << 8) | head[1]) % 31) == 0:
+    for spec in _REGISTRY:
+        if not spec.binary_prefixes and spec.might_match_head is None:
             return True
-    # Plain-text VT2 candidate: no NUL bytes and leading '[Module]' (allowing UTF-8 BOM or whitespace,
-    # including files with >4 KiB of leading blank lines before '[Module]')
-    if b"\x00" not in head:
-        stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
-        if stripped[:8].lower() == b"[module]":
+        if spec.binary_prefixes and head.startswith(spec.binary_prefixes):
             return True
-        if not stripped and filename.lower().endswith(".vt2"):
+        if spec.might_match_head is not None and spec.might_match_head(head, filename):
             return True
     return False
 
 
 def _accept_uncompressed_bounded(head: bytes) -> _FormatSpec | None:
-    """Return a header-bounded spec only when ``head`` is an uncompressed valid header."""
-    if not (head.startswith(b"-Furnace module-") or head.startswith(b".DelekDefleMask.")):
-        return None
-    return _detect_header_bounded_spec(head)
+    """Return a header-bounded spec when ``head`` is an uncompressed valid header."""
+    _ensure_builtins_registered()
+    for spec in _REGISTRY:
+        if (
+            spec.header_bounded
+            and spec.binary_prefixes
+            and head.startswith(spec.binary_prefixes)
+            and spec.check_valid(head)
+        ):
+            return spec
+    return None
 
 
 def _detect_format_stream(
@@ -328,22 +307,6 @@ def _detect_format_stream(
     limit: int,
     restore_position: bool,
 ) -> str | None:
-    if not _io._is_seekable(stream):
-        read_cap = max(_MAX_PROBE_READ_BYTES, limit)
-        try:
-            payload, unwrapped = _containers.read_unwrapped_source(
-                stream,
-                filename=name,
-                max_decompressed_bytes=limit,
-                max_raw_bytes=read_cap,
-                classifier=_is_probable_module_prefix,
-                known_extensions=_known_module_extensions(),
-            )
-        except (FormatError, UnsupportedFormatError):
-            return None
-        inner_name = (unwrapped.inner_filename or name) if unwrapped is not None else name
-        return _detect_format_from_data(inner_name, payload, max_decompressed_bytes=limit, _allow_container=False)
-
     matched_bounded: list[_FormatSpec] = []
 
     def _accept(prefix: bytes) -> bool:
@@ -353,64 +316,37 @@ def _detect_format_stream(
             return True
         return False
 
-    data, is_complete, exceeded = _io.peek_progressive(
+    insp = _containers.inspect_stream(
         stream,
+        name=name,
+        limit=limit,
+        read_cap=max(_MAX_PROBE_READ_BYTES, limit),
+        restore_position=restore_position,
+        classifier=_is_probable_module_prefix,
+        known_extensions=_known_module_extensions(),
+        item_label="module",
         initial_bytes=_INITIAL_PEEK_BYTES,
         extended_bytes=_EXTENDED_PEEK_BYTES,
         should_extend=_might_need_extended_head,
         accept_prefix=_accept,
-        should_read_full=lambda head: (
-            _containers.detect_container_kind(head, name) is None and _might_be_known_format(head, name)
-        ),
-        max_total_bytes=max(_MAX_PROBE_READ_BYTES, limit),
+        should_read_full=lambda head: _might_be_known_format(head, name),
     )
     if matched_bounded:
         return matched_bounded[0].name
-
-    container_kind = _containers.detect_container_kind(data, name)
-    if container_kind is not None:
-        try:
-            if is_complete:
-                unwrapped = _containers.unwrap_bytes(
-                    data,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    classifier=_is_probable_module_prefix,
-                    known_extensions=_known_module_extensions(),
-                )
-            else:
-                unwrapped = _containers.unwrap_source(
-                    stream,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    restore_position=restore_position,
-                    classifier=_is_probable_module_prefix,
-                    known_extensions=_known_module_extensions(),
-                )
-        except (FormatError, UnsupportedFormatError):
-            return None
-        if unwrapped is None:
-            return None
-        return _detect_format_from_data(
-            unwrapped.inner_filename or name,
-            unwrapped.data,
-            max_decompressed_bytes=limit,
-            _allow_container=False,
-        )
-
-    if exceeded or not is_complete:
-        # Prefix already checked against uncompressed bounded specs; check Stage 2 damaged / Stage 3 extension.
+    if insp.error is not None:
+        return None
+    if insp.exceeded or not insp.is_complete:
         _ensure_builtins_registered()
         for spec in _REGISTRY:
-            if spec.check_damaged(data):
+            if spec.check_damaged(insp.data):
                 return spec.name
-        lower = name.lower()
+        lower = insp.name.lower()
         if lower:
             for spec in _REGISTRY:
                 if lower.endswith(spec.extensions):
                     return spec.name
         return None
-    return _detect_format_from_data(name, data, max_decompressed_bytes=limit, _allow_container=False)
+    return _detect_format_from_data(insp.name, insp.data, max_decompressed_bytes=limit, _allow_container=False)
 
 
 def detect_format(
@@ -427,7 +363,7 @@ def detect_format(
     hint takes precedence over ``stream.name``.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
 
     if not _io.is_reader(source):
         path = _io._validate_path_source(source)
@@ -456,34 +392,6 @@ def _probe_stream(
     restore_position: bool,
 ) -> ProbeResult:
     read_cap = max(_MAX_PROBE_READ_BYTES, limit)
-    if not _io._is_seekable(stream):
-        detected_container: list[str] = []
-        try:
-            payload, unwrapped = _containers.read_unwrapped_source(
-                stream,
-                filename=name,
-                max_decompressed_bytes=limit,
-                max_raw_bytes=read_cap,
-                classifier=_is_probable_module_prefix,
-                known_extensions=_known_module_extensions(),
-                detected_container=detected_container,
-            )
-        except (FormatError, UnsupportedFormatError) as exc:
-            meta: dict[str, object] = {"container": detected_container[0]} if detected_container else {}
-            return ProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=(str(exc),),
-                metadata=meta,
-            )
-        if unwrapped is not None:
-            res = _probe_data(display, unwrapped.data, unwrapped.inner_filename or name, _allow_container=False)
-            return _attach_container_meta(res, unwrapped.container, unwrapped.archive_member)
-        return _probe_data(display, payload, name, _allow_container=False)
-
     matched_bounded: list[_FormatSpec] = []
 
     def _accept(prefix: bytes) -> bool:
@@ -493,75 +401,50 @@ def _probe_stream(
             return True
         return False
 
-    data, is_complete, exceeded = _io.peek_progressive(
+    insp = _containers.inspect_stream(
         stream,
+        name=name,
+        limit=limit,
+        read_cap=read_cap,
+        restore_position=restore_position,
+        classifier=_is_probable_module_prefix,
+        known_extensions=_known_module_extensions(),
+        item_label="module",
         initial_bytes=_INITIAL_PEEK_BYTES,
         extended_bytes=_EXTENDED_PEEK_BYTES,
         should_extend=_might_need_extended_head,
         accept_prefix=_accept,
-        should_read_full=lambda head: (
-            _containers.detect_container_kind(head, name) is None and _might_be_known_format(head, name)
-        ),
-        max_total_bytes=read_cap,
+        should_read_full=lambda head: _might_be_known_format(head, name),
     )
     if matched_bounded:
-        res = matched_bounded[0].probe(name or display, data)
-        if res.path != display:
-            res = replace(res, path=display)
-        return res
+        res = matched_bounded[0].probe(name or display, insp.data)
+        return replace(res, path=display) if res.path != display else res
 
-    container_kind = _containers.detect_container_kind(data, name)
-    if container_kind is not None:
-        try:
-            if is_complete:
-                unwrapped = _containers.unwrap_bytes(
-                    data,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    classifier=_is_probable_module_prefix,
-                    known_extensions=_known_module_extensions(),
-                )
-            else:
-                unwrapped = _containers.unwrap_source(
-                    stream,
-                    filename=name,
-                    max_decompressed_bytes=limit,
-                    restore_position=restore_position,
-                    classifier=_is_probable_module_prefix,
-                    known_extensions=_known_module_extensions(),
-                )
-        except (FormatError, UnsupportedFormatError) as exc:
-            return ProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=(str(exc),),
-                metadata={"container": container_kind},
-            )
-        if unwrapped is None:
-            return ProbeResult(
-                path=display,
-                detected_format=None,
-                supported=False,
-                loader=None,
-                warnings=(),
-                errors=("Failed to extract compressed container.",),
-                metadata={"container": container_kind},
-            )
-        res = _probe_data(display, unwrapped.data, unwrapped.inner_filename or name, _allow_container=False)
-        return _attach_container_meta(res, unwrapped.container, unwrapped.archive_member)
+    if insp.error is not None:
+        meta: dict[str, object] = {"container": insp.container_kind} if insp.container_kind else {}
+        return ProbeResult(
+            path=display,
+            detected_format=None,
+            supported=False,
+            loader=None,
+            warnings=(),
+            errors=(insp.error,),
+            metadata=meta,
+        )
 
-    if exceeded:
+    if insp.unwrapped is not None:
+        res = _probe_data(display, insp.data, insp.name, _allow_container=False)
+        return _containers.attach_container_meta(res, insp.unwrapped.container, insp.unwrapped.archive_member)
+
+    if insp.exceeded:
         _ensure_builtins_registered()
         detected: str | None = None
         for spec in _REGISTRY:
-            if spec.check_damaged(data):
+            if spec.check_damaged(insp.data):
                 detected = spec.name
                 break
-        if detected is None and name:
-            lower = name.lower()
+        if detected is None and insp.name:
+            lower = insp.name.lower()
             for spec in _REGISTRY:
                 if lower.endswith(spec.extensions):
                     detected = spec.name
@@ -576,7 +459,8 @@ def _probe_stream(
             errors=(f"Module file exceeds maximum allowed size ({read_cap} bytes).",),
             metadata={},
         )
-    return _probe_data(display, data, name, max_decompressed_bytes=limit, _allow_container=False)
+
+    return _probe_data(display, insp.data, insp.name, max_decompressed_bytes=limit, _allow_container=False)
 
 
 def probe_file(
@@ -592,7 +476,7 @@ def probe_file(
     position on seekable streams.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = _detection_name(source, filename)
+    name = _io.detection_name(source, filename)
     if _io.is_reader(source):
         display = _io.stream_name(source, filename)
         return _probe_stream(source, display=display, name=name, limit=limit, restore_position=True)

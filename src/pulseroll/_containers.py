@@ -20,8 +20,8 @@ import struct
 import zipfile
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import IO, BinaryIO, Protocol
+from dataclasses import dataclass, replace as _dc_replace
+from typing import IO, Any, BinaryIO, Protocol, TypeVar
 
 from . import _io
 from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
@@ -1015,3 +1015,155 @@ def read_unwrapped_source(
         item_label=item_label,
         detected_container=detected_container,
     )
+
+
+_TProbe = TypeVar("_TProbe", bound=Any)
+
+
+def attach_container_meta(
+    res: _TProbe,
+    container: str,
+    archive_member: str | None = None,
+) -> _TProbe:
+    """Return a copy of a ``ProbeResult`` / ``InstrumentProbeResult`` with container metadata attached."""
+    meta = dict(res.metadata)
+    meta["container"] = container
+    if archive_member is not None:
+        meta["archive_member"] = archive_member
+    return _dc_replace(res, metadata=meta)
+
+
+@dataclass(frozen=True, slots=True)
+class StreamInspection:
+    """Unified result of progressive-peek and optional container unwrapping on a binary stream."""
+
+    data: bytes
+    name: str
+    is_complete: bool
+    exceeded: bool
+    unwrapped: UnwrappedContainer | None = None
+    container_kind: str | None = None
+    error: str | None = None
+
+
+def inspect_stream(
+    stream: BinaryIO,
+    *,
+    name: str,
+    limit: int,
+    read_cap: int,
+    restore_position: bool,
+    classifier: Callable[[str, bytes], bool],
+    known_extensions: tuple[str, ...],
+    item_label: str = "module",
+    initial_bytes: int = 4096,
+    extended_bytes: int = 65536,
+    should_extend: Callable[[bytes], bool] | None = None,
+    accept_prefix: Callable[[bytes], bool] | None = None,
+    should_read_full: Callable[[bytes], bool] | None = None,
+) -> StreamInspection:
+    """Read or progressively peek ``stream``, unwrapping compressed containers if detected.
+
+    Shared by module detection/probing (``probe.py``) and standalone instrument
+    detection/probing (``instruments.py``) to avoid duplicating stream/container logic.
+    """
+    if not _io._is_seekable(stream):
+        detected_container: list[str] = []
+        try:
+            payload, unwrapped = read_unwrapped_source(
+                stream,
+                filename=name,
+                max_decompressed_bytes=limit,
+                max_raw_bytes=read_cap,
+                classifier=classifier,
+                known_extensions=known_extensions,
+                item_label=item_label,
+                detected_container=detected_container,
+            )
+        except (FormatError, UnsupportedFormatError) as exc:
+            return StreamInspection(
+                data=b"",
+                name=name,
+                is_complete=False,
+                exceeded=False,
+                container_kind=detected_container[0] if detected_container else None,
+                error=str(exc),
+            )
+        inner_name = (unwrapped.inner_filename or name) if unwrapped is not None else name
+        return StreamInspection(
+            data=unwrapped.data if unwrapped is not None else payload,
+            name=inner_name,
+            is_complete=True,
+            exceeded=False,
+            unwrapped=unwrapped,
+            container_kind=unwrapped.container if unwrapped is not None else None,
+        )
+
+    def _default_should_read_full(head: bytes) -> bool:
+        if detect_container_kind(head, name) is not None:
+            return False
+        return True if should_read_full is None else should_read_full(head)
+
+    data, is_complete, exceeded = _io.peek_progressive(
+        stream,
+        initial_bytes=initial_bytes,
+        extended_bytes=extended_bytes,
+        should_extend=should_extend,
+        accept_prefix=accept_prefix,
+        should_read_full=_default_should_read_full,
+        max_total_bytes=read_cap,
+    )
+    # If accept_prefix matched early, return immediately without container unwrapping.
+    if not is_complete and not exceeded and accept_prefix is not None and detect_container_kind(data, name) is None:
+        return StreamInspection(data=data, name=name, is_complete=False, exceeded=False)
+
+    container_kind = detect_container_kind(data, name)
+    if container_kind is not None:
+        try:
+            if is_complete:
+                unwrapped = unwrap_bytes(
+                    data,
+                    filename=name,
+                    max_decompressed_bytes=limit,
+                    classifier=classifier,
+                    known_extensions=known_extensions,
+                    item_label=item_label,
+                )
+            else:
+                unwrapped = unwrap_source(
+                    stream,
+                    filename=name,
+                    max_decompressed_bytes=limit,
+                    restore_position=restore_position,
+                    classifier=classifier,
+                    known_extensions=known_extensions,
+                    item_label=item_label,
+                )
+        except (FormatError, UnsupportedFormatError) as exc:
+            return StreamInspection(
+                data=data,
+                name=name,
+                is_complete=is_complete,
+                exceeded=exceeded,
+                container_kind=container_kind,
+                error=str(exc),
+            )
+        if unwrapped is None:
+            return StreamInspection(
+                data=data,
+                name=name,
+                is_complete=is_complete,
+                exceeded=exceeded,
+                container_kind=container_kind,
+                error="Failed to extract compressed container.",
+            )
+        return StreamInspection(
+            data=unwrapped.data,
+            name=unwrapped.inner_filename or name,
+            is_complete=True,
+            exceeded=False,
+            unwrapped=unwrapped,
+            container_kind=unwrapped.container,
+        )
+
+    return StreamInspection(data=data, name=name, is_complete=is_complete, exceeded=exceeded)

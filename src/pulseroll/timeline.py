@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import functools
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from ._validation import parse_note, semitone_to_note, validate_float, validate_int
+from ._validation import (
+    ECHO_NOTE_SLOTS,
+    KEY_OFF_NOTES,
+    NOTE_CUT_NOTES,
+    RELEASE_NOTES,
+    SUSTAIN_ONLY_NOTES,
+    parse_note,
+    semitone_to_note,
+    validate_float,
+    validate_int,
+)
 from .effects import Effect
 
 if TYPE_CHECKING:
     from .song import Song
-    from .views import PlaybackRowView
+    from .types import Cell, Subsong
+    from .views import CellView, PlaybackRowView
 
 __all__ = [
     "LegatoMode",
@@ -74,6 +86,9 @@ class _CellNoteControls:
     delay_defers_cut_release: bool = True
 
 
+_EMPTY_CONTROLS = _CellNoteControls()
+
+
 @dataclass(frozen=True, slots=True)
 class _SimulatedStep:
     """Internal playback row emitted by ``Song._simulate_playback_rows``."""
@@ -81,6 +96,8 @@ class _SimulatedStep:
     row_view: PlaybackRowView
     loop_iteration: int
     transposes: tuple[int, ...] | None = None
+    raw_cells: tuple[tuple[int, int, int, Cell], ...] | None = None
+    step_orders: tuple[int, ...] = ()
 
 
 class _PendingNoteSlot:
@@ -162,14 +179,7 @@ class _PendingNoteSlot:
         return ev
 
 
-_KEY_OFF_NOTES = frozenset({"off"})
-_NOTE_CUT_NOTES = frozenset({"cut"})
-_RELEASE_NOTES = frozenset({"release", "macro_release"})
-_SUSTAIN_ONLY_NOTES = frozenset({"keyon"})
-_NON_TRIGGER_SPECIAL_NOTES = _KEY_OFF_NOTES | _NOTE_CUT_NOTES | _RELEASE_NOTES | _SUSTAIN_ONLY_NOTES
-_ECHO_NOTE_SLOTS: dict[str, int] = {"echo": 0, "^0": 0, "^1": 1, "^2": 2, "^3": 3}
-
-
+@functools.lru_cache(maxsize=2048)
 def _resolve_note_pitch(raw_note: str, transpose_semitones: int) -> tuple[str, int | None]:
     """Apply ``transpose_semitones`` to ``raw_note`` and compute ``(note_text, midi_note)``."""
     parsed = parse_note(raw_note)
@@ -180,6 +190,318 @@ def _resolve_note_pitch(raw_note: str, transpose_semitones: int) -> tuple[str, i
     eff_note = semitone_to_note(abs_semi)
     midi = abs_semi + 12
     return eff_note, midi if 0 <= midi <= 127 else None
+
+
+def _validate_note_event_args(
+    song: Song,
+    subsong: int | None,
+    *,
+    max_loops: int,
+    max_seconds: float | None,
+    max_steps: int,
+    start_order: int | None,
+    legato_mode: LegatoMode,
+) -> tuple[int, Subsong, int, float | None, int, int | None]:
+    """Validate common ``iter_note_events`` arguments once and return resolved values."""
+    sub_idx, sub = song._resolve_subsong(subsong)
+    loops_limit = validate_int(max_loops, min_value=1, name="max_loops")
+    steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+    sec_limit: float | None = (
+        None if max_seconds is None else validate_float(max_seconds, min_value=0.0, name="max_seconds")
+    )
+    start_ord = song._validate_start_order(sub, start_order)
+    if legato_mode not in ("merge", "split"):
+        raise ValueError(f"legato_mode must be 'merge' or 'split', got {legato_mode!r}.")
+    return sub_idx, sub, loops_limit, sec_limit, steps_limit, start_ord
+
+
+_RowAction = tuple[int, int, int, str, object]
+
+
+def _schedule_row_actions(
+    song: Song,
+    step: _SimulatedStep,
+    n_ch: int,
+    row_ticks: int,
+    hold_inst_value: int | None,
+) -> list[_RowAction]:
+    """Build sorted sub-row ``(tick_offset, priority, channel, kind, payload)`` actions for ``step``."""
+    actions: list[_RowAction] = []
+    if row_ticks <= 0:
+        return actions
+
+    raw_cells = step.raw_cells
+    extract_ctrl = song._extract_cell_note_controls
+
+    if raw_cells is not None:
+        if not raw_cells:
+            return actions
+        items: list[tuple[int, int, int, Cell | CellView]] = raw_cells  # type: ignore[assignment]
+    else:
+        rv_cells = step.row_view.cells
+        if not rv_cells:
+            return actions
+        items = [(c.channel, c.order_idx, c.row, c) for c in rv_cells]
+
+    for ch, c_order, c_row, cell in items:
+        if ch < 0 or ch >= n_ch:
+            continue
+        if cell.effects or (hold_inst_value is not None and cell.instrument == hold_inst_value):
+            ctrl = extract_ctrl(cell)
+        else:
+            ctrl = _EMPTY_CONTROLS
+
+        delay = ctrl.note_delay if ctrl.note_delay is not None else 0
+        if delay < 0:
+            delay = 0
+
+        if ctrl.delay_defers_cut_release:
+            if delay >= row_ticks:
+                # Entire row is deferred past row length: note, cut, release, and memory are suppressed.
+                continue
+            eff_cut = (delay + ctrl.note_cut) if ctrl.note_cut is not None else None
+            eff_rel = (delay + ctrl.note_release) if ctrl.note_release is not None else None
+        else:
+            eff_cut = ctrl.note_cut
+            eff_rel = ctrl.note_release
+
+        cut_fires = eff_cut is not None and 0 <= eff_cut < row_ticks
+        rel_fires = eff_rel is not None and 0 <= eff_rel < row_ticks
+
+        if delay < row_ticks:
+            has_onset_kill = (cut_fires and eff_cut == delay) or (rel_fires and eff_rel == delay)
+            if cell.note:
+                # Resolve echo-buffer notes inside execution before suppressing onset-killed pitch notes
+                # so echoed cut/release entries still re-push onto echo_buf and fire cleanly.
+                actions.append((delay, 0, ch, "cell", (c_order, c_row, cell, ctrl, has_onset_kill)))
+            elif (
+                ctrl.legato_set is not None
+                or cell.volume is not None
+                or (cell.instrument is not None and not ctrl.hold_instrument)
+            ):
+                actions.append((delay, 0, ch, "state", (cell, ctrl)))
+
+        if cut_fires and eff_cut is not None:
+            actions.append((eff_cut, 1, ch, "cut", None))
+        if rel_fires and eff_rel is not None:
+            actions.append((eff_rel, 1, ch, "release", None))
+
+    if len(actions) > 1:
+        actions.sort(key=lambda item: (item[0], item[1], item[2]))
+    return actions
+
+
+class _TimelineState:
+    """Mutable per-channel playback state for streaming :class:`NoteEvent` extraction."""
+
+    __slots__ = (
+        "active",
+        "all_false_legato",
+        "chips",
+        "echo_buf",
+        "echo_includes_cut_release",
+        "entry_legato",
+        "last_inst",
+        "last_vol",
+        "legato_mode",
+        "legato_on",
+        "n_ch",
+        "order_transposes",
+        "ordered_queue",
+        "prev_loop_iter",
+        "sub_idx",
+        "track_entry_legato",
+    )
+
+    def __init__(
+        self,
+        *,
+        sub_idx: int,
+        sub: Subsong,
+        chips: tuple[str | None, ...],
+        echo_includes_cut_release: bool,
+        legato_mode: LegatoMode,
+        loops_limit: int,
+    ) -> None:
+        n_ch = sub.n_channels
+        self.sub_idx: int = sub_idx
+        self.n_ch: int = n_ch
+        self.chips: tuple[str | None, ...] = chips
+        self.echo_includes_cut_release: bool = echo_includes_cut_release
+        self.legato_mode: LegatoMode = legato_mode
+        self.order_transposes: list[list[int]] | None = sub.orders._transposes
+        self.active: list[_PendingNoteSlot | None] = [None] * n_ch
+        self.last_inst: list[int | None] = [None] * n_ch
+        self.last_vol: list[int | None] = [None] * n_ch
+        self.legato_on: list[bool] = [False] * n_ch
+        self.all_false_legato: tuple[bool, ...] = (False,) * n_ch
+        self.echo_buf: list[list[str | None]] = [[None, None, None, None] for _ in range(n_ch)]
+        self.track_entry_legato: bool = loops_limit > 1
+        self.entry_legato: dict[tuple[int, int], tuple[bool, ...]] = {}
+        self.ordered_queue: deque[_PendingNoteSlot] = deque()
+        self.prev_loop_iter: int = 0
+
+    def update_loop_legato(self, pos_key: tuple[int, int], loop_iter: int) -> None:
+        if not self.track_entry_legato:
+            return
+        if loop_iter != self.prev_loop_iter:
+            # Prevent end-of-loop sticky legato from leaking across wrap when entry was False,
+            # without resurrecting intro-only legato that the loop body explicitly disabled.
+            entry_flags = self.entry_legato.get(pos_key, self.all_false_legato)
+            self.legato_on = [cur and ent for cur, ent in zip(self.legato_on, entry_flags, strict=True)]
+            if self.prev_loop_iter == 0 and self.entry_legato:
+                # Only the loop anchor key is ever consulted on subsequent loop wraps.
+                self.entry_legato = {pos_key: entry_flags} if any(entry_flags) else {}
+            self.prev_loop_iter = loop_iter
+        elif loop_iter == 0 and any(self.legato_on) and pos_key not in self.entry_legato:
+            self.entry_legato[pos_key] = tuple(self.legato_on)
+
+    def close_channel(self, ch: int, end_sec: float, end_tick: int, reason: NoteEndReason) -> None:
+        slot = self.active[ch]
+        if slot is not None:
+            slot.finalize(end_sec, end_tick, reason)
+            self.active[ch] = None
+
+    def close_all(self, end_sec: float, end_tick: int, reason: NoteEndReason) -> None:
+        for ch in range(self.n_ch):
+            slot = self.active[ch]
+            if slot is not None:
+                slot.finalize(end_sec, end_tick, reason)
+                self.active[ch] = None
+
+    def flush_ready(self) -> Iterator[NoteEvent]:
+        q = self.ordered_queue
+        while q and q[0].event is not None:
+            ev = q.popleft().event
+            assert ev is not None
+            yield ev
+
+    def process_action(
+        self,
+        *,
+        ch: int,
+        kind: str,
+        payload: Any,
+        ev_sec: float,
+        ev_tick: int,
+        step_transposes: tuple[int, ...] | None,
+        loop_iteration: int,
+    ) -> None:
+        if kind == "cut":
+            self.close_channel(ch, ev_sec, ev_tick, "note_cut")
+            return
+        if kind == "release":
+            self.close_channel(ch, ev_sec, ev_tick, "release")
+            return
+        if kind == "state":
+            state_cell: Cell | CellView
+            state_ctrl: _CellNoteControls
+            state_cell, state_ctrl = payload
+            if state_ctrl.legato_set is not None:
+                self.legato_on[ch] = state_ctrl.legato_set
+            if state_cell.volume is not None:
+                self.last_vol[ch] = state_cell.volume
+            if state_cell.instrument is not None and not state_ctrl.hold_instrument:
+                self.last_inst[ch] = state_cell.instrument
+            return
+
+        c_order: int
+        c_row: int
+        cell: Cell | CellView
+        ctrl: _CellNoteControls
+        has_onset_kill: bool
+        c_order, c_row, cell, ctrl, has_onset_kill = payload
+        if ctrl.legato_set is not None:
+            self.legato_on[ch] = ctrl.legato_set
+        raw_note: str = cell.note
+        if cell.volume is not None:
+            self.last_vol[ch] = cell.volume
+        if cell.instrument is not None and not ctrl.hold_instrument:
+            self.last_inst[ch] = cell.instrument
+
+        # Resolve 4-slot echo-buffer notes (0CC/Dn-FamiTracker echo/^1..^3, BambooTracker ^0..^3)
+        # before checking cut/release/onset-kill so echoed cuts/releases execute and re-push cleanly.
+        echo_slot = ECHO_NOTE_SLOTS.get(raw_note)
+        if echo_slot is not None:
+            echoed = self.echo_buf[ch][echo_slot]
+            if echoed is None:
+                return
+            raw_note = echoed
+
+        if raw_note in KEY_OFF_NOTES:
+            self.close_channel(ch, ev_sec, ev_tick, "key_off")
+            return
+        if raw_note in NOTE_CUT_NOTES:
+            if self.echo_includes_cut_release:
+                buf = self.echo_buf[ch]
+                buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], "cut"
+            self.close_channel(ch, ev_sec, ev_tick, "note_cut")
+            return
+        if raw_note in RELEASE_NOTES:
+            if self.echo_includes_cut_release:
+                buf = self.echo_buf[ch]
+                buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
+            self.close_channel(ch, ev_sec, ev_tick, "release")
+            return
+        if raw_note in SUSTAIN_ONLY_NOTES:
+            return
+
+        # Real pitch/trigger note killed at its own onset (e.g. EC0/S00/L00 on same tick):
+        # suppress 0-tick note emission and let the priority-1 cut/release action close any prior note.
+        if has_onset_kill:
+            return
+
+        # Push triggered pitch note onto the front of the 4-slot per-channel echo buffer
+        buf = self.echo_buf[ch]
+        buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
+
+        # Pitch / trigger note
+        is_legato = (self.legato_on[ch] or ctrl.tone_portamento) and (self.active[ch] is not None)
+        if is_legato and self.legato_mode == "merge":
+            # Seamless legato / tone-portamento continuation without retriggering a new note
+            return
+
+        self.close_channel(ch, ev_sec, ev_tick, "legato" if is_legato else "next_note")
+
+        if step_transposes is not None and ch < len(step_transposes):
+            tr_semi = step_transposes[ch]
+        elif self.order_transposes is not None and 0 <= c_order < len(self.order_transposes):
+            tr_semi = self.order_transposes[c_order][ch]
+        else:
+            tr_semi = 0
+
+        eff_note, midi_note = _resolve_note_pitch(raw_note, tr_semi)
+        eff_inst = (
+            self.last_inst[ch]
+            if ctrl.hold_instrument
+            else (cell.instrument if cell.instrument is not None else self.last_inst[ch])
+        )
+        eff_vol = cell.volume if cell.volume is not None else self.last_vol[ch]
+        fx_src: tuple[Effect | None, ...] = cell.effects
+        active_fx: tuple[Effect, ...] = (
+            fx_src  # type: ignore[assignment]
+            if (not fx_src or None not in fx_src)
+            else tuple(fx for fx in fx_src if fx is not None)
+        )
+
+        slot = _PendingNoteSlot(
+            start_seconds=ev_sec,
+            start_tick=ev_tick,
+            order_idx=c_order,
+            row=c_row,
+            channel=ch,
+            note=eff_note,
+            midi_note=midi_note,
+            instrument=eff_inst,
+            volume=eff_vol,
+            effects=active_fx,
+            chip=self.chips[ch],
+            subsong=self.sub_idx,
+            loop_iteration=loop_iteration,
+            is_legato=is_legato,
+        )
+        self.active[ch] = slot
+        self.ordered_queue.append(slot)
 
 
 def _iter_song_note_events(
@@ -193,15 +515,15 @@ def _iter_song_note_events(
     legato_mode: LegatoMode = "merge",
 ) -> Iterator[NoteEvent]:
     """Stream :class:`NoteEvent` instances in chronological ``(start_seconds, channel)`` order."""
-    sub_idx, sub = song._resolve_subsong(subsong)
-    loops_limit = validate_int(max_loops, min_value=1, name="max_loops")
-    steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
-    sec_limit: float | None = (
-        None if max_seconds is None else validate_float(max_seconds, min_value=0.0, name="max_seconds")
+    sub_idx, sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
+        song,
+        subsong,
+        max_loops=max_loops,
+        max_seconds=max_seconds,
+        max_steps=max_steps,
+        start_order=start_order,
+        legato_mode=legato_mode,
     )
-    start_ord = song._validate_start_order(sub, start_order)
-    if legato_mode not in ("merge", "split"):
-        raise ValueError(f"legato_mode must be 'merge' or 'split', got {legato_mode!r}.")
     if sec_limit is not None and sec_limit == 0.0:
         return
 
@@ -209,235 +531,70 @@ def _iter_song_note_events(
     if n_ch <= 0:
         return
 
-    chips: tuple[str | None, ...] = tuple(song._channel_chip(sub_idx, ch) for ch in range(n_ch))
-    has_order_transposes = sub.orders.has_transposes
-    echo_includes_cut_release = song._echo_buffer_includes_cut_release()
-
-    active: list[_PendingNoteSlot | None] = [None] * n_ch
-    last_inst: list[int | None] = [None] * n_ch
-    last_vol: list[int | None] = [None] * n_ch
-    legato_on: list[bool] = [False] * n_ch
-    echo_buf: list[list[str | None]] = [[None, None, None, None] for _ in range(n_ch)]
-    entry_legato: dict[tuple[int, int], tuple[bool, ...]] = {}
-    ordered_queue: deque[_PendingNoteSlot] = deque()
-
-    def _close_channel(ch: int, end_sec: float, end_tick: int, reason: NoteEndReason) -> None:
-        slot = active[ch]
-        if slot is not None:
-            slot.finalize(end_sec, end_tick, reason)
-            active[ch] = None
-
-    def _flush_ready() -> Iterator[NoteEvent]:
-        while ordered_queue and ordered_queue[0].event is not None:
-            ev = ordered_queue.popleft().event
-            assert ev is not None
-            yield ev
-
+    state = _TimelineState(
+        sub_idx=sub_idx,
+        sub=sub,
+        chips=tuple(song._channel_chip(sub_idx, ch) for ch in range(n_ch)),
+        echo_includes_cut_release=song._echo_buffer_includes_cut_release(),
+        legato_mode=legato_mode,
+        loops_limit=loops_limit,
+    )
+    hold_inst_value = type(song)._HOLD_INSTRUMENT_VALUE
     sec_eps = 1e-12 * sec_limit if sec_limit is not None else 0.0
     running_tick = 0
     last_end_sec = 0.0
     stopped_by_max_sec = False
-    prev_loop_iter = 0
 
     for step in song._simulate_playback_rows(
         sub_idx,
         start_order=start_ord,
         max_loops=loops_limit,
         max_steps=steps_limit,
-        include_cells=True,
-        outcome_out=None,
+        include_cells=False,
+        include_raw_cells=True,
         steady_state_loops=True,
     ):
         rv = step.row_view
-        pos_key = (rv.order_idx, rv.row)
-        if step.loop_iteration != prev_loop_iter:
-            # Prevent end-of-loop sticky legato from leaking across wrap when entry was False,
-            # without resurrecting intro-only legato that the loop body explicitly disabled.
-            entry_flags = entry_legato.get(pos_key, (False,) * n_ch)
-            legato_on = [cur and ent for cur, ent in zip(legato_on, entry_flags, strict=True)]
-            prev_loop_iter = step.loop_iteration
-        elif step.loop_iteration == 0 and pos_key not in entry_legato:
-            entry_legato[pos_key] = tuple(legato_on)
+        state.update_loop_legato((rv.order_idx, rv.row), step.loop_iteration)
 
         row_start = rv.start_sec
         row_end = rv.end_sec
         row_ticks = rv.ticks
 
         if sec_limit is not None and row_start >= sec_limit - sec_eps:
-            for ch in range(n_ch):
-                _close_channel(ch, sec_limit, running_tick, "max_seconds")
-            yield from _flush_ready()
+            state.close_all(sec_limit, running_tick, "max_seconds")
+            yield from state.flush_ready()
             stopped_by_max_sec = True
             break
 
         row_dur = row_end - row_start
         tick_dur = (row_dur / row_ticks) if row_ticks > 0 else 0.0
 
-        # Schedule sub-row actions ordered by (tick_offset, priority, channel) so delayed
-        # triggers across channels always enter ordered_queue in exact chronological order.
-        # Priority: 0 = note/special trigger or state update, 1 = delayed note_cut/release
-        actions: list[tuple[int, int, int, str, object]] = []
-
-        for cell in rv.cells:
-            ch = cell.channel
-            if ch < 0 or ch >= n_ch:
-                continue
-            ctrl = song._extract_cell_note_controls(cell)
-
-            if row_ticks <= 0:
-                continue
-
-            delay = ctrl.note_delay if ctrl.note_delay is not None else 0
-            if delay < 0:
-                delay = 0
-
-            if ctrl.delay_defers_cut_release:
-                if delay >= row_ticks:
-                    # Entire row is deferred past row length: note, cut, release, and memory are suppressed.
+        actions = _schedule_row_actions(song, step, n_ch, row_ticks, hold_inst_value)
+        if actions:
+            step_transposes = step.transposes
+            loop_iter = step.loop_iteration
+            for tick_ofs, _prio, ch, kind, payload in actions:
+                ev_sec = row_start + tick_ofs * tick_dur
+                ev_tick = running_tick + tick_ofs
+                if sec_limit is not None and ev_sec >= sec_limit - sec_eps:
                     continue
-                eff_cut = (delay + ctrl.note_cut) if ctrl.note_cut is not None else None
-                eff_rel = (delay + ctrl.note_release) if ctrl.note_release is not None else None
-            else:
-                eff_cut = ctrl.note_cut
-                eff_rel = ctrl.note_release
-
-            cut_fires = eff_cut is not None and 0 <= eff_cut < row_ticks
-            rel_fires = eff_rel is not None and 0 <= eff_rel < row_ticks
-
-            if delay < row_ticks:
-                is_pitch_or_echo = bool(cell.note) and cell.note not in _NON_TRIGGER_SPECIAL_NOTES
-                killed_at_onset = is_pitch_or_echo and (
-                    (cut_fires and eff_cut == delay) or (rel_fires and eff_rel == delay)
+                state.process_action(
+                    ch=ch,
+                    kind=kind,
+                    payload=payload,
+                    ev_sec=ev_sec,
+                    ev_tick=ev_tick,
+                    step_transposes=step_transposes,
+                    loop_iteration=loop_iter,
                 )
-                if cell.note and not killed_at_onset:
-                    actions.append((delay, 0, ch, "cell", (cell, ctrl)))
-                elif (
-                    ctrl.legato_set is not None
-                    or cell.volume is not None
-                    or (cell.instrument is not None and not ctrl.hold_instrument)
-                ):
-                    actions.append((delay, 0, ch, "state", (cell, ctrl)))
-
-            if cut_fires and eff_cut is not None:
-                actions.append((eff_cut, 1, ch, "cut", None))
-            if rel_fires and eff_rel is not None:
-                actions.append((eff_rel, 1, ch, "release", None))
-
-        actions.sort(key=lambda item: (item[0], item[1], item[2]))
-
-        for tick_ofs, _prio, ch, kind, payload in actions:
-            ev_sec = row_start + tick_ofs * tick_dur
-            ev_tick = running_tick + tick_ofs
-            if sec_limit is not None and ev_sec >= sec_limit - sec_eps:
-                continue
-
-            if kind == "cut":
-                _close_channel(ch, ev_sec, ev_tick, "note_cut")
-                continue
-            if kind == "release":
-                _close_channel(ch, ev_sec, ev_tick, "release")
-                continue
-            if kind == "state":
-                cell, ctrl = payload  # type: ignore[misc]
-                if ctrl.legato_set is not None:
-                    legato_on[ch] = ctrl.legato_set
-                if cell.volume is not None:
-                    last_vol[ch] = cell.volume
-                if cell.instrument is not None and not ctrl.hold_instrument:
-                    last_inst[ch] = cell.instrument
-                continue
-
-            cell, ctrl = payload  # type: ignore[misc]
-            if ctrl.legato_set is not None:
-                legato_on[ch] = ctrl.legato_set
-            raw_note: str = cell.note
-            if cell.volume is not None:
-                last_vol[ch] = cell.volume
-            if cell.instrument is not None and not ctrl.hold_instrument:
-                last_inst[ch] = cell.instrument
-
-            # Resolve 4-slot echo-buffer notes (0CC/Dn-FamiTracker echo/^1..^3, BambooTracker ^0..^3)
-            # before checking cut/release so 0CC/Dn-FTM echoed cuts/releases execute and re-push cleanly.
-            echo_slot = _ECHO_NOTE_SLOTS.get(raw_note)
-            if echo_slot is not None:
-                echoed = echo_buf[ch][echo_slot]
-                if echoed is None:
-                    continue
-                raw_note = echoed
-
-            if raw_note in _KEY_OFF_NOTES:
-                _close_channel(ch, ev_sec, ev_tick, "key_off")
-                continue
-            if raw_note in _NOTE_CUT_NOTES:
-                if echo_includes_cut_release:
-                    buf = echo_buf[ch]
-                    buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], "cut"
-                _close_channel(ch, ev_sec, ev_tick, "note_cut")
-                continue
-            if raw_note in _RELEASE_NOTES:
-                if echo_includes_cut_release:
-                    buf = echo_buf[ch]
-                    buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
-                _close_channel(ch, ev_sec, ev_tick, "release")
-                continue
-            if raw_note in _SUSTAIN_ONLY_NOTES:
-                continue
-
-            # Push triggered pitch note onto the front of the 4-slot per-channel echo buffer
-            buf = echo_buf[ch]
-            buf[3], buf[2], buf[1], buf[0] = buf[2], buf[1], buf[0], raw_note
-
-            # Pitch / trigger note
-            is_legato = (legato_on[ch] or ctrl.tone_portamento) and (active[ch] is not None)
-            if is_legato and legato_mode == "merge":
-                # Seamless legato / tone-portamento continuation without retriggering a new note
-                continue
-
-            _close_channel(ch, ev_sec, ev_tick, "legato" if is_legato else "next_note")
-
-            if step.transposes is not None and ch < len(step.transposes):
-                tr_semi = step.transposes[ch]
-            elif has_order_transposes and 0 <= cell.order_idx < sub.orders.n_orders:
-                tr_semi = sub.orders.get_transpose(cell.order_idx, ch)
-            else:
-                tr_semi = 0
-
-            eff_note, midi_note = _resolve_note_pitch(raw_note, tr_semi)
-            eff_inst = (
-                last_inst[ch]
-                if ctrl.hold_instrument
-                else (cell.instrument if cell.instrument is not None else last_inst[ch])
-            )
-            eff_vol = cell.volume if cell.volume is not None else last_vol[ch]
-            active_fx = tuple(fx for fx in cell.effects if fx is not None)
-
-            slot = _PendingNoteSlot(
-                start_seconds=ev_sec,
-                start_tick=ev_tick,
-                order_idx=cell.order_idx,
-                row=cell.row,
-                channel=ch,
-                note=eff_note,
-                midi_note=midi_note,
-                instrument=eff_inst,
-                volume=eff_vol,
-                effects=active_fx,
-                chip=chips[ch],
-                subsong=sub_idx,
-                loop_iteration=step.loop_iteration,
-                is_legato=is_legato,
-            )
-            active[ch] = slot
-            ordered_queue.append(slot)
-
-        yield from _flush_ready()
+            yield from state.flush_ready()
 
         if sec_limit is not None and row_end >= sec_limit - sec_eps:
             frac_ticks = int(round((sec_limit - row_start) / tick_dur)) if tick_dur > 0.0 else 0
             end_tick = running_tick + max(0, min(row_ticks, frac_ticks))
-            for ch in range(n_ch):
-                _close_channel(ch, sec_limit, end_tick, "max_seconds")
-            yield from _flush_ready()
+            state.close_all(sec_limit, end_tick, "max_seconds")
+            yield from state.flush_ready()
             stopped_by_max_sec = True
             break
 
@@ -445,6 +602,5 @@ def _iter_song_note_events(
         last_end_sec = row_end
 
     if not stopped_by_max_sec:
-        for ch in range(n_ch):
-            _close_channel(ch, last_end_sec, running_tick, "song_end")
-        yield from _flush_ready()
+        state.close_all(last_end_sec, running_tick, "song_end")
+        yield from state.flush_ready()

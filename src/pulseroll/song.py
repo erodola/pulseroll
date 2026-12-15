@@ -28,6 +28,8 @@ from .timeline import LegatoMode, NoteEvent, _CellNoteControls, _iter_song_note_
 from .timing import (
     TimingEvent,
     TimingSetup,
+    _EMPTY_OUTCOME,
+    _LoopTracker,
     _PlaybackOutcome,
     _simulate_with_outcome,
     _validate_playback_options,
@@ -73,6 +75,7 @@ class Song(ABC):
     GLOBAL_EFFECT_CODES: frozenset[str] = frozenset()
     MAX_INSTRUMENTS: int = 256
     IMMUTABLE_SHARED_TRACK_ZERO: bool = False
+    _HOLD_INSTRUMENT_VALUE: int | None = None
     _EFFECT_DECODER: ClassVar[staticmethod[[Effect], EffectInfo] | None] = None
 
     def __init__(
@@ -995,26 +998,51 @@ class Song(ABC):
     ) -> list[Effect]:
         """Collect all non-``None`` effects across channels at ``(order_idx, row)``."""
         fxs: list[Effect] = []
-        for ch in range(sub.n_channels):
-            tr = sub.get_track_at(order_idx, ch)
-            if tr is None or row >= tr.n_rows:
+        order_row = sub.orders._rows[order_idx]
+        tracks_banks = sub.tracks
+        for ch, tid in enumerate(order_row):
+            tr = tracks_banks[ch].get(tid)
+            if tr is None:
                 continue
-            for fx in tr.peek_cell(row).effects:
+            cell = tr._peek_fast(row)
+            if cell is None or not cell.effects:
+                continue
+            for fx in cell.effects:
                 if fx is not None and (not skip_codes or fx.code not in skip_codes):
                     fxs.append(fx)
         return fxs
 
     @staticmethod
+    def _collect_nonempty_row_cells(
+        sub: Subsong,
+        order_idx: int,
+        row: int,
+    ) -> tuple[tuple[int, int, int, Cell], ...]:
+        """Return ``(channel, order_idx, row, Cell)`` only for non-empty channels at ``(order_idx, row)``."""
+        order_row = sub.orders._rows[order_idx]
+        tracks_banks = sub.tracks
+        hits: list[tuple[int, int, int, Cell]] = []
+        for ch, tid in enumerate(order_row):
+            tr = tracks_banks[ch].get(tid)
+            if tr is None:
+                continue
+            cell = tr._peek_fast(row)
+            if cell is not None:
+                hits.append((ch, order_idx, row, cell))
+        return tuple(hits) if hits else ()
+
+    @staticmethod
     def _snapshot_row_cells(sub: Subsong, order_idx: int, row: int) -> tuple[CellView, ...]:
         """Build an immutable tuple of :class:`CellView` snapshots across all channels at ``(order_idx, row)``."""
+        order_row = sub.orders._rows[order_idx]
+        tracks_banks = sub.tracks
         row_cells: list[CellView] = []
-        for ch in range(sub.n_channels):
-            tid = sub.orders.get(order_idx, ch)
-            tr = sub.get_track(ch, tid)
-            if tr is None or row >= tr.n_rows:
+        for ch, tid in enumerate(order_row):
+            tr = tracks_banks[ch].get(tid)
+            cell = None if tr is None else tr._peek_fast(row)
+            if cell is None:
                 row_cells.append(CellView(order_idx, row, ch, tid, "", None, None, ()))
             else:
-                cell = tr.peek_cell(row)
                 row_cells.append(
                     CellView(
                         order_idx,
@@ -1055,7 +1083,7 @@ class Song(ABC):
         del subsong_idx, channel
         return self.system or None
 
-    def _extract_cell_note_controls(self, cell: CellView) -> _CellNoteControls:
+    def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         """Extract format-specific note delay, note cut, release, and legato controls from ``cell``."""
         del cell
         return _CellNoteControls()
@@ -1081,6 +1109,53 @@ class Song(ABC):
         del sub_idx, start_order, max_steps
         return outcome1
 
+    def _extra_subsong_has_notes(self, sub_idx: int, *, start_order: int | None = None) -> bool:
+        """Return ``True`` if an auxiliary chip (e.g. VT2 TurboSound ``second_chip``) carries notes."""
+        del sub_idx, start_order
+        return False
+
+    def _timing_setup_with_start(self, subsong_idx: int, start_order: int | None) -> TimingSetup:
+        """Build :class:`TimingSetup` for ``subsong_idx``, applying an optional ``start_order`` override."""
+        setup = self._timing_setup(subsong_idx)
+        if start_order is not None:
+            setup = _dc_replace(setup, start_order=start_order)
+        return setup
+
+    def _simulate_outcome(
+        self,
+        subsong_idx: int,
+        *,
+        start_order: int | None = None,
+        max_steps: int = 250_000,
+        steady_state_loops: bool = True,
+    ) -> _PlaybackOutcome:
+        """Run pass-1 playback simulation and return its :class:`_PlaybackOutcome` without row view churn."""
+        tracker = _LoopTracker(max_loops=1)
+        if type(self)._simulate_playback_rows is Song._simulate_playback_rows:
+            setup = self._timing_setup_with_start(subsong_idx, start_order)
+            for _ in _simulate_with_outcome(
+                setup,
+                max_loops=1,
+                max_steps=max_steps,
+                steady_state_loops=steady_state_loops,
+                tracker=tracker,
+                yield_rows=False,
+            ):
+                pass
+            return tracker.outcome if tracker.outcome is not None else _EMPTY_OUTCOME
+        for _ in self._simulate_playback_rows(
+            subsong_idx,
+            start_order=start_order,
+            max_loops=1,
+            max_steps=max_steps,
+            include_cells=False,
+            steady_state_loops=steady_state_loops,
+            tracker=tracker,
+            yield_steps=False,
+        ):
+            pass
+        return tracker.outcome if tracker.outcome is not None else _EMPTY_OUTCOME
+
     def _simulate_playback_rows(
         self,
         subsong_idx: int,
@@ -1089,22 +1164,28 @@ class Song(ABC):
         max_loops: int = 1,
         max_steps: int = 250_000,
         include_cells: bool = False,
-        outcome_out: list[_PlaybackOutcome] | None = None,
+        include_raw_cells: bool = False,
         steady_state_loops: bool = False,
+        tracker: _LoopTracker | None = None,
+        yield_steps: bool = True,
     ) -> Iterator[_SimulatedStep]:
         """Internal unified playback simulation hook supporting custom start order, multi-loop, and outcome tracking."""
         sub = self.subsongs[subsong_idx]
-        setup = self._timing_setup(subsong_idx)
-        if start_order is not None:
-            setup = _dc_replace(setup, start_order=start_order)
+        setup = self._timing_setup_with_start(subsong_idx, start_order)
         for played, loop_iter in _simulate_with_outcome(
             setup,
             max_loops=max_loops,
             max_steps=max_steps,
-            outcome_out=outcome_out,
             steady_state_loops=steady_state_loops,
+            tracker=tracker,
+            yield_rows=yield_steps,
         ):
             cells = self._snapshot_row_cells(sub, played.order_idx, played.row) if include_cells else ()
+            raw_cells = (
+                self._collect_nonempty_row_cells(sub, played.order_idx, played.row)
+                if include_raw_cells
+                else None
+            )
             yield _SimulatedStep(
                 row_view=PlaybackRowView(
                     visit_idx=played.visit_idx,
@@ -1118,6 +1199,7 @@ class Song(ABC):
                     cells=cells,
                 ),
                 loop_iteration=loop_iter,
+                raw_cells=raw_cells,
             )
 
     def _validate_start_order(self, sub: Subsong, start_order: int | None) -> int | None:
@@ -1211,6 +1293,16 @@ class Song(ABC):
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
         :param start_order: Optional 0-based order index overriding ``subsong.start_order``.
         """
+        if type(self).iter_playback_rows is Song.iter_playback_rows:
+            idx, sub = self._resolve_subsong(subsong)
+            steps_limit = validate_int(max_steps, min_value=1, name="max_steps")
+            start_ord = self._validate_start_order(sub, start_order)
+            return self._simulate_outcome(
+                idx,
+                start_order=start_ord,
+                max_steps=steps_limit,
+                steady_state_loops=False,
+            ).total_seconds
         end = 0.0
         for row in self.iter_playback_rows(
             subsong=subsong,
@@ -1601,7 +1693,7 @@ class Song(ABC):
         limit = _containers.validate_max_decompressed_bytes(
             self._max_decompressed_bytes if max_decompressed_bytes is None else max_decompressed_bytes
         )
-        eff_name = _probe._detection_name(source, filename)
+        eff_name = _io.detection_name(source, filename)
         payload, _ = _containers.read_unwrapped_source(
             source,
             filename=eff_name,

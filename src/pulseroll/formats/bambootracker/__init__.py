@@ -151,5 +151,6 @@ def register() -> None:
             check_damaged=is_damaged_btm,
             probe=probe_btm,
             factory=BambooTrackerSong,
+            binary_prefixes=(b"BambooTrackerMod",),
         )
     )
