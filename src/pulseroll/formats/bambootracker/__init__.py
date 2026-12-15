@@ -137,7 +137,6 @@ __all__ = [
     "is_damaged_btm",
     "is_valid_btm",
     "probe_btm",
-    "register",
 ]
 
 

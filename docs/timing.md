@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Each format translates its native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)`, and `simulate()` executes the frame clock, groove cycle, pattern-loop, jump/break, and loop-detection state machine:
+Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `RADSong`, and `A2MSong`) override `Song.iter_playback_rows()` directly while exposing the exact same `PlaybackRowView` and `get_duration()` interface:
 
 ```python
 from pulseroll import load_song
@@ -92,7 +92,7 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 ### GoatTracker 2 (`.sng`)
 
 - **Per-channel frame sequencer**: `GoatTrackerSong.iter_playback_rows()` runs GoatTracker 2's two-phase per-channel frame/tick sequencer directly, modeling independent per-channel order lists, pattern repeats (`0xD0..0xDF`), variable pattern lengths (`1..128`), and per-channel vs global tempo synchronization.
-- **Clock & multi-speed**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`, e.g. `2` for 2x-speed 100 Hz SID tunes). Default tempo is `6 * speed_multiplier` ticks per row (or `instruments[62].ad` when instrument 63 has `ad >= 2` and `wave_ptr == 0`).
+- **Clock & multi-speed**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`, e.g. `2` for 2x-speed 100 Hz SID tunes). Default tempo is `6 * speed_multiplier` ticks per row; when instrument 63 (`instruments[62]`) has `wave_ptr == 0` and `ad >= 2`, initial tempo is `3` ticks per row for `ad == 2` (matching `F02`) or `ad` ticks per row for `ad >= 3`.
 - **Effects**:
   - `F00`–`F7F`: Global tempo across all channels (`F03`–`F7F` set `val` ticks/row; `F02` sets 3 ticks/row; `F00`/`F01` enable funktempo).
   - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
@@ -101,15 +101,15 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False):
 ### BambooTracker (`.btm`)
 
 - **Tempo vs groove modes**:
-  - In tempo mode (`use_tempo=True`), row duration is governed by `tempo` (BPM) and `speed` (ticks per row) with effective tick rate `tempo / 2.5` Hz (`150 BPM -> 60.0 Hz`, `125 BPM -> 50.0 Hz`).
+  - In tempo mode (`use_tempo=True`), row duration is governed by `tempo` (BPM) and `speed` (ticks per row) with effective tick rate `min(tempo / 2.5, tick_frequency * speed)` Hz (`150 BPM -> 60.0 Hz`, `125 BPM -> 50.0 Hz`, respecting the hardware 1-interrupt-tick floor at high tempos).
   - In groove mode (`use_tempo=False` or after `0Oxx`), tempo is bypassed and ticks advance directly at the module's interrupt `tick_frequency` (default `60` Hz NTSC or `50` Hz PAL) using the selected groove's per-row tick counts.
 - **Effects**:
-  - `0F01`–`0F1F`: Exits groove mode, sets scalar speed to `xx`, and restores tick rate `tempo / 2.5` Hz.
-  - `0F20`–`0FFF`: Exits groove mode, sets BPM tempo to `xx`, and updates tick rate to `xx / 2.5` Hz.
+  - `0F01`–`0F1F`: Exits groove mode, sets scalar speed to `xx`, and restores tick rate `min(tempo / 2.5, tick_frequency * speed)` Hz.
+  - `0F20`–`0FFF`: Exits groove mode, sets BPM tempo to `xx`, and updates tick rate to `min(xx / 2.5, tick_frequency * speed)` Hz.
   - `0Oxx`: Enters groove mode using `grooves[xx]` (when `xx < len(grooves)`) at `tick_frequency` Hz.
   - `0Bxx`: Jumps to order `xx`.
   - `0Dxx`: Breaks to row `xx` of the next order.
-  - `0Cxx`: Halts playback immediately.
+  - `0Cxx`: Halts playback after executing the current row's full tick duration (`arg=0`), unlike FamiTracker `Cxx`, Furnace `FFxx`, and AHX `F00` which halt immediately with `0` row ticks.
 
 ### Reality AdLib Tracker (`.rad`)
 

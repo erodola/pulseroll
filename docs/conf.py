@@ -81,10 +81,13 @@ def _autodoc_process_signature(
     signature: str | None,
     return_annotation: str | None,
 ) -> tuple[str | None, str | None]:
-    """Replace internal ``TSong`` TypeVar with public ``Song`` in rendered signatures."""
+    """Normalize internal ``TSong`` TypeVar and dataclass ``<factory>`` sentinels in rendered signatures."""
     del app, what, name, obj, options
-    if signature is not None and "TSong" in signature:
-        signature = signature.replace("TSong", "Song")
+    if signature is not None:
+        if "TSong" in signature:
+            signature = signature.replace("TSong", "Song")
+        if "<factory>" in signature:
+            signature = signature.replace("<factory>", "...")
     if return_annotation is not None and "TSong" in return_annotation:
         return_annotation = return_annotation.replace("TSong", "Song")
     return signature, return_annotation

@@ -22,7 +22,6 @@ __all__ = [
     "HVLSong",
     "PListEntry",
     "decode_ahx_effect",
-    "register",
 ]
 
 

@@ -9,7 +9,7 @@ from typing import Any
 
 from ._validation import encode_text_once, validate_int
 from .errors import FormatError, TruncatedDataError
-from .types import RawBlock  # noqa: F401 (re-exported for internal modules)
+from .types import RawBlock as RawBlock
 
 __all__: list[str] = []
 

@@ -2,26 +2,58 @@
 
 `pulseroll` provides format-faithful, zero-dependency Python primitives for inspecting, editing, timing, diffing, and saving chip-tracker modules.
 
-## Probing and Loading
+## Probing, Loading & Streams
+
+Every path-based function accepts `str`, `bytes` (filesystem path), `os.PathLike`, or a readable binary stream (`BinaryIO`, seekable or non-seekable). For raw in-memory `bytes` / `bytearray` / `memoryview` payloads, use `load_song_from_bytes()`, `probe_bytes()`, and `detect_format_from_bytes()`.
 
 ```python
+import io
 from pulseroll import detect_format, load_song, load_song_from_bytes, probe_file
 
 # Lightweight two-stage format detection & probing (no full parse)
 fmt = detect_format("demo.fur")          # "fur"
 info = probe_file("demo.fur")            # ProbeResult(supported=True, ...)
 
-# Load from path, PathLike, or binary stream (seekable or non-seekable)
+# Load from path, PathLike, or binary stream (explicit filename wins over stream.name)
 song = load_song("demo.fur")
-
-# Load from in-memory bytes (filename hint wins over stream.name)
 raw = song.to_bytes()
-song2 = load_song_from_bytes(raw, filename="demo.fur")
+from_stream = load_song(io.BytesIO(raw), filename="demo.fur")
+
+# Load directly from in-memory bytes/bytearray/memoryview
+from_bytes = load_song_from_bytes(raw, filename="demo.fur")
 ```
 
-## Uniform Coordinates & Editing
+Note that `song.save(target)` and `song.to_bytes()` always serialize in the song's native format (changing the output filename extension does not convert between formats).
 
-Every cell accessor uses the same `(order_idx, row, channel)` coordinate order, 0-based instrument indices (`None` = empty), and variable per-channel effect columns:
+## Inspecting Metadata, Views & ASCII Pattern Dumps
+
+Every `Song` exposes uniform top-level metadata (`title`, `author`, `system`, `tracker`, `n_channels`, `n_orders`, `n_rows`, `n_subsongs`, `instruments`, `subsongs`, `orders`), a read-only `SongView` snapshot via `song.view()`, and tracker-style ASCII rendering via `song.to_ascii()`:
+
+```python
+from pulseroll import load_song
+
+song = load_song("demo.fur")
+view = song.view()
+print(
+    view.format,
+    view.title,
+    view.author,
+    view.n_channels,
+    view.n_subsongs,
+    view.n_instruments,
+    view.n_samples,
+)
+print("Orders:", len(song.orders), "Subsongs:", len(song.subsongs))
+
+# Render the active (or specified) subsong as compact tracker-style ASCII
+ascii_text = song.to_ascii(subsong=0, order_only=True, include_headers=True)
+```
+
+`SongView` provides `format`, `title`, `author`, `system`, `tracker`, `n_subsongs`, `n_channels`, `n_instruments`, `n_used_instruments`, `n_wavetables`, `n_samples`, and `subsongs` (a tuple of `SubsongView` objects).
+
+## Uniform Coordinates, Effects & Editing
+
+Every cell accessor uses the same `(order_idx, row, channel)` coordinate order, 0-based instrument indices (`None` = empty), and variable per-channel effect columns. Pass `""` to clear a note or `None` to clear an instrument, volume, or effect slot.
 
 ```python
 from pulseroll import FurnaceSong
@@ -31,23 +63,48 @@ song.subsong.effect_columns[0] = 2
 song.set_note(0, 0, 0, "C-4", instrument=0, volume=15, effect="0481")
 song.set_effect(0, 0, 0, "0A0F", column=1)
 
-# Inspect read-only views
-view = song.view()
+# Inspect a cell
 cell = song.get_cell(0, 0, 0)
-print(cell.note, cell.instrument, cell.effects)
+print(cell.note, cell.instrument, cell.volume, cell.effects)
 
-# Transpose pitch notes atomically across a channel/order slice
-song.transpose(+2, channels=[0])
+# Transpose pitch notes atomically across channel, order, and subsong slices
+song.transpose(+2, channels=[0], orders=[0], subsong=0)
 
 # Clean up unreferenced tracks or instruments
 song.remove_unused_tracks()
 song.remove_unused_instruments()
 ```
 
+### `if_occupied` Modes & Global-Effect Overwrite Protection
+
+`Song.set_effect(order_idx, row, channel, effect, *, column=0, if_occupied="replace", subsong=None)` supports four collision policies when the target effect column is already occupied:
+
+- `"replace"` (default): overwrites the target column, **unless** it holds a global timing/flow-control effect (such as `0Bxx`/`0Dxx`/`0Fxx`/`FFxx` in Furnace or `Bxx`/`Cxx`/`Dxx`/`Fxx` in FamiTracker) and the replacement is from a different effect family — in which case `ValueError` is raised to prevent accidental timing corruption.
+- `"free_column"`: searches for the next empty effect column on the same channel (within `subsong.effect_columns[channel]`) and raises `ValueError` if none is free.
+- `"free_channel"`: searches across channels on the same row for a free effect column (useful when placing global speed/jump commands).
+- `"raise"`: always raises `ValueError` if the target column is occupied.
+
+## Per-Format Creation & Editing Quick Reference
+
+All 10 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
+
+| Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
+|---|---|---|---|---|---|
+| `FurnaceSong` | `chips`, `n_rows`, `title`, `author`, `tick_hz`, `speeds`, `compressed` | 4 chars (`"0481"`, `"0B00"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..8` FX cols; supports `FREQ:<u32>` notes |
+| `FTMSong` | `expansion`, `n163_channels`, `n_rows`, `title`, `author`, `machine`, `speed`, `tempo`, `variant` | 3 chars (`"F06"`, `"442"`) | `"cut"`, `"release"`, `"echo"`, `"^1"`–`"^3"` | `0..15` | `1..4` FX cols; noise ch uses `"0-#"`..`"F-#"` |
+| `AHXSong` | `n_rows`, `title`, `speed_multiplier` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Shared `track_pool`; track `0` is immutable empty track; assign non-zero track first; no wire `author` |
+| `HVLSong` | `n_channels` (`4..16`), `n_rows`, `title`, `speed_multiplier`, `mixgain`, `stereo_mode` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Same shared-pool & track-`0` rules as `AHXSong`; 2 FX cols |
+| `DMFSong` | `system_id`, `n_rows`, `title`, `author`, `time_base`, `tick_time_1`, `tick_time_2`, `compressed` | 4 chars (`"0481"`, `"0906"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..4` FX cols; single subsong |
+| `VT2Song` | `n_rows`, `title`, `author`, `note_table`, `chip_freq`, `int_freq`, `speed` | 4 chars (`"1020"`, `"B006"`) | `"off"` | `1..15` | Whole-pattern orders: every order row must repeat `[p, p, p]` across all 3 channels; attach `second_chip` for 6-ch TurboSound |
+| `GoatTrackerSong` | `n_channels` (`3` or `6`), `n_rows`, `pal`, `speed_multiplier` | 3 chars (`"110"`, `"F06"`) | `"off"`, `"keyon"` | `None` (unsupported) | Shared pattern pool + native `GoatOrderList` (`order_lists`) repeats (`1..17`) & sticky transposes |
+| `BambooTrackerSong` | `song_type`, `n_rows`, `tick_frequency`, `tempo`, `speed`, `title`, `author` | 4 chars (`"0037"`, `"0F06"`) | `"off"`, `"cut"`, `"^0"`–`"^3"` | `0..255` | `1..4` FX cols; 16 (Standard) or 19 (FM3 Exp.) ch |
+| `RADSong` | `speed`, `bpm`, `slow_timer`, `description` | 3 chars (`"F06"`, `"D00"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*9`); `order_jumps` for `0x80\|target` jumps; no wire `title`/`author` |
+| `A2MSong` | `n_channels` (`1..20`), `n_rows`, `tempo`, `speed`, `flag_4op`, `title`, `author` | 3 chars (`"F06"`, `"ZC2"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*n_ch`); 2 FX cols; `order_jumps` synced across order edits |
+
 ## Multi-Subsong & Shared Track Pools
 
-- **Per-channel track banks** (Furnace, FamiTracker, DefleMask, Vortex Tracker II, BambooTracker, Reality AdLib Tracker, AdLib Tracker II): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]`.
-- **Shared track pools** (AHX, HivelyTracker, GoatTracker 2): All channels and subsongs share a global track pool (`song.track_pool` in AHX/HVL with immutable empty track `0`; shared pattern pool in `GoatTrackerSong` paired with native per-channel `GoatOrderList` repeats and sticky transposes).
+- **Per-channel track banks** (Furnace, FamiTracker, DefleMask, BambooTracker): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]` (read via `orders[order_idx, channel]` or `orders.get(order_idx, channel)` and written via `orders[order_idx, channel] = idx` or `orders.set(order_idx, channel, idx)`). Whole-pattern formats (Vortex Tracker II, RAD, AdLib Tracker II) project onto the same `OrderMatrix` interface with uniform per-row pattern indices (`[p] * n_channels`).
+- **Shared track pools** (AHX, HivelyTracker, GoatTracker 2): All channels and subsongs share a global track pool (`song.track_pool` in AHX/HVL with immutable empty track `0`; shared pattern pool in `GoatTrackerSong` paired with native per-channel `GoatOrderList` repeats and sticky transposes). In AHX/HVL, additional subsongs are `start_order` entry points into the shared `OrderMatrix`.
 
 ```python
 from pulseroll import HVLSong, Track
@@ -83,6 +140,11 @@ floats = smp.to_floats()
 ## Structural Diffing & Saving
 
 ```python
+from pulseroll import FurnaceSong
+
+song = FurnaceSong(n_rows=16, title="Diff Demo")
+song.set_note(0, 0, 0, "C-4", instrument=0)
+
 other = song.copy()
 other.set_note(0, 4, 0, "E-4")
 

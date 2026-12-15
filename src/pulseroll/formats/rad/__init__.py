@@ -93,7 +93,6 @@ __all__ = [
     "probe_rad",
     "rad_effect_code_from_int",
     "rad_effect_int_from_code",
-    "register",
     "serialize_rad",
     "validate_rad_effect",
 ]

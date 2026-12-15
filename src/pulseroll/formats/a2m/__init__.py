@@ -78,7 +78,6 @@ __all__ = [
     "is_valid_a2m",
     "load_a2m_into",
     "probe_a2m",
-    "register",
     "serialize_a2m",
     "validate_a2m_effect",
 ]

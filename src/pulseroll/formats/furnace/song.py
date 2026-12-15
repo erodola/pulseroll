@@ -6,11 +6,11 @@ import os
 from collections.abc import Sequence
 from typing import BinaryIO
 
-from ..._binary import RawBlock
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
+from ...types import RawBlock
 from .blocks import (
     CANONICAL_FUR_VERSION,
     FurnaceSubsong,

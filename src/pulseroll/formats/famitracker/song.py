@@ -6,12 +6,11 @@ import os
 from typing import BinaryIO, Literal
 
 from ... import _io
-from ..._binary import RawBlock
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import Subsong
+from ...types import RawBlock, Subsong
 from .blocks import (
     CANONICAL_FTM_VERSION,
     EXP_N163,

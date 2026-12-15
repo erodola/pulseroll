@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-15
+
+First stable production release of `pulseroll`, freezing the `v1.x` Semantic Versioning public API across all 10 supported chip-tracker formats (`#83`, `#102`, `#112`).
+
+### Documentation & Package Metadata (`#83`, `#102`)
+- **Reference-grade `README.md` overhaul**: added a comprehensive 10-format capability matrix, copy-pasteable Quick Start examples (probe/load/inspect/ASCII, edit/transpose/diff/save, in-memory bytes & binary streams), a Performance/Memory/Laziness guide, Verification & Compatibility summary, `v1.x` SemVer stability policy, and 100% PyPI-safe absolute URLs.
+- **Usage, format, and timing docs overhaul (`docs/`)**:
+  - Documented `song.to_ascii()`, `SongView` fields, top-level inspection attributes, `if_occupied` collision modes and global-effect overwrite protection, `transpose(..., orders=..., subsong=...)`, native-format `save()` semantics, and a complete 10-format Creation & Editing Quick Reference table in `docs/usage.md`.
+  - Updated `docs/formats.md` (GoatTracker 2 repeat range `1..17`, FamiTracker `TUNING` block) and `docs/timing.md` (`iter_playback_rows()` overrides for `GoatTrackerSong`/`RADSong`/`A2MSong`, GoatTracker 2 instrument-63 `ad == 2` edge case, BambooTracker 1-interrupt-tick floor and end-of-row `0Cxx` halt semantics).
+  - Normalized dataclass `<factory>` sentinels in `docs/conf.py` so Sphinx renders clean clickable cross-references with zero literal `~pulseroll.*` tilde leaks and 100% coverage of all 171 exports in `pulseroll.__all__`.
+- **Production classifiers & repository metadata**: added `Development Status :: 5 - Production/Stable` in `pyproject.toml` and refreshed GitHub repository About description, docs homepage, and topics.
+
+### Security & Pre-`v1.0.0` Polish (`#112`)
+- **Furnace `INS2` `NE`/`SM`/`GB` budget enforcement**: charged decoded `NE` DPCM map, `SM` sample map, and `GB` hardware sequence entries against the cumulative memory budget inside `_parse_ne_feature()`, `_parse_sm_feature()`, and `_parse_gb_feature()`.
+- **Legacy `FurnaceInstrument` `dataclasses.replace()` fix**: ensured `serialize_instrument_block()` patches `legacy_raw` whenever `_legacy_snapshot` is `None` (such as after `dataclasses.replace(inst, name=...)`), rather than silently keeping stale raw bytes.
+- **Strict `mypy` & SemVer cleanup**: switched `_binary.py` to an explicit PEP 484 `RawBlock as RawBlock` re-export, updated internal Furnace/FamiTracker imports to `...types`, removed internal `"register"` bootstrap hooks from all 9 `pulseroll.formats.<fmt>.__all__` lists, removed unused `PathOrStream` in `_io.py`, and enforced `DEFAULT_MAX_DECOMPRESSED_BYTES` on uncompressed `.fur` inputs in `_peek_fur_info_tag()` / `probe_bytes()`.
+
 ## [0.9.9] - 2026-12-15
 
 Pre-`v1.0.0` public API freeze, cross-format consistency audit, Sphinx leak cleanup, and final `v0.9.8` red-team & I/O memory hardening (`#82`, `#101`, `#109`, `#110`).
