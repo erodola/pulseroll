@@ -101,22 +101,27 @@ def _hvl_header_problem(data: bytes) -> str | None:
 
 
 def is_valid_ahx(data: bytes) -> bool:
+    """Stage-1 header validation for AHX (``THX\\x00`` / ``THX\\x01``) modules."""
     return _ahx_header_problem(data) is None
 
 
 def is_damaged_ahx(data: bytes) -> bool:
+    """Stage-2 damaged signature check for truncated or corrupt AHX modules."""
     return len(data) >= 4 and data[:3] == b"THX" and data[3] <= 2
 
 
 def is_valid_hvl(data: bytes) -> bool:
+    """Stage-1 header validation for HivelyTracker (``HVL\\x00`` / ``HVL\\x01``) modules."""
     return _hvl_header_problem(data) is None
 
 
 def is_damaged_hvl(data: bytes) -> bool:
+    """Stage-2 damaged signature check for truncated or corrupt HivelyTracker modules."""
     return len(data) >= 4 and data[:3] == b"HVL" and data[3] <= 1
 
 
 def probe_ahx(path: str, data: bytes) -> ProbeResult:
+    """Lightweight two-stage probe for AHX (``.ahx``) modules."""
     problem = _ahx_header_problem(data)
     if problem is not None:
         return ProbeResult(path, "ahx", False, "AHXSong", (), (problem,), {})
@@ -137,6 +142,7 @@ def probe_ahx(path: str, data: bytes) -> ProbeResult:
 
 
 def probe_hvl(path: str, data: bytes) -> ProbeResult:
+    """Lightweight two-stage probe for HivelyTracker (``.hvl``) modules."""
     problem = _hvl_header_problem(data)
     if problem is not None:
         return ProbeResult(path, "hvl", False, "HVLSong", (), (problem,), {})

@@ -28,6 +28,7 @@ class FurnaceSong(Song):
     """Furnace ``.fur`` multi-chip tracker module."""
 
     FORMAT_NAME = "fur"
+    FILE_EXTENSIONS = (".fur",)
     MAX_EFFECT_COLUMNS = 8
     EFFECT_CODE_WIDTH = 2
     ALLOW_MISSING_EFFECT_PARAM = True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy as _copy
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import overload
 
 from ._validation import validate_bool, validate_float, validate_int, validate_optional_int
@@ -12,6 +13,7 @@ from .effects import Effect
 __all__ = [
     "Cell",
     "OrderMatrix",
+    "RawBlock",
     "Subsong",
     "Track",
 ]
@@ -746,3 +748,54 @@ class Subsong:
     def copy(self) -> Subsong:
         """Return a deep copy of this subsong, preserving subclass fields and shared track pools."""
         return _copy.deepcopy(self)
+
+
+@dataclass(slots=True)
+class RawBlock:
+    """Pass-through raw block cache enforcing the exact-length preservation invariant.
+
+    Raw bytes are only retained when the stored payload length exactly matches
+    the expected length (never caching truncated or short-read blocks). Any
+    mutation to decoded fields must call :meth:`invalidate`.
+    """
+
+    tag: bytes
+    payload: bytes | None
+    exact: bool
+
+    @classmethod
+    def capture(
+        cls,
+        tag: bytes,
+        data: bytes | bytearray | memoryview,
+        *,
+        expected_len: int | None = None,
+    ) -> RawBlock:
+        """Capture raw bytes only if ``len(data)`` matches ``expected_len`` (when provided)."""
+        if not isinstance(tag, bytes):
+            raise TypeError(f"Expected bytes for tag, got {type(tag).__name__}.")
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(f"Expected bytes-like object for data, got {type(data).__name__}.")
+        if expected_len is not None:
+            expected = validate_int(expected_len, min_value=0, name="expected_len")
+            if len(data) != expected:
+                return cls(tag=tag, payload=None, exact=False)
+        return cls(tag=tag, payload=bytes(data), exact=True)
+
+    @property
+    def can_passthrough(self) -> bool:
+        """Return True only when complete, unedited raw bytes are safe to write back verbatim."""
+        return self.exact and self.payload is not None
+
+    def invalidate(self) -> None:
+        """Drop cached raw bytes after a decoded field has been mutated."""
+        self.payload = None
+        self.exact = False
+
+    def __copy__(self) -> RawBlock:
+        return RawBlock(self.tag, self.payload, self.exact)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> RawBlock:
+        clone = RawBlock(self.tag, self.payload, self.exact)
+        memo[id(self)] = clone
+        return clone

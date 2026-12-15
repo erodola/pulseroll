@@ -33,6 +33,7 @@ class VT2Song(Song):
     """
 
     FORMAT_NAME = "vt2"
+    FILE_EXTENSIONS = (".vt2",)
     MAX_EFFECT_COLUMNS = 1
     EFFECT_CODE_WIDTH = 2
     ALLOW_MISSING_EFFECT_PARAM = False

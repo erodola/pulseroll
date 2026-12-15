@@ -258,8 +258,8 @@ def test_audit_regressions_furnace_roundtrip_timing_and_validation() -> None:
         name="Old",
         type=0,
         legacy_raw=RawBlock.capture(b"INST", b"\x63\x00\x00\x00Old\x00"),
-        _legacy_snapshot=("Old", 0),
     )
+    legacy_inst._legacy_snapshot = ("Old", 0)
     legacy_inst.name = "Renamed"
     s_leg = FurnaceSong(n_rows=4, compressed=False)
     s_leg.instruments = [legacy_inst]

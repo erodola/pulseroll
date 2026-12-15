@@ -27,6 +27,7 @@ class DMFSong(Song):
     """DefleMask (``.dmf``) multi-system tracker module."""
 
     FORMAT_NAME = "dmf"
+    FILE_EXTENSIONS = (".dmf",)
     MAX_EFFECT_COLUMNS = 4
     EFFECT_CODE_WIDTH = 2
     ALLOW_MISSING_EFFECT_PARAM = True

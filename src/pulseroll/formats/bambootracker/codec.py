@@ -245,6 +245,7 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
 
     meta: dict[str, object] = {"version": format_bcd_version(version), "version_bcd": version}
     grooves_count = 1
+    seen_groove_section = False
     seen_song_section = False
     subsong_groove_refs: list[tuple[bool, int]] = []
     try:
@@ -401,6 +402,9 @@ def probe_btm(path: str, data: bytes) -> ProbeResult:
                     else:
                         raise FormatError(f"Unknown INSTPROP property ID 0x{prop_id:02X}.")
             elif tag == b"GROOVE  ":
+                if seen_groove_section:
+                    raise FormatError("Duplicate GROOVE section in BambooTracker module.")
+                seen_groove_section = True
                 if r.tell() + 1 > end:
                     raise TruncatedDataError("Truncated GROOVE section count.")
                 grv_cnt = r.read_u8() + 1
@@ -753,6 +757,7 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
     properties = BTMProperties()
     samples_map: dict[int, BTMADPCMSample] = {}
     grooves: list[list[int]] = [[6, 6]]
+    seen_groove_section = False
     subsongs: list[BTMSubsong] = []
     extra_sections: list[BTMRawSection] = []
 
@@ -1063,6 +1068,9 @@ def load_btm_into(song: BambooTrackerSong, data: bytes) -> None:
                     raise FormatError(f"Unknown INSTPROP property ID 0x{prop_id:02X}.")
 
         elif tag == b"GROOVE  ":
+            if seen_groove_section:
+                raise FormatError("Duplicate GROOVE section in BambooTracker module.")
+            seen_groove_section = True
             if r.tell() + 1 > sec_end:
                 raise TruncatedDataError("Truncated GROOVE section count.")
             grv_cnt = r.read_u8() + 1

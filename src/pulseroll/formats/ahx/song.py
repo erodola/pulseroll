@@ -166,6 +166,7 @@ class AHXSong(_AHXBaseSong):
     """AHX (``.ahx``) 4-channel Amiga chip-synth tracker module."""
 
     FORMAT_NAME = "ahx"
+    FILE_EXTENSIONS = (".ahx",)
     MAX_EFFECT_COLUMNS = 1
     MAX_INSTRUMENTS = 63
     _DIFF_SKIP = frozenset({"format_version", "track_pool", "_speed_multiplier", "mixgain", "stereo_mode"})
@@ -201,6 +202,7 @@ class HVLSong(_AHXBaseSong):
     """HivelyTracker (``.hvl``) 4–16 channel stereo chip-synth tracker module."""
 
     FORMAT_NAME = "hvl"
+    FILE_EXTENSIONS = (".hvl",)
     MAX_EFFECT_COLUMNS = 2
     MAX_INSTRUMENTS = 64
 

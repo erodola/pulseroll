@@ -754,7 +754,7 @@ def decompress_lzh(data: bytes, max_output: int) -> bytes:
                     copy_idx = (copy_idx + take) & dic_mask
                     r += take
                     copy_rem -= take
-                elif period <= 64 and take > period:
+                elif take > period:
                     if copy_idx + period <= dic_size:
                         pat = bytes(ring[copy_idx : copy_idx + period])
                     else:

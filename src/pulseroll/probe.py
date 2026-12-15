@@ -94,6 +94,8 @@ def _ensure_builtins_registered() -> None:
 def _detection_name(source: object, filename: str) -> str:
     if _io.is_reader(source):
         return _io.stream_name(source, filename)
+    if isinstance(source, bytes) and b"\x00" in source:
+        _io._validate_path_source(source)
     if filename:
         return os.fsdecode(filename)
     if isinstance(source, (str, bytes, os.PathLike)):
