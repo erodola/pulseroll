@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from pulseroll import (
+    BTM_SONG_FM3_EXPANDED,
+    DMF_SYSTEM_GENESIS,
     A2MSong,
     AHXSong,
     BambooTrackerSong,
@@ -20,6 +22,7 @@ from pulseroll import (
     FurnaceSong,
     GoatTrackerSong,
     HVLSong,
+    NoteEvent,
     RADSong,
     Song,
     VT2Song,
@@ -28,6 +31,7 @@ from pulseroll import (
     save_song_midi,
     song_to_midi,
 )
+from pulseroll.midi import _encode_events_to_smf, _encode_vlq
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -312,21 +316,156 @@ def test_btm_fm_attenuation_volume_normalization() -> None:
 
 
 def test_midi_pitch_bend_fine_pitch() -> None:
-    ftm = FTMSong(n_rows=6)
+    # FTM Pxx is persistent across subsequent notes until explicitly changed/reset with P80
+    ftm = FTMSong(n_rows=8)
     ftm.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("P", 0xC0)])  # +64 -> +0.5 semitone
-    ftm.set_note(0, 2, 0, "D-4", instrument=0)  # resets to center 8192
-    ftm.set_note(0, 4, 0, "cut")
+    ftm.set_note(0, 2, 0, "D-4", instrument=0)  # detune persists (no reset emitted)
+    ftm.set_cell(0, 4, 0, note="E-4", instrument=0, effects=[Effect("P", 0x80)])  # explicit center reset
+    ftm.set_note(0, 6, 0, "cut")
 
     smf = _parse_smf(ftm.to_midi(include_pitch_bend=True))
     _assert_valid_note_pairing(smf)
     bends = [
-        (e.data[1] << 7) | e.data[0]
+        (e.tick, (e.data[1] << 7) | e.data[0])
         for e in smf.tracks[1].events
         if e.kind == "pitch_bend" and isinstance(e.data, tuple)
     ]
     assert len(bends) == 2
-    assert bends[0] == 8192 + 2048
-    assert bends[1] == 8192
+    assert bends[0][1] == 8192 + 2048
+    assert bends[1][1] == 8192
+    # Reset happens at row 4, NOT at row 2!
+    note_ticks = [e.tick for e in smf.tracks[1].events if e.kind == "note_on"]
+    assert bends[1][0] == note_ticks[2]
+
+    # Format-aware pitch bend: A2M Pxx, RAD Pxx, VT2 E5xx must NOT emit pitch bend;
+    # BTM 0Pxx DOES emit pitch bend while unknown BTM E5xx does NOT; Furnace/DMF E5xx DO emit.
+    a2m = A2MSong()
+    a2m.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("P", 0x12)])
+    assert not any(e.kind == "pitch_bend" for e in _parse_smf(a2m.to_midi(include_pitch_bend=True)).tracks[1].events)
+
+    rad = RADSong()
+    rad.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("P", 0x50)])
+    assert not any(e.kind == "pitch_bend" for e in _parse_smf(rad.to_midi(include_pitch_bend=True)).tracks[1].events)
+
+    vt2 = VT2Song(n_rows=4)
+    vt2.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("E5", 0x00)])
+    assert not any(e.kind == "pitch_bend" for e in _parse_smf(vt2.to_midi(include_pitch_bend=True)).tracks[1].events)
+
+    btm = BambooTrackerSong(n_rows=6)
+    btm.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("0P", 0x40)])
+    btm.set_cell(0, 2, 0, note="D-4", instrument=0, effects=[Effect("E5", 0xC0)])
+    btm_bends = [
+        (e.data[1] << 7) | e.data[0]
+        for e in _parse_smf(btm.to_midi(include_pitch_bend=True)).tracks[1].events
+        if e.kind == "pitch_bend" and isinstance(e.data, tuple)
+    ]
+    assert btm_bends == [8192 - 2048]
+
+    fur = FurnaceSong(chips=[FurnaceChip(0x83, 6)], n_rows=4)
+    fur.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("E5", 0xC0)])
+    fur_bends = [
+        (e.data[1] << 7) | e.data[0]
+        for e in _parse_smf(fur.to_midi(include_pitch_bend=True)).tracks[1].events
+        if e.kind == "pitch_bend" and isinstance(e.data, tuple)
+    ]
+    assert fur_bends == [8192 + 2048]
+
+
+def test_v131_midi_fm_volume_ceilings_vlq_multiport_overlap_and_vt2_save(tmp_path: Path) -> None:
+    # 1. Furnace & DMF FM volume ceilings preserve relative FM dynamics
+    dmf = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=4)
+    dmf.set_note(0, 0, 0, "C-4", instrument=0, volume=15)   # FM ch0: 15/127 -> CC7=15
+    dmf.set_note(0, 0, 1, "C-4", instrument=0, volume=127)  # FM ch1: 127/127 -> CC7=127
+    dmf.set_note(0, 0, 6, "C-4", instrument=0, volume=15)   # PSG ch6: 15/15 -> CC7=127
+    dmf_smf = _parse_smf(dmf.to_midi())
+    _assert_valid_note_pairing(dmf_smf)
+    dmf_cc0 = [e.data[1] for e in dmf_smf.tracks[1].events if e.kind == "cc" and isinstance(e.data, tuple)]
+    dmf_cc1 = [e.data[1] for e in dmf_smf.tracks[2].events if e.kind == "cc" and isinstance(e.data, tuple)]
+    dmf_cc6 = [e.data[1] for e in dmf_smf.tracks[3].events if e.kind == "cc" and isinstance(e.data, tuple)]
+    assert dmf_cc0 == [15]
+    assert dmf_cc1 == [127]
+    assert dmf_cc6 == [127]
+
+    fur = FurnaceSong(chips=[FurnaceChip(0x83, 6)], n_rows=4)
+    fur.set_note(0, 0, 0, "C-4", instrument=0, volume=12)
+    fur_smf = _parse_smf(fur.to_midi())
+    fur_cc0 = [e.data[1] for e in fur_smf.tracks[1].events if e.kind == "cc" and isinstance(e.data, tuple)]
+    assert fur_cc0 == [12]
+
+    # 2. BambooTracker Rhythm (0..31), ADPCM (0..255), and FM3-expanded (n_fm=9)
+    btm_exp = BambooTrackerSong(n_rows=4, song_type=BTM_SONG_FM3_EXPANDED)
+    btm_exp.set_note(0, 0, 8, "C-4", instrument=0, volume=0)     # 9th FM op -> attenuation 0 -> 127
+    btm_exp.set_note(0, 0, 12, "C-4", instrument=0, volume=31)   # Rhythm ch -> 31/31 -> 127
+    btm_exp.set_note(0, 0, 18, "C-4", instrument=0, volume=128)  # ADPCM ch -> 128/255 -> 64
+    btm_smf = _parse_smf(btm_exp.to_midi())
+    assert [e.data[1] for e in btm_smf.tracks[1].events if e.kind == "cc" and isinstance(e.data, tuple)] == [127]
+    assert [e.data[1] for e in btm_smf.tracks[2].events if e.kind == "cc" and isinstance(e.data, tuple)] == [127]
+    assert [e.data[1] for e in btm_smf.tracks[3].events if e.kind == "cc" and isinstance(e.data, tuple)] == [64]
+
+    # 3. SMF 1.0 4-byte VLQ limit enforcement
+    assert _encode_vlq(0x0FFFFFFF) == b"\xFF\xFF\xFF\x7F"
+    with pytest.raises(ValueError, match="VLQ"):
+        _encode_vlq(0x10000000)
+    with pytest.raises(ValueError, match="VLQ"):
+        _encode_vlq(-1)
+    ftm_vlq = FTMSong(n_rows=8)
+    ftm_vlq.set_note(0, 0, 0, "C-4", instrument=0)
+    with pytest.raises(ValueError, match="VLQ"):
+        ftm_vlq.to_midi(ticks_per_beat=480, bpm=60_000_000.0)
+
+    # 4. Multi-port MIDI Port meta-events (FF 21 01 <port>) on >15 channels
+    a2m_18 = A2MSong()
+    for ch in range(18):
+        a2m_18.set_note(0, 0, ch, "C-4", instrument=0)
+    smf_18 = _parse_smf(a2m_18.to_midi())
+    _assert_valid_note_pairing(smf_18)
+    assert smf_18.n_tracks == 19
+    port_events_t1 = [e for e in smf_18.tracks[1].events if e.kind == "meta_21"]
+    port_events_t16 = [e for e in smf_18.tracks[16].events if e.kind == "meta_21"]
+    assert port_events_t1 and port_events_t1[0].data == b"\x00"
+    assert port_events_t16 and port_events_t16[0].data == b"\x01"
+
+    # 5. Same-pitch overlap trimming, zero-tick predecessor suppression, and out-of-range midi_note skip
+    song = FTMSong(n_rows=4)
+    synthetic = [
+        # Superseded zero-tick predecessor at exact same tick as next note
+        NoteEvent(0.0, 0.0001, 0, 0, 0, "C-4", 60, 0, 15),
+        NoteEvent(0.0, 0.5, 0, 0, 0, "C-4", 60, 0, 15),
+        # Overlapping note trimmed cleanly when next starts earlier than previous end
+        NoteEvent(0.25, 0.5, 0, 1, 0, "C-4", 60, 0, 15),
+        # Out-of-range MIDI pitch skipped cleanly
+        NoteEvent(0.1, 0.2, 0, 2, 0, "C-9", 128, 0, 15),
+    ]
+    raw_syn = _encode_events_to_smf(
+        song,
+        0,
+        synthetic,
+        ticks_per_beat=480,
+        bpm=120.0,
+        velocity=100,
+        include_volume_cc=True,
+        include_program_changes=True,
+        include_pitch_bend=False,
+        include_empty_channels=False,
+        total_channels=1,
+        channel_chips={0: "2A03"},
+    )
+    smf_syn = _parse_smf(raw_syn)
+    n_syn, _ = _assert_valid_note_pairing(smf_syn)
+    assert n_syn == 2
+
+    # 6. VT2Song.save_midi() (file & stream, both include_second_chip modes)
+    c1 = VT2Song(n_rows=4, title="SaveTS")
+    c1.set_note(0, 0, 0, "C-4", instrument=0, volume=15)
+    c2 = VT2Song(n_rows=4, title="SaveTS2")
+    c2.set_note(0, 0, 0, "E-4", instrument=0, volume=15)
+    c1.second_chip = c2
+    out_mid = tmp_path / "ts.mid"
+    c1.save_midi(out_mid, include_second_chip=True)
+    assert out_mid.read_bytes() == c1.to_midi(include_second_chip=True)
+    buf = io.BytesIO()
+    c1.save_midi(buf, include_second_chip=False)
+    assert buf.getvalue() == c1.to_midi(include_second_chip=False)
 
 
 def test_midi_empty_song_and_include_empty_channels() -> None:

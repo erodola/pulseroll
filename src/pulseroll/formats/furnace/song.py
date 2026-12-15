@@ -9,7 +9,7 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
 from ...effects import Effect
 from ...song import Song
-from ...timeline import _CellNoteControls
+from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, RawBlock
 from ...views import CellView
@@ -182,6 +182,71 @@ class FurnaceSong(Song):
                 return chip_name(chip.chip_id)
             offset += chip.channels
         return self.system or None
+
+    def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
+        del subsong_idx
+        ceiling: int | None = None
+        offset = 0
+        for chip in self.chips:
+            if offset <= channel < offset + chip.channels:
+                cid = chip.chip_id
+                local_ch = channel - offset
+                if cid in (
+                    0x03, 0x04, 0x06, 0x07, 0x47, 0x80, 0x84, 0x85, 0x86,
+                    0x88, 0x89, 0x8B, 0x8C, 0x94, 0x96, 0x97, 0x9D, 0xA1,
+                    0xA7, 0xB4, 0xBF, 0xE2, 0xE9, 0xF0, 0xF1, 0xF5,
+                ):
+                    ceiling = 15
+                elif cid in (0x05, 0x8A, 0x9A, 0xB9):
+                    ceiling = 31
+                elif cid == 0x81:
+                    ceiling = 64
+                elif cid in (0x8F, 0x90, 0x91, 0x9C, 0xA2, 0xA3, 0xA4, 0xAC, 0xB2, 0xB3):
+                    ceiling = 63
+                elif cid in (0xAE, 0xAF):
+                    n_fm = 18 if cid == 0xAE else 20
+                    ceiling = 63 if local_ch < n_fm else 127
+                elif cid in (
+                    0x01, 0x82, 0x83, 0x87, 0x92, 0x98, 0x9B, 0xA0, 0xB0,
+                    0xBD, 0xBE, 0xC1, 0xCC, 0xCE, 0xCF, 0xD0, 0xD1, 0xD6,
+                    0xDD, 0xDF, 0xE1,
+                ):
+                    ceiling = 127
+                elif cid in (0x8D, 0xB6, 0xC3):
+                    n_fm = 3 if cid == 0x8D else (6 if cid == 0xB6 else 7)
+                    ceiling = 127 if local_ch < n_fm else 15
+                elif cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):
+                    n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
+                    if local_ch < n_fm:
+                        ceiling = 127
+                    elif local_ch < n_fm + 3:
+                        ceiling = 15
+                    elif local_ch < n_fm + 9:
+                        ceiling = 31
+                    else:
+                        ceiling = 255
+                elif cid in (0xA5, 0xA6, 0xC2):
+                    n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
+                    if local_ch < n_fm:
+                        ceiling = 127
+                    elif local_ch < n_fm + 3:
+                        ceiling = 15
+                    elif local_ch < n_fm + 9:
+                        ceiling = 31
+                    else:
+                        ceiling = 255
+                elif cid in (0x95, 0xB5, 0xB8, 0xC0, 0xD2, 0xDA, 0xDC, 0xE0):
+                    ceiling = 255
+                break
+            offset += chip.channels
+        eff_scale = scale if ceiling is None else ceiling
+        return super()._normalize_midi_volume(0, channel, volume, eff_scale)
+
+    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
+        for fx in ev.effects:
+            if fx.code.upper() == "E5" and fx.param is not None and 0 <= fx.param <= 0xFF:
+                return self._fine_pitch_param_to_bend(fx.param)
+        return None
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None

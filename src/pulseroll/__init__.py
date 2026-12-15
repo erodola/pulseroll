@@ -2,203 +2,389 @@
 
 from __future__ import annotations
 
-from .effects import Effect, EffectInfo, merge_xy, parse_effect_text, split_xy
-from .errors import (
-    FormatError,
-    PulserollError,
-    TruncatedDataError,
-    UnsupportedFormatError,
-)
-from .export import DICT_SCHEMA_VERSION, song_to_dict, song_to_json
-from .formats.a2m import (
-    A2M_CANONICAL_VERSION,
-    A2M_CHANNEL_NAMES,
-    A2M_MAX_CHANNELS,
-    A2M_MAX_INSTRUMENTS,
-    A2M_MAX_ORDERS,
-    A2M_MAX_PATTERNS,
-    A2M_MAX_ROWS,
-    A2M_PERCUSSION_CHANNEL_NAMES,
-    A2MArpeggioTable,
-    A2MFMOPLData,
-    A2MFMRegEntry,
-    A2MFMRegTable,
-    A2MInstrument,
-    A2MSong,
-    A2MVibratoTable,
-)
-from .formats.ahx import AHXInstrument, AHXSong, HVLSong, PListEntry
-from .formats.bambootracker import (
-    BTM_INST_ADPCM,
-    BTM_INST_DRUMKIT,
-    BTM_INST_FM,
-    BTM_INST_SSG,
-    BTM_MIXER_CUSTOM,
-    BTM_MIXER_UNSPECIFIED,
-    BTM_SONG_FM3_EXPANDED,
-    BTM_SONG_STANDARD,
-    BTMADPCMSample,
-    BTMBookmark,
-    BTMDrumkitEntry,
-    BTMFMEnvelope,
-    BTMFMLFO,
-    BTMFMOperator,
-    BTMInstrument,
-    BTMKeySignature,
-    BTMProperties,
-    BTMRawSection,
-    BTMSequence,
-    BTMSequenceLoop,
-    BTMSubsong,
-    BambooTrackerSong,
-)
-from .formats.dmf import (
-    DMF_SAMPLE_RATES,
-    DMF_SYSTEM_ARCADE,
-    DMF_SYSTEM_C64_6581,
-    DMF_SYSTEM_C64_8580,
-    DMF_SYSTEM_GB,
-    DMF_SYSTEM_GENESIS,
-    DMF_SYSTEM_GENESIS_EXT,
-    DMF_SYSTEM_MSX2,
-    DMF_SYSTEM_NEOGEO,
-    DMF_SYSTEM_NEOGEO_EXT,
-    DMF_SYSTEM_NES,
-    DMF_SYSTEM_NES_FDS,
-    DMF_SYSTEM_NES_VRC7,
-    DMF_SYSTEM_PCE,
-    DMF_SYSTEM_SMS,
-    DMF_SYSTEM_SMS_OPLL,
-    DMF_SYSTEM_YMU759,
-    DMFC64Params,
-    DMFFMOperator,
-    DMFFMParams,
-    DMFGBParams,
-    DMFInstrument,
-    DMFMacro,
-    DMFSample,
-    DMFSong,
-    DMFSystemInfo,
-    DMFWavetable,
-)
-from .formats.famitracker import (
-    EXP_FDS,
-    EXP_MMC5,
-    EXP_N163,
-    EXP_S5B,
-    EXP_VRC6,
-    EXP_VRC7,
-    FTM_INST_HOLD,
-    INST_2A03,
-    INST_FDS,
-    INST_N163,
-    INST_S5B,
-    INST_VRC6,
-    INST_VRC7,
-    FTMBookmark,
-    FTMDPCMSample,
-    FTMInstrument,
-    FTMSequence,
-    FTMSong,
-    FTMSubsong,
-)
-from .formats.furnace import (
-    C64Feature,
-    FDSFeature,
-    FMFeature,
-    FMOperator,
-    FurnaceChip,
-    FurnaceInstrument,
-    FurnaceMacro,
-    FurnaceSample,
-    FurnaceSong,
-    FurnaceSubsong,
-    FurnaceWavetable,
-    GBFeature,
-    GBHwSeqEntry,
-    N163Feature,
-    NESFeature,
-    OPLDrumsFeature,
-    RawFeatureBlock,
-    SampleMapFeature,
-    SNESFeature,
-    WaveSynthFeature,
-)
-from .formats.goattracker import (
-    DEFAULT_GT_NTSC_HZ,
-    DEFAULT_GT_PAL_HZ,
-    GoatInstrument,
-    GoatOrderList,
-    GoatOrderStep,
-    GoatTableEntry,
-    GoatTrackerSong,
-)
-from .formats.opl import IBKBank, SBIInstrument
-from .formats.rad import (
-    RADInstrument,
-    RADOPLOperator,
-    RADRiff,
-    RADSong,
-)
-from .formats.vt2 import (
-    DEFAULT_VT2_CHIP_FREQ,
-    DEFAULT_VT2_INT_FREQ,
-    VT2_NOTE_TABLE_NAMES,
-    VT2Ornament,
-    VT2Sample,
-    VT2SampleLine,
-    VT2Song,
-)
-from .instruments import (
-    InstrumentProbeResult,
-    detect_instrument_format,
-    detect_instrument_format_from_bytes,
-    load_instrument,
-    load_instrument_from_bytes,
-    probe_instrument,
-    probe_instrument_bytes,
-)
-from .loader import load_song, load_song_from_bytes
-from .midi import save_song_midi, song_to_midi
-from .pcm import (
-    SampleBuffer,
-    Wavetable,
-    as_pcm,
-    decode_dpcm_1bit,
-    encode_dpcm_1bit,
-    floats_to_pcm,
-    numpy_to_pcm,
-    pcm_to_floats,
-    pcm_to_numpy,
-)
-from .probe import (
-    ProbeResult,
-    detect_format,
-    detect_format_from_bytes,
-    probe_bytes,
-    probe_file,
-)
-from .analysis import (
-    DiscoveredSubsong,
-    LoopInfo,
-    UnreachableOrderSpan,
-    discover_subsongs,
-    find_unreachable_orders,
-    get_loop_info,
-)
-from .song import UNSET, Song
-from .timeline import LegatoMode, NoteEndReason, NoteEvent
-from .timing import EventKind, LoopRules, PlayedRow, TerminationReason, TimingEvent, TimingSetup, simulate
-from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
-from .views import (
-    CellView,
-    EffectView,
-    PlaybackRowView,
-    RowView,
-    SongDifference,
-    SongView,
-    SubsongView,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+__version__ = "1.3.1"
+
+if TYPE_CHECKING:
+    from .analysis import (
+        DiscoveredSubsong,
+        LoopInfo,
+        UnreachableOrderSpan,
+        discover_subsongs,
+        find_unreachable_orders,
+        get_loop_info,
+    )
+    from .effects import Effect, EffectInfo, merge_xy, parse_effect_text, split_xy
+    from .errors import (
+        FormatError,
+        PulserollError,
+        TruncatedDataError,
+        UnsupportedFormatError,
+    )
+    from .export import DICT_SCHEMA_VERSION, song_to_dict, song_to_json
+    from .formats.a2m import (
+        A2M_CANONICAL_VERSION,
+        A2M_CHANNEL_NAMES,
+        A2M_MAX_CHANNELS,
+        A2M_MAX_INSTRUMENTS,
+        A2M_MAX_ORDERS,
+        A2M_MAX_PATTERNS,
+        A2M_MAX_ROWS,
+        A2M_PERCUSSION_CHANNEL_NAMES,
+        A2MArpeggioTable,
+        A2MFMOPLData,
+        A2MFMRegEntry,
+        A2MFMRegTable,
+        A2MInstrument,
+        A2MSong,
+        A2MVibratoTable,
+    )
+    from .formats.ahx import AHXInstrument, AHXSong, HVLSong, PListEntry
+    from .formats.bambootracker import (
+        BTM_INST_ADPCM,
+        BTM_INST_DRUMKIT,
+        BTM_INST_FM,
+        BTM_INST_SSG,
+        BTM_MIXER_CUSTOM,
+        BTM_MIXER_UNSPECIFIED,
+        BTM_SONG_FM3_EXPANDED,
+        BTM_SONG_STANDARD,
+        BTMADPCMSample,
+        BTMBookmark,
+        BTMDrumkitEntry,
+        BTMFMEnvelope,
+        BTMFMLFO,
+        BTMFMOperator,
+        BTMInstrument,
+        BTMKeySignature,
+        BTMProperties,
+        BTMRawSection,
+        BTMSequence,
+        BTMSequenceLoop,
+        BTMSubsong,
+        BambooTrackerSong,
+    )
+    from .formats.dmf import (
+        DMF_SAMPLE_RATES,
+        DMF_SYSTEM_ARCADE,
+        DMF_SYSTEM_C64_6581,
+        DMF_SYSTEM_C64_8580,
+        DMF_SYSTEM_GB,
+        DMF_SYSTEM_GENESIS,
+        DMF_SYSTEM_GENESIS_EXT,
+        DMF_SYSTEM_MSX2,
+        DMF_SYSTEM_NEOGEO,
+        DMF_SYSTEM_NEOGEO_EXT,
+        DMF_SYSTEM_NES,
+        DMF_SYSTEM_NES_FDS,
+        DMF_SYSTEM_NES_VRC7,
+        DMF_SYSTEM_PCE,
+        DMF_SYSTEM_SMS,
+        DMF_SYSTEM_SMS_OPLL,
+        DMF_SYSTEM_YMU759,
+        DMFC64Params,
+        DMFFMOperator,
+        DMFFMParams,
+        DMFGBParams,
+        DMFInstrument,
+        DMFMacro,
+        DMFSample,
+        DMFSong,
+        DMFSystemInfo,
+        DMFWavetable,
+    )
+    from .formats.famitracker import (
+        EXP_FDS,
+        EXP_MMC5,
+        EXP_N163,
+        EXP_S5B,
+        EXP_VRC6,
+        EXP_VRC7,
+        FTM_INST_HOLD,
+        INST_2A03,
+        INST_FDS,
+        INST_N163,
+        INST_S5B,
+        INST_VRC6,
+        INST_VRC7,
+        FTMBookmark,
+        FTMDPCMSample,
+        FTMInstrument,
+        FTMSequence,
+        FTMSong,
+        FTMSubsong,
+    )
+    from .formats.furnace import (
+        C64Feature,
+        FDSFeature,
+        FMFeature,
+        FMOperator,
+        FurnaceChip,
+        FurnaceInstrument,
+        FurnaceMacro,
+        FurnaceSample,
+        FurnaceSong,
+        FurnaceSubsong,
+        FurnaceWavetable,
+        GBFeature,
+        GBHwSeqEntry,
+        N163Feature,
+        NESFeature,
+        OPLDrumsFeature,
+        RawFeatureBlock,
+        SampleMapFeature,
+        SNESFeature,
+        WaveSynthFeature,
+    )
+    from .formats.goattracker import (
+        DEFAULT_GT_NTSC_HZ,
+        DEFAULT_GT_PAL_HZ,
+        GoatInstrument,
+        GoatOrderList,
+        GoatOrderStep,
+        GoatTableEntry,
+        GoatTrackerSong,
+    )
+    from .formats.opl import IBKBank, SBIInstrument
+    from .formats.rad import (
+        RADInstrument,
+        RADOPLOperator,
+        RADRiff,
+        RADSong,
+    )
+    from .formats.vt2 import (
+        DEFAULT_VT2_CHIP_FREQ,
+        DEFAULT_VT2_INT_FREQ,
+        VT2_NOTE_TABLE_NAMES,
+        VT2Ornament,
+        VT2Sample,
+        VT2SampleLine,
+        VT2Song,
+    )
+    from .instruments import (
+        InstrumentProbeResult,
+        detect_instrument_format,
+        detect_instrument_format_from_bytes,
+        load_instrument,
+        load_instrument_from_bytes,
+        probe_instrument,
+        probe_instrument_bytes,
+    )
+    from .loader import load_song, load_song_from_bytes
+    from .midi import save_song_midi, song_to_midi
+    from .pcm import (
+        SampleBuffer,
+        Wavetable,
+        as_pcm,
+        decode_dpcm_1bit,
+        encode_dpcm_1bit,
+        floats_to_pcm,
+        numpy_to_pcm,
+        pcm_to_floats,
+        pcm_to_numpy,
+    )
+    from .probe import (
+        ProbeResult,
+        detect_format,
+        detect_format_from_bytes,
+        probe_bytes,
+        probe_file,
+    )
+    from .song import UNSET, Song
+    from .timeline import LegatoMode, NoteEndReason, NoteEvent
+    from .timing import EventKind, LoopRules, PlayedRow, TerminationReason, TimingEvent, TimingSetup, simulate
+    from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
+    from .views import (
+        CellView,
+        EffectView,
+        PlaybackRowView,
+        RowView,
+        SongDifference,
+        SongView,
+        SubsongView,
+    )
+
+_LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".analysis": (
+        "DiscoveredSubsong",
+        "LoopInfo",
+        "UnreachableOrderSpan",
+        "discover_subsongs",
+        "find_unreachable_orders",
+        "get_loop_info",
+    ),
+    ".effects": ("Effect", "EffectInfo", "merge_xy", "parse_effect_text", "split_xy"),
+    ".errors": ("FormatError", "PulserollError", "TruncatedDataError", "UnsupportedFormatError"),
+    ".export": ("DICT_SCHEMA_VERSION", "song_to_dict", "song_to_json"),
+    ".formats.a2m": (
+        "A2M_CANONICAL_VERSION",
+        "A2M_CHANNEL_NAMES",
+        "A2M_MAX_CHANNELS",
+        "A2M_MAX_INSTRUMENTS",
+        "A2M_MAX_ORDERS",
+        "A2M_MAX_PATTERNS",
+        "A2M_MAX_ROWS",
+        "A2M_PERCUSSION_CHANNEL_NAMES",
+        "A2MArpeggioTable",
+        "A2MFMOPLData",
+        "A2MFMRegEntry",
+        "A2MFMRegTable",
+        "A2MInstrument",
+        "A2MSong",
+        "A2MVibratoTable",
+    ),
+    ".formats.ahx": ("AHXInstrument", "AHXSong", "HVLSong", "PListEntry"),
+    ".formats.bambootracker": (
+        "BTM_INST_ADPCM",
+        "BTM_INST_DRUMKIT",
+        "BTM_INST_FM",
+        "BTM_INST_SSG",
+        "BTM_MIXER_CUSTOM",
+        "BTM_MIXER_UNSPECIFIED",
+        "BTM_SONG_FM3_EXPANDED",
+        "BTM_SONG_STANDARD",
+        "BTMADPCMSample",
+        "BTMBookmark",
+        "BTMDrumkitEntry",
+        "BTMFMEnvelope",
+        "BTMFMLFO",
+        "BTMFMOperator",
+        "BTMInstrument",
+        "BTMKeySignature",
+        "BTMProperties",
+        "BTMRawSection",
+        "BTMSequence",
+        "BTMSequenceLoop",
+        "BTMSubsong",
+        "BambooTrackerSong",
+    ),
+    ".formats.dmf": (
+        "DMF_SAMPLE_RATES",
+        "DMF_SYSTEM_ARCADE",
+        "DMF_SYSTEM_C64_6581",
+        "DMF_SYSTEM_C64_8580",
+        "DMF_SYSTEM_GB",
+        "DMF_SYSTEM_GENESIS",
+        "DMF_SYSTEM_GENESIS_EXT",
+        "DMF_SYSTEM_MSX2",
+        "DMF_SYSTEM_NEOGEO",
+        "DMF_SYSTEM_NEOGEO_EXT",
+        "DMF_SYSTEM_NES",
+        "DMF_SYSTEM_NES_FDS",
+        "DMF_SYSTEM_NES_VRC7",
+        "DMF_SYSTEM_PCE",
+        "DMF_SYSTEM_SMS",
+        "DMF_SYSTEM_SMS_OPLL",
+        "DMF_SYSTEM_YMU759",
+        "DMFC64Params",
+        "DMFFMOperator",
+        "DMFFMParams",
+        "DMFGBParams",
+        "DMFInstrument",
+        "DMFMacro",
+        "DMFSample",
+        "DMFSong",
+        "DMFSystemInfo",
+        "DMFWavetable",
+    ),
+    ".formats.famitracker": (
+        "EXP_FDS",
+        "EXP_MMC5",
+        "EXP_N163",
+        "EXP_S5B",
+        "EXP_VRC6",
+        "EXP_VRC7",
+        "FTM_INST_HOLD",
+        "INST_2A03",
+        "INST_FDS",
+        "INST_N163",
+        "INST_S5B",
+        "INST_VRC6",
+        "INST_VRC7",
+        "FTMBookmark",
+        "FTMDPCMSample",
+        "FTMInstrument",
+        "FTMSequence",
+        "FTMSong",
+        "FTMSubsong",
+    ),
+    ".formats.furnace": (
+        "C64Feature",
+        "FDSFeature",
+        "FMFeature",
+        "FMOperator",
+        "FurnaceChip",
+        "FurnaceInstrument",
+        "FurnaceMacro",
+        "FurnaceSample",
+        "FurnaceSong",
+        "FurnaceSubsong",
+        "FurnaceWavetable",
+        "GBFeature",
+        "GBHwSeqEntry",
+        "N163Feature",
+        "NESFeature",
+        "OPLDrumsFeature",
+        "RawFeatureBlock",
+        "SampleMapFeature",
+        "SNESFeature",
+        "WaveSynthFeature",
+    ),
+    ".formats.goattracker": (
+        "DEFAULT_GT_NTSC_HZ",
+        "DEFAULT_GT_PAL_HZ",
+        "GoatInstrument",
+        "GoatOrderList",
+        "GoatOrderStep",
+        "GoatTableEntry",
+        "GoatTrackerSong",
+    ),
+    ".formats.opl": ("IBKBank", "SBIInstrument"),
+    ".formats.rad": ("RADInstrument", "RADOPLOperator", "RADRiff", "RADSong"),
+    ".formats.vt2": (
+        "DEFAULT_VT2_CHIP_FREQ",
+        "DEFAULT_VT2_INT_FREQ",
+        "VT2_NOTE_TABLE_NAMES",
+        "VT2Ornament",
+        "VT2Sample",
+        "VT2SampleLine",
+        "VT2Song",
+    ),
+    ".instruments": (
+        "InstrumentProbeResult",
+        "detect_instrument_format",
+        "detect_instrument_format_from_bytes",
+        "load_instrument",
+        "load_instrument_from_bytes",
+        "probe_instrument",
+        "probe_instrument_bytes",
+    ),
+    ".loader": ("load_song", "load_song_from_bytes"),
+    ".midi": ("save_song_midi", "song_to_midi"),
+    ".pcm": (
+        "SampleBuffer",
+        "Wavetable",
+        "as_pcm",
+        "decode_dpcm_1bit",
+        "encode_dpcm_1bit",
+        "floats_to_pcm",
+        "numpy_to_pcm",
+        "pcm_to_floats",
+        "pcm_to_numpy",
+    ),
+    ".probe": ("ProbeResult", "detect_format", "detect_format_from_bytes", "probe_bytes", "probe_file"),
+    ".song": ("UNSET", "Song"),
+    ".timeline": ("LegatoMode", "NoteEndReason", "NoteEvent"),
+    ".timing": ("EventKind", "LoopRules", "PlayedRow", "TerminationReason", "TimingEvent", "TimingSetup", "simulate"),
+    ".types": ("Cell", "OrderMatrix", "RawBlock", "Subsong", "Track"),
+    ".views": ("CellView", "EffectView", "PlaybackRowView", "RowView", "SongDifference", "SongView", "SubsongView"),
+}
+
+_SYMBOL_TO_MODULE: dict[str, str] = {
+    sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
+}
 
 __all__ = [
     "A2MArpeggioTable",
@@ -398,4 +584,16 @@ __all__ = [
     "split_xy",
 ]
 
-__version__ = "1.3.0"
+
+def __getattr__(name: str) -> Any:
+    mod_name = _SYMBOL_TO_MODULE.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = import_module(mod_name, __name__)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

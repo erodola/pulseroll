@@ -573,6 +573,9 @@ class RADSong(Song):
         del subsong_idx, channel
         return "OPL2" if self._source_version == "1.0" else "OPL3"
 
+    def _instrument_slot(self, list_idx: int, inst: Any) -> int:
+        return (inst.index - 1) if isinstance(inst, RADInstrument) else list_idx
+
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         tone_porta = any(
             fx is not None and fx.code.upper() in ("3", "5")

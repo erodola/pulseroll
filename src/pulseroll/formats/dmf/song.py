@@ -8,7 +8,7 @@ from typing import BinaryIO
 from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
-from ...timeline import _CellNoteControls
+from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, Subsong
 from ...views import CellView
@@ -240,6 +240,35 @@ class DMFSong(Song):
         if sid == 0x01:
             return "YMU759"
         return self.system or None
+
+    def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
+        del subsong_idx
+        sid = self.system_id
+        ceiling: int | None = None
+        if sid == 0x02:
+            ceiling = 15 if channel >= 6 else 127
+        elif sid == 0x42:
+            ceiling = 15 if channel >= 9 else 127
+        elif sid in (0x03, 0x43, 0x04, 0x06, 0x46, 0x07, 0x47, 0x0A):
+            ceiling = 15
+        elif sid == 0x05:
+            ceiling = 31
+        elif sid == 0x86:
+            ceiling = 32 if channel >= 5 else 15
+        elif sid in (0x01, 0x08):
+            ceiling = 127
+        elif sid == 0x09:
+            ceiling = 127 if channel < 4 else (15 if channel < 7 else 31)
+        elif sid == 0x49:
+            ceiling = 127 if channel < 7 else (15 if channel < 10 else 31)
+        eff_scale = scale if ceiling is None else ceiling
+        return super()._normalize_midi_volume(0, channel, volume, eff_scale)
+
+    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
+        for fx in ev.effects:
+            if fx.code.upper() == "E5" and fx.param is not None and 0 <= fx.param <= 0xFF:
+                return self._fine_pitch_param_to_bend(fx.param)
+        return None
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None

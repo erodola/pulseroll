@@ -1083,8 +1083,72 @@ class Song(ABC):
         del subsong_idx, channel
         return self.system or None
 
+    def _song_chips(self, subsong_indices: Sequence[int] | None = None) -> list[str]:
+        """Return unique chip names across ``subsong_indices`` (defaults to all subsongs)."""
+        indices = range(len(self.subsongs)) if subsong_indices is None else subsong_indices
+        chips: list[str] = []
+        seen: set[str] = set()
+        for idx in indices:
+            sub = self.subsongs[idx]
+            for ch in range(sub.n_channels):
+                chip = self._channel_chip(idx, ch)
+                if chip and chip not in seen:
+                    seen.add(chip)
+                    chips.append(chip)
+        return chips
+
+    def _auxiliary_song(self) -> Song | None:
+        """Return an optional auxiliary chip song (e.g. VT2 TurboSound ``second_chip``), or ``None``."""
+        return None
+
+    def _instrument_slot(self, list_idx: int, inst: Any) -> int:
+        """Return the 0-based cell instrument slot corresponding to ``song.instruments[list_idx]``."""
+        del inst
+        return list_idx
+
+    def _sample_slot(self, list_idx: int, sample: Any) -> int:
+        """Return the 0-based sample slot corresponding to ``song.samples[list_idx]``."""
+        del sample
+        return list_idx
+
+    @staticmethod
+    def _fine_pitch_param_to_bend(param: int) -> int:
+        """Convert a centered 8-bit fine-pitch value (``0x80`` = center, +/-1 semitone) to 14-bit MIDI bend."""
+        offset = round(((param - 0x80) / 128.0) * 4096.0)
+        return max(0, min(16383, 8192 + offset))
+
+    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
+        """Extract format-specific fine-pitch / detune effect from ``ev`` as 14-bit MIDI pitch bend."""
+        del ev
+        return None
+
+    def _midi_stream_source(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+        legato_mode: LegatoMode,
+        include_second_chip: bool,
+    ) -> tuple[Iterator[NoteEvent], int, dict[int, str | None]]:
+        """Return ``(note_events_iter, total_channels, channel_chips)`` for SMF export."""
+        del include_second_chip
+        sub = self.subsongs[subsong_idx]
+        events = self.iter_note_events(
+            subsong=subsong_idx,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+        )
+        chips = {ch: self._channel_chip(subsong_idx, ch) for ch in range(sub.n_channels)}
+        return events, sub.n_channels, chips
+
     def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
-        """Normalize a format-native cell volume to MIDI 0..127 (override for attenuation-based channels)."""
+        """Normalize a format-native cell volume to MIDI 0..127 (override for chip-specific ceilings)."""
         del subsong_idx, channel
         if volume <= 0:
             return 0
@@ -1591,57 +1655,63 @@ class Song(ABC):
                         y=fx_y,
                     )
 
-    def to_ascii(
+    def _render_ascii_orders(
         self,
+        sub_idx: int,
+        sub: Subsong,
         *,
-        order_only: bool = True,
+        order: int | None = None,
+        channel: int | None = None,
         include_headers: bool = True,
-        subsong: int | None = None,
     ) -> str:
-        """Render the subsong as a compact human-readable tracker ASCII table."""
-        order_only_flag = validate_bool(order_only, name="order_only")
-        include_headers_flag = validate_bool(include_headers, name="include_headers")
-        idx, sub = self._resolve_subsong(subsong)
-        lines: list[str] = []
+        """Render full or order/channel-filtered ASCII pattern rows without materializing sparse tracks."""
+        eff_orders = self._effective_n_orders(sub)
+        if order is not None:
+            if eff_orders == 0 or order < 0 or order >= eff_orders:
+                raise ValueError(f"order {order} out of range (subsong has {eff_orders} orders).")
+            order_indices: Sequence[int] = (order,)
+        else:
+            order_indices = range(eff_orders)
+
+        if channel is not None:
+            if channel < 0 or channel >= sub.n_channels:
+                raise ValueError(f"channel {channel} out of range 0..{sub.n_channels - 1}.")
+            channels: Sequence[int] = (channel,)
+        else:
+            channels = range(sub.n_channels)
+
         fmt_cell = self._format_cell_ascii
         empty_str = fmt_cell(_EMPTY_CELL)
         empty_len = len(empty_str)
-        if include_headers_flag:
+        lines: list[str] = []
+        if include_headers:
             title_part = f" - {self.title}" if self.title else ""
-            sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
+            sub_part = f" [{sub_idx}: {sub.name}]" if sub.name else f" [subsong {sub_idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
-            lines.append(
-                f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
-                f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
-            )
-        if not order_only_flag:
-            for ch_u, tid, tr_u in sub.iter_unique_tracks():
-                ch_label = "pool" if ch_u is None else f"ch{ch_u}"
-                lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
-                dense = tr_u._cells
-                if dense is not None:
-                    for r, cell in enumerate(dense):
-                        lines.append(f"{r:02X} | {empty_str if cell.is_empty() else fmt_cell(cell)}")
-                else:
-                    sparse = tr_u._sparse
-                    assert sparse is not None
-                    for r in range(tr_u._n_rows):
-                        cell_opt = sparse.get(r)
-                        lines.append(f"{r:02X} | {empty_str if cell_opt is None else fmt_cell(cell_opt)}")
-            return "\n".join(lines) + "\n"
+            if order is None and channel is None:
+                lines.append(
+                    f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
+                    f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+                )
+            else:
+                ch_desc = f"ch {channel}" if channel is not None else f"0..{sub.n_channels - 1}"
+                lines.append(
+                    f"Channels: {ch_desc} | Orders: {len(order_indices)}/{eff_orders} | "
+                    f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+                )
 
-        n_channels = sub.n_channels
+        n_sel = len(channels)
         tracks_banks = sub.tracks
-        for o in range(self._effective_n_orders(sub)):
-            row_tids = [self._channel_order_track(sub, o, ch) for ch in range(n_channels)]
+        for o in order_indices:
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in channels]
             tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
             if all(tid is None for tid in row_tids):
                 continue
-            row_tracks = [
-                None if row_tids[ch] is None else tracks_banks[ch].get(row_tids[ch])  # type: ignore[arg-type]
-                for ch in range(n_channels)
-            ]
+            row_tracks: list[Track | None] = []
+            for i in range(n_sel):
+                tid = row_tids[i]
+                row_tracks.append(None if tid is None else tracks_banks[channels[i]].get(tid))
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
             ch_info = [
                 (
@@ -1652,11 +1722,11 @@ class Song(ABC):
                 for tr in row_tracks
             ]
             rendered_rows: list[list[str]] = []
-            col_widths = [empty_len] * n_channels
+            col_widths = [empty_len] * n_sel
             for r in range(n_rows):
                 cols: list[str] = []
-                for ch in range(n_channels):
-                    tr_rows, dense, sparse = ch_info[ch]
+                for i in range(n_sel):
+                    tr_rows, dense, sparse = ch_info[i]
                     if r >= tr_rows:
                         text = empty_str
                     elif dense is not None:
@@ -1668,12 +1738,52 @@ class Song(ABC):
                         text = empty_str if cell_opt is None else fmt_cell(cell_opt)
                     cols.append(text)
                     tlen = len(text)
-                    if tlen > col_widths[ch]:
-                        col_widths[ch] = tlen
+                    if tlen > col_widths[i]:
+                        col_widths[i] = tlen
                 rendered_rows.append(cols)
             for r, cols in enumerate(rendered_rows):
-                padded = [cols[ch].ljust(col_widths[ch]) for ch in range(n_channels)]
+                padded = [cols[i].ljust(col_widths[i]) for i in range(n_sel)]
                 lines.append(f"{r:02X} | " + " | ".join(padded))
+        return "\n".join(lines) + "\n"
+
+    def to_ascii(
+        self,
+        *,
+        order_only: bool = True,
+        include_headers: bool = True,
+        subsong: int | None = None,
+    ) -> str:
+        """Render the subsong as a compact human-readable tracker ASCII table."""
+        order_only_flag = validate_bool(order_only, name="order_only")
+        include_headers_flag = validate_bool(include_headers, name="include_headers")
+        idx, sub = self._resolve_subsong(subsong)
+        if order_only_flag:
+            return self._render_ascii_orders(idx, sub, include_headers=include_headers_flag)
+
+        lines: list[str] = []
+        fmt_cell = self._format_cell_ascii
+        empty_str = fmt_cell(_EMPTY_CELL)
+        if include_headers_flag:
+            title_part = f" - {self.title}" if self.title else ""
+            sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
+            lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
+            lines.append(
+                f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
+                f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+            )
+        for ch_u, tid, tr_u in sub.iter_unique_tracks():
+            ch_label = "pool" if ch_u is None else f"ch{ch_u}"
+            lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
+            dense = tr_u._cells
+            if dense is not None:
+                for r, cell in enumerate(dense):
+                    lines.append(f"{r:02X} | {empty_str if cell.is_empty() else fmt_cell(cell)}")
+            else:
+                sparse = tr_u._sparse
+                assert sparse is not None
+                for r in range(tr_u._n_rows):
+                    cell_opt = sparse.get(r)
+                    lines.append(f"{r:02X} | {empty_str if cell_opt is None else fmt_cell(cell_opt)}")
         return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------

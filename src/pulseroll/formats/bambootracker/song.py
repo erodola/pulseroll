@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from ..._validation import validate_int
 from ...effects import Effect
 from ...song import Song
-from ...timeline import _CellNoteControls
+from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, OrderMatrix
 from ...views import CellView
@@ -255,6 +255,18 @@ class BambooTrackerSong(Song):
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "YM2608"
+
+    def _instrument_slot(self, list_idx: int, inst: Any) -> int:
+        return inst.index if isinstance(inst, BTMInstrument) else list_idx
+
+    def _sample_slot(self, list_idx: int, sample: Any) -> int:
+        return sample.index if isinstance(sample, BTMADPCMSample) else list_idx
+
+    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
+        for fx in ev.effects:
+            if fx.code.upper() == "0P" and fx.param is not None and 0 <= fx.param <= 0xFF:
+                return self._fine_pitch_param_to_bend(fx.param)
+        return None
 
     def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
         del scale
