@@ -86,7 +86,7 @@ song.remove_unused_instruments()
 
 ## Per-Format Creation & Editing Quick Reference
 
-All 10 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
+All 11 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
 
 | Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
 |---|---|---|---|---|---|
@@ -100,6 +100,7 @@ All 10 `Song` subclasses can be constructed directly from scratch with format-na
 | `BambooTrackerSong` | `song_type`, `n_rows`, `tick_frequency`, `tempo`, `speed`, `title`, `author` | 4 chars (`"0037"`, `"0F06"`) | `"off"`, `"cut"`, `"^0"`–`"^3"` | `0..255` | `1..4` FX cols; 16 (Standard) or 19 (FM3 Exp.) ch |
 | `RADSong` | `speed`, `bpm`, `slow_timer`, `description` | 3 chars (`"F06"`, `"D00"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*9`); `order_jumps` for `0x80\|target` jumps; no wire `title`/`author` |
 | `A2MSong` | `n_channels` (`1..20`), `n_rows`, `tempo`, `speed`, `flag_4op`, `title`, `author` | 3 chars (`"F06"`, `"ZC2"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*n_ch`); 2 FX cols; `order_jumps` synced across order edits |
+| `LSDJSong` | `name`, `tempo`, `format_version`, `container_format` (`"lsdsng"` / `"sav"`) | 3 chars (`"G01"`, `"H00"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`PU1`/`PU2`/`WAV`/`NOI`); Song -> Chain -> Phrase hierarchy; 64 fixed instruments, 256 4-bit waves, 32 tables/grooves; `.sav` banks hold working RAM (`subsongs[0]`) + up to 32 archived slots |
 
 ## Multi-Subsong & Shared Track Pools
 
@@ -123,7 +124,7 @@ print(hvl.get_duration(subsong=0), hvl.get_duration(subsong=sub1))
 
 ## Lazy PCM, Wavetables & Optional NumPy
 
-Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`, `BTMADPCMSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
+Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`, `BTMADPCMSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`, `LSDJWave`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
 
 ```python
 from pulseroll import SampleBuffer, Wavetable, as_pcm
@@ -262,7 +263,7 @@ json_text = song.to_json(indent=2, sort_keys=True, include_timing=True)
 
 ## Standard MIDI File (SMF Type 1) Export
 
-Export any song across all 10 formats to Standard MIDI File (Type 1) bytes or directly to a file or
+Export any song across all 11 formats to Standard MIDI File (Type 1) bytes or directly to a file or
 writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_midi()` /
 `save_song_midi()`), using pure Python stdlib with zero external dependencies.
 

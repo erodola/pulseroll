@@ -121,9 +121,9 @@ def test_lsdj_compression_malformed_and_cyclic_guards() -> None:
     with pytest.raises(FormatError, match="owned by slot 1"):
         decompress_sav_project(bytes(sav), 0, bytes(sav[0x8141 : 0x8141 + LSDJ_SAV_BLOCK_COUNT]))
 
-    # Out-of-range block jump (block 200 > 191)
+    # Invalid 0xE0 special-action opcode (0xC8 in reserved 0xC0..0xFE range)
     sav[0x8200 : 0x8200 + 2] = b"\xE0\xC8"
-    with pytest.raises(FormatError, match="out-of-range block 200"):
+    with pytest.raises(FormatError, match="Invalid LSDJ special-action opcode"):
         decompress_sav_project(bytes(sav), 0, bytes(sav[0x8141 : 0x8141 + LSDJ_SAV_BLOCK_COUNT]))
 
     # probe_bytes reports the cycle error cleanly without crashing

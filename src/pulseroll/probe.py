@@ -52,6 +52,7 @@ class _FormatSpec:
     binary_prefixes: tuple[bytes, ...] = ()
     needs_extended_head: bool = False
     might_match_head: Callable[[bytes, str], bool] | None = None
+    ambiguous_extensions: tuple[str, ...] = ()
 
 
 _INITIAL_PEEK_BYTES = 4096
@@ -96,6 +97,7 @@ def _known_module_extensions() -> tuple[str, ...]:
     exts: list[str] = []
     for spec in _REGISTRY:
         exts.extend(spec.extensions)
+        exts.extend(spec.ambiguous_extensions)
     return tuple(exts)
 
 

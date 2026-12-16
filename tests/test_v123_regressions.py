@@ -251,21 +251,36 @@ def test_v123_ahx_pos_jump_hi_sampling_and_restart_order_clamp() -> None:
 
 
 def test_v123_furnace_missing_state_key_09xx_0fxx() -> None:
-    fur = FurnaceSong(n_rows=4, speeds=(6,))
-    fur.set_cell(0, 0, 0, note="C-4", instrument=0)
-    fur.set_cell(0, 1, 0, note="D-4", instrument=0, effects=["0F03"])
-    fur.set_cell(0, 2, 0, note="E-4", instrument=0, effects=["0906"])
-    fur.set_cell(0, 3, 0, note="F-4", instrument=0)
+    # 1-slot (v139+): both 0F03 and 0906 write slot 0 -> [6, 3, 6, 6] repeating from (0, 0)
+    fur1 = FurnaceSong(n_rows=4, speeds=(6,))
+    fur1.set_cell(0, 0, 0, note="C-4", instrument=0)
+    fur1.set_cell(0, 1, 0, note="D-4", instrument=0, effects=["0F03"])
+    fur1.set_cell(0, 2, 0, note="E-4", instrument=0, effects=["0906"])
+    fur1.set_cell(0, 3, 0, note="F-4", instrument=0)
 
-    li = get_loop_info(fur)
-    assert li.loops is True
-    assert li.intro_ticks == 27
-    assert li.loop_ticks == 18
-    assert li.total_ticks == 45
-    assert li.loop_target == (0, 1)
+    li1 = get_loop_info(fur1)
+    assert li1.loops is True
+    assert li1.intro_ticks == 0
+    assert li1.loop_ticks == 21
+    assert li1.total_ticks == 21
+    assert li1.loop_target == (0, 0)
 
-    evs2 = list(fur.iter_note_events(max_loops=2))
-    assert evs2[-1].start_tick + evs2[-1].duration_ticks == 27 + 2 * 18
+    # 2-slot (pre-v139 / explicit 2-speed): 0F03 sets slot 1=3, 0906 keeps slot 0=6 -> [6 | 3, 6, 3, 6...]
+    fur2 = FurnaceSong(n_rows=4, speeds=(6, 6))
+    fur2.set_cell(0, 0, 0, note="C-4", instrument=0)
+    fur2.set_cell(0, 1, 0, note="D-4", instrument=0, effects=["0F03"])
+    fur2.set_cell(0, 2, 0, note="E-4", instrument=0, effects=["0906"])
+    fur2.set_cell(0, 3, 0, note="F-4", instrument=0)
+
+    li2 = get_loop_info(fur2)
+    assert li2.loops is True
+    assert li2.intro_ticks == 6
+    assert li2.loop_ticks == 18
+    assert li2.total_ticks == 24
+    assert li2.loop_target == (0, 1)
+
+    evs2 = list(fur2.iter_note_events(max_loops=2))
+    assert evs2[-1].start_tick + evs2[-1].duration_ticks == 6 + 2 * 18
 
 
 def test_v123_goattracker_start_order_parity_and_nonprimary_hidden_steps() -> None:

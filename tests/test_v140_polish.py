@@ -129,12 +129,18 @@ def test_175_dmf_v17_gb_vol_macro_edit_and_v24_conflict() -> None:
 
 
 def test_175_furnace_odd_step_09_0f_parity_and_minimum_version_bump() -> None:
-    # 1. Odd-step first paired 0905+0F07 must NOT invert slot-0 / slot-1 parity!
-    s_odd = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6,))
-    s_odd.subsong.effect_columns[0] = 2
-    s_odd.set_effect(0, 1, 0, "0905", column=0)
-    s_odd.set_effect(0, 1, 0, "0F07", column=1)
-    assert [r.ticks for r in s_odd.iter_playback_rows()] == [6, 5, 7, 5]
+    # 1. Odd-step paired 0905+0F07: v139+ 1-slot stays 1-slot ([6, 7, 7, 7]); 2-slot alternates ([6, 7, 5, 7]).
+    s_odd1 = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6,))
+    s_odd1.subsong.effect_columns[0] = 2
+    s_odd1.set_effect(0, 1, 0, "0905", column=0)
+    s_odd1.set_effect(0, 1, 0, "0F07", column=1)
+    assert [r.ticks for r in s_odd1.iter_playback_rows()] == [6, 7, 7, 7]
+
+    s_odd2 = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6, 6))
+    s_odd2.subsong.effect_columns[0] = 2
+    s_odd2.set_effect(0, 1, 0, "0905", column=0)
+    s_odd2.set_effect(0, 1, 0, "0F07", column=1)
+    assert [r.ticks for r in s_odd2.iter_playback_rows()] == [6, 7, 5, 7]
 
     # 2. Editing system metadata on a <119 song with legacyFlags bumps to v103 (keeping legacyFlags intact!)
     s55 = load_song(FIXTURES_DIR / "furnace_v55_legacy_patr.fur")

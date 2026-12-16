@@ -105,18 +105,30 @@ LSDJ_GLOBAL_EFFECTS: frozenset[str] = frozenset({"T", "M"})
 
 
 def decode_lsdj_command_byte(raw: int, format_version: int) -> str:
-    """Decode an on-disk LSDJ command byte into its single-letter command code (or ``''``)."""
+    """Decode an on-disk LSDJ command byte into its command code (or ``''`` / ``'#XX'``)."""
+    if raw == 0:
+        return ""
     table = LSDJ_COMMANDS_V8 if format_version >= 8 else LSDJ_COMMANDS_PRE_V8
-    if 0 <= raw < len(table):
+    if 0 < raw < len(table):
         return table[raw]
+    if 0 < raw <= 0xFF:
+        return f"#{raw:02X}"
     return ""
 
 
 def encode_lsdj_command_code(code: str, format_version: int) -> int:
-    """Encode an LSDJ command letter (or ``''``) into its format-version-appropriate byte."""
+    """Encode an LSDJ command letter (or ``''`` / ``'#XX'``) into its format-version-appropriate byte."""
     up = code.upper()
     if up == "":
         return 0
+    if up.startswith("#") and len(up) == 3:
+        try:
+            raw_id = int(up[1:], 16)
+        except ValueError as exc:
+            raise FormatError(f"Invalid raw LSDJ effect command {code!r}.") from exc
+        if not (1 <= raw_id <= 0xFF):
+            raise FormatError(f"Raw LSDJ effect command byte must be in 0x01..0xFF, got {code!r}.")
+        return raw_id
     if format_version >= 8:
         val = _V8_TO_BYTE.get(up)
         if val is None:

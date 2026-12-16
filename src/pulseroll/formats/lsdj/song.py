@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import os
 import struct
-from collections.abc import Iterator
-from typing import BinaryIO
+from collections.abc import Iterator, Sequence
+from typing import Any, BinaryIO, Literal
 
-from ..._validation import validate_int, validate_optional_int
+from ... import _io
+from ..._validation import parse_note, semitone_to_note, validate_int, validate_optional_int
 from ...effects import Effect
-from ...song import Song
+from ...song import UNSET, Song
 from ...timeline import NoteEvent, _CellNoteControls, _SimulatedStep
-from ...timing import TimingSetup, _check_step_limit, _LoopTracker
+from ...timing import TimingSetup, _check_step_limit, _LoopTracker, _PlaybackOutcome
 from ...types import _EMPTY_CELL, Cell, Subsong, Track
 from ...views import CellView, PlaybackRowView, SongDifference
 from .codec import (
@@ -20,6 +22,7 @@ from .codec import (
     LSDJ_MAX_SEMITONE,
     LSDJ_MIN_SEMITONE,
     LSDJProjectData,
+    _validate_lsdj_name_str,
     build_lsdj_order_matrix,
     is_valid_sav,
     lsdj_bpm_to_tick_hz,
@@ -32,11 +35,19 @@ from .codec import (
     serialize_sav_bytes,
 )
 from .compression import (
+    LSDJ_MAX_LSDSNG_BLOCKS,
     LSDJ_SAV_BLOCK_COUNT,
     LSDJ_SAV_MAX_PROJECTS,
+    LSDJ_SAV_SIZE,
     compress_song_blocks,
 )
-from .effects import LSDJ_COMMANDS_PRE_V8, LSDJ_COMMANDS_V8, LSDJ_GLOBAL_EFFECTS, decode_lsdj_effect
+from .effects import (
+    LSDJ_COMMANDS_PRE_V8,
+    LSDJ_COMMANDS_V8,
+    LSDJ_GLOBAL_EFFECTS,
+    decode_lsdj_effect,
+    encode_lsdj_command_code,
+)
 from .instruments import (
     LSDJ_CHAIN_COUNT,
     LSDJ_CHAIN_LENGTH,
@@ -127,6 +138,7 @@ class LSDJSong(Song):
     _EFFECT_DECODER = staticmethod(decode_lsdj_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
+    _MIDI_PITCH_BEND_RESETS_ON_NOTE = True
     _DIFF_PROPERTIES = ("container_format", "active_project", "format_version", "tempo", "project_version")
 
     def __init__(
@@ -137,8 +149,7 @@ class LSDJSong(Song):
         format_version: int = DEFAULT_LSDJ_FORMAT_VERSION,
         container_format: str = "lsdsng",
     ) -> None:
-        if not isinstance(name, str):
-            raise TypeError(f"Expected str for name, got {type(name).__name__}.")
+        _validate_lsdj_name_str(name, field_name="name")
         if container_format not in ("lsdsng", "sav"):
             raise ValueError(f"container_format must be 'lsdsng' or 'sav', got {container_format!r}.")
         bpm = validate_int(tempo, min_value=40, max_value=295, name="tempo")
@@ -151,6 +162,7 @@ class LSDJSong(Song):
         self._container_format: str = container_format
         self._active_project: int | None = None
         self._sav_reserved_30: bytes = b"\x00" * 30
+        self._coercing_subsong: int | None = None
 
         raw_empty = make_empty_song_bytes(fmt_ver)
         proj = parse_project_memory(raw_empty, name=name, project_version=0, slot=None)
@@ -222,9 +234,10 @@ class LSDJSong(Song):
 
     @project_name.setter
     def project_name(self, value: str) -> None:
-        if not isinstance(value, str):
-            raise TypeError(f"Expected str for project_name, got {type(value).__name__}.")
-        self._projects[self.current_subsong].name = value
+        _validate_lsdj_name_str(value, field_name="project_name")
+        proj = self._projects[self.current_subsong]
+        proj.name = value
+        proj._raw_name = None
         self.subsongs[self.current_subsong].name = value
         if self._container_format == "lsdsng":
             self.title = value
@@ -270,6 +283,13 @@ class LSDJSong(Song):
     def instruments(self, value: list[LSDJInstrument]) -> None:
         if not hasattr(self, "_projects"):
             return
+        if not isinstance(value, list):
+            raise TypeError(f"Expected list[LSDJInstrument] for instruments, got {type(value).__name__}.")
+        if len(value) != LSDJ_INSTRUMENT_COUNT:
+            raise ValueError(f"LSDJ instruments must contain exactly {LSDJ_INSTRUMENT_COUNT} entries, got {len(value)}.")
+        for i, item in enumerate(value):
+            if not isinstance(item, LSDJInstrument):
+                raise TypeError(f"Expected LSDJInstrument at instruments[{i}], got {type(item).__name__}.")
         self._projects[self.current_subsong].instruments = value
 
     @property
@@ -286,6 +306,13 @@ class LSDJSong(Song):
     def wavetables(self, value: list[LSDJWave]) -> None:
         if not hasattr(self, "_projects"):
             return
+        if not isinstance(value, list):
+            raise TypeError(f"Expected list[LSDJWave] for wavetables, got {type(value).__name__}.")
+        if len(value) != LSDJ_WAVE_COUNT:
+            raise ValueError(f"LSDJ wavetables must contain exactly {LSDJ_WAVE_COUNT} entries, got {len(value)}.")
+        for i, item in enumerate(value):
+            if not isinstance(item, LSDJWave):
+                raise TypeError(f"Expected LSDJWave at wavetables[{i}], got {type(item).__name__}.")
         self._projects[self.current_subsong].wavetables = value
 
     @property
@@ -297,6 +324,310 @@ class LSDJSong(Song):
     def grooves(self) -> list[list[int]]:
         """32 16-step groove tick tables of the active subsong."""
         return self._projects[self.current_subsong].grooves
+
+    def add_subsong(self, name: str = "") -> int:
+        """Append a new archived LSDJ project to this ``.sav`` bank and return its subsong index."""
+        _validate_lsdj_name_str(name, field_name="name")
+        base_proj = self._projects[self.current_subsong]
+        used_slots = {p.slot for p in self._projects[1:] if p.slot is not None}
+        free_slot = next((s for s in range(LSDJ_SAV_MAX_PROJECTS) if s not in used_slots), None)
+        if free_slot is None:
+            raise ValueError(f"LSDJ .sav bank already contains the maximum {LSDJ_SAV_MAX_PROJECTS} archived projects.")
+        if self._container_format != "sav":
+            self._container_format = "sav"
+        raw_empty = make_empty_song_bytes(base_proj.format_version)
+        new_proj = parse_project_memory(raw_empty, name=name, project_version=0, slot=free_slot)
+        new_proj.tempo = base_proj.tempo
+        new_sub, new_steps = _build_subsong_from_project(new_proj)
+
+        insert_at = len(self._projects)
+        for idx in range(1, len(self._projects)):
+            existing_slot = self._projects[idx].slot
+            if existing_slot is not None and existing_slot > free_slot:
+                insert_at = idx
+                break
+        self._projects.insert(insert_at, new_proj)
+        self.subsongs.insert(insert_at, new_sub)
+        self._channel_steps.insert(insert_at, new_steps)
+        if self.current_subsong >= insert_at:
+            self.current_subsong += 1
+        return insert_at
+
+    def remove_subsong(self, idx: int) -> None:
+        """Remove subsong ``idx`` while keeping ``.sav`` projects and subsong arrays synchronized."""
+        if len(self._projects) <= 1:
+            raise ValueError("Cannot remove the last remaining subsong.")
+        target = validate_int(idx, min_value=0, max_value=len(self._projects) - 1, name="subsong")
+        removed = self._projects.pop(target)
+        self.subsongs.pop(target)
+        self._channel_steps.pop(target)
+        if target == 0:
+            # Promote the first remaining archived project into working RAM (slot=None)
+            self._projects[0].slot = None
+            self.title = self._projects[0].name
+        elif removed.slot is not None and self._active_project == removed.slot:
+            self._active_project = None
+        if target < self._current_subsong:
+            self._current_subsong -= 1
+        if self._current_subsong >= len(self.subsongs):
+            self._current_subsong = len(self.subsongs) - 1
+
+    def _first_song_chain_row(self, proj: LSDJProjectData) -> int:
+        for r, row in enumerate(proj.song_chains):
+            if any(v is not None for v in row):
+                return r
+        return 0
+
+    def _ensure_channel_order0(self, subsong_idx: int, channel: int) -> None:
+        """Auto-allocate a chain and phrase on an empty channel at order 0 so generic edits persist."""
+        if self._channel_steps[subsong_idx][channel]:
+            return
+        proj = self._projects[subsong_idx]
+        start_row = self._first_song_chain_row(proj)
+        c_id = channel
+        if proj.chains[c_id].allocated:
+            for cand in range(LSDJ_CHAIN_COUNT):
+                if not proj.chains[cand].allocated:
+                    c_id = cand
+                    break
+        ph = channel
+        if proj.phrase_allocated[ph]:
+            for cand in range(LSDJ_PHRASE_COUNT):
+                if not proj.phrase_allocated[cand]:
+                    ph = cand
+                    break
+        proj.song_chains[start_row][channel] = c_id
+        proj.chains[c_id].allocated = True
+        proj.chains[c_id].steps[0].phrase = ph
+        if ph not in proj.phrases:
+            proj.phrases[ph] = Track(LSDJ_PHRASE_LENGTH)
+        proj.phrase_allocated[ph] = True
+        self.sync_orders(subsong=subsong_idx)
+
+    def get_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        subsong: int | None = None,
+    ) -> CellView:
+        idx, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=3, name="channel")
+        if not isinstance(order_idx, bool) and order_idx == 0 and not self._channel_steps[idx][ch]:
+            r = validate_int(row, min_value=0, max_value=LSDJ_PHRASE_LENGTH - 1, name="row")
+            return CellView(0, r, ch, 0, "", None, None, ())
+        return super().get_cell(order_idx, row, ch, subsong=idx)
+
+    def get_cell_raw(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        subsong: int | None = None,
+    ) -> Cell:
+        idx, _ = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=3, name="channel")
+        if not isinstance(order_idx, bool) and order_idx == 0 and not self._channel_steps[idx][ch]:
+            self._ensure_channel_order0(idx, ch)
+        return super().get_cell_raw(order_idx, row, ch, subsong=idx)
+
+    def set_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        note: str | Any = UNSET,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effects: Sequence[Effect | str | None] | Any = UNSET,
+        subsong: int | None = None,
+    ) -> None:
+        idx, _ = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=3, name="channel")
+        if not isinstance(order_idx, bool) and order_idx == 0 and not self._channel_steps[idx][ch]:
+            self._ensure_channel_order0(idx, ch)
+        prev = self._coercing_subsong
+        self._coercing_subsong = idx
+        try:
+            super().set_cell(
+                order_idx,
+                row,
+                ch,
+                note=note,
+                instrument=instrument,
+                volume=volume,
+                effects=effects,
+                subsong=idx,
+            )
+        finally:
+            self._coercing_subsong = prev
+
+    def set_note(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        note: str = "",
+        *,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effect: Effect | str | None | Any = UNSET,
+        column: int = 0,
+        subsong: int | None = None,
+    ) -> None:
+        idx, _ = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=3, name="channel")
+        if not isinstance(order_idx, bool) and order_idx == 0 and not self._channel_steps[idx][ch]:
+            self._ensure_channel_order0(idx, ch)
+        prev = self._coercing_subsong
+        self._coercing_subsong = idx
+        try:
+            super().set_note(
+                order_idx,
+                row,
+                ch,
+                note=note,
+                instrument=instrument,
+                volume=volume,
+                effect=effect,
+                column=column,
+                subsong=idx,
+            )
+        finally:
+            self._coercing_subsong = prev
+
+    def set_effect(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        effect: Effect | str | None,
+        *,
+        column: int = 0,
+        if_occupied: Literal["replace", "free_column", "free_channel", "raise"] = "replace",
+        subsong: int | None = None,
+    ) -> tuple[int, int]:
+        idx, _ = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=3, name="channel")
+        if not isinstance(order_idx, bool) and order_idx == 0 and not self._channel_steps[idx][ch]:
+            self._ensure_channel_order0(idx, ch)
+        prev = self._coercing_subsong
+        self._coercing_subsong = idx
+        try:
+            return super().set_effect(
+                order_idx,
+                row,
+                ch,
+                effect,
+                column=column,
+                if_occupied=if_occupied,
+                subsong=idx,
+            )
+        finally:
+            self._coercing_subsong = prev
+
+    def copy_track_from(
+        self,
+        other: Song,
+        src_channel: int,
+        src_track_idx: int,
+        dst_channel: int,
+        dst_track_idx: int,
+        *,
+        src_subsong: int | None = None,
+        dst_subsong: int | None = None,
+    ) -> None:
+        idx, proj = self._active_proj(dst_subsong)
+        prev = self._coercing_subsong
+        self._coercing_subsong = idx
+        try:
+            super().copy_track_from(
+                other,
+                src_channel,
+                src_track_idx,
+                dst_channel,
+                dst_track_idx,
+                src_subsong=src_subsong,
+                dst_subsong=idx,
+            )
+        finally:
+            self._coercing_subsong = prev
+        if 0 <= dst_track_idx < LSDJ_PHRASE_COUNT:
+            proj.phrase_allocated[dst_track_idx] = True
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove phrases not referenced by active Song-screen chains, compact indices, and update chains."""
+        idx, proj = self._active_proj(subsong)
+        active_chains: set[int] = set()
+        for row in proj.song_chains:
+            for cid in row:
+                if cid is not None and 0 <= cid < LSDJ_CHAIN_COUNT:
+                    active_chains.add(cid)
+
+        used_phrases: set[int] = set()
+        for cid in active_chains:
+            for st in proj.chains[cid].active_steps():
+                if st.phrase is not None:
+                    used_phrases.add(st.phrase)
+
+        ordered = sorted(used_phrases)
+        remap = {old: new for new, old in enumerate(ordered)}
+        new_phrases: dict[int, Track] = {}
+        mapping: dict[tuple[int | None, int], int] = {}
+        for old, new in remap.items():
+            if old in proj.phrases:
+                new_phrases[new] = proj.phrases[old]
+            mapping[(None, old)] = new
+
+        proj.phrases.clear()
+        proj.phrases.update(new_phrases)
+        proj.phrase_allocated = [i in new_phrases for i in range(LSDJ_PHRASE_COUNT)]
+
+        for cid, chain in enumerate(proj.chains):
+            if cid in active_chains:
+                for st in chain.steps:
+                    if st.phrase is not None:
+                        st.phrase = remap.get(st.phrase)
+            else:
+                for st in chain.steps:
+                    st.phrase = None
+                    st.transpose = 0
+                chain.allocated = False
+
+        self.sync_orders(subsong=idx)
+        return mapping
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Compact used instruments in the active LSDJ subsong while preserving the fixed 64-slot bank."""
+        idx = self.current_subsong
+        proj = self._projects[idx]
+        used = set(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+        kept = [i for i in range(LSDJ_INSTRUMENT_COUNT) if i in used]
+        remap = {old: new for new, old in enumerate(kept)}
+
+        new_insts = [proj.instruments[i] for i in kept]
+        while len(new_insts) < LSDJ_INSTRUMENT_COUNT:
+            new_insts.append(LSDJInstrument(allocated=False))
+        proj.instruments = new_insts
+
+        old_raw = proj._raw_instrument_names
+        new_raw = [old_raw[i] if i < len(old_raw) else b"" for i in kept]
+        while len(new_raw) < LSDJ_INSTRUMENT_COUNT:
+            new_raw.append(b"")
+        proj._raw_instrument_names = new_raw
+
+        for tr in proj.phrases.values():
+            for r, cell in list(tr.iter_nonempty()):
+                if cell.instrument is not None:
+                    new_ins = remap.get(cell.instrument)
+                    if new_ins != cell.instrument:
+                        updated = cell.copy()
+                        updated.instrument = new_ins
+                        tr.set_cell(r, updated)
+        return remap
 
     def sync_orders(self, *, subsong: int | None = None) -> None:
         """Rebuild ``subsong.orders``, timing metadata, and groove table from ``song_chains``/``chains``."""
@@ -328,9 +659,15 @@ class LSDJSong(Song):
 
         ch_steps = self._channel_steps[idx][ch]
         if not ch_steps:
-            # Allocate a default chain on song row 0 for this channel so the edit persists on save.
+            # Allocate a default chain on the song's first active row for this channel so edits persist on save.
+            start_row = self._first_song_chain_row(proj)
             c_id = ch
-            proj.song_chains[0][ch] = c_id
+            if proj.chains[c_id].allocated:
+                for cand in range(LSDJ_CHAIN_COUNT):
+                    if not proj.chains[cand].allocated:
+                        c_id = cand
+                        break
+            proj.song_chains[start_row][ch] = c_id
             proj.chains[c_id].allocated = True
             proj.chains[c_id].steps[0].phrase = ph
         else:
@@ -424,7 +761,7 @@ class LSDJSong(Song):
             for proj in self._projects[1:]:
                 slot_id = 0 if proj.slot is None else proj.slot
                 mem = serialize_project_memory(proj)
-                blocks = compress_song_blocks(mem, start_block=cur_block, max_blocks=LSDJ_SAV_BLOCK_COUNT)
+                blocks = compress_song_blocks(mem, start_block=1, max_blocks=LSDJ_MAX_LSDSNG_BLOCKS)
                 b_ids = tuple(range(cur_block, cur_block + len(blocks)))
                 cur_block += len(blocks)
                 used += len(blocks)
@@ -441,7 +778,7 @@ class LSDJSong(Song):
         else:
             proj = self._projects[0]
             mem = serialize_project_memory(proj)
-            blocks = compress_song_blocks(mem, start_block=1, max_blocks=LSDJ_SAV_BLOCK_COUNT)
+            blocks = compress_song_blocks(mem, start_block=1, max_blocks=LSDJ_MAX_LSDSNG_BLOCKS)
             used = len(blocks)
             slots.append(
                 LSDJProjectSlot(
@@ -456,7 +793,7 @@ class LSDJSong(Song):
         return LSDJBankInfo(
             total_blocks=LSDJ_SAV_BLOCK_COUNT,
             used_blocks=used,
-            free_blocks=max(0, LSDJ_SAV_BLOCK_COUNT - used),
+            free_blocks=LSDJ_SAV_BLOCK_COUNT - used,
             active_project=self._active_project,
             projects=tuple(slots),
         )
@@ -474,6 +811,7 @@ class LSDJSong(Song):
         out._container_format = "lsdsng"
         out._active_project = None
         out._sav_reserved_30 = b"\x00" * 30
+        out._coercing_subsong = None
         sub, ch_steps = _build_subsong_from_project(clone_proj)
         out._projects = [clone_proj]
         out._channel_steps = [ch_steps]
@@ -511,8 +849,7 @@ class LSDJSong(Song):
         new_proj = src_proj.copy()
         new_proj.slot = s_id
         if name is not None:
-            if not isinstance(name, str):
-                raise TypeError(f"Expected str for name, got {type(name).__name__}.")
+            _validate_lsdj_name_str(name, field_name="name")
             new_proj.name = name
             new_proj._raw_name = None
         if version is not None:
@@ -559,6 +896,45 @@ class LSDJSong(Song):
                     self.current_subsong -= 1
                 return
         raise KeyError(f"No archived LSDJ project found in .sav slot {s_id}.")
+
+    def load_project_to_working_memory(self, slot: int) -> None:
+        """Load archived ``.sav`` project ``slot`` (``0..31``) into working memory (``subsongs[0]``) and mark it active."""
+        s_id = validate_int(slot, min_value=0, max_value=LSDJ_SAV_MAX_PROJECTS - 1, name="slot")
+        if self._container_format != "sav":
+            raise ValueError("load_project_to_working_memory(slot) is only available on .sav flashcart bank instances.")
+        for idx in range(1, len(self._projects)):
+            if self._projects[idx].slot == s_id:
+                working = self._projects[idx].copy()
+                working.slot = None
+                sub, ch_steps = _build_subsong_from_project(working)
+                self._projects[0] = working
+                self.subsongs[0] = sub
+                self._channel_steps[0] = ch_steps
+                self._active_project = s_id
+                self.title = working.name
+                return
+        raise KeyError(f"No archived LSDJ project found in .sav slot {s_id}.")
+
+    def set_working_song(
+        self,
+        source: LSDJSong,
+        *,
+        subsong: int | None = None,
+        active_project: int | None = None,
+    ) -> None:
+        """Replace working memory (``subsongs[0]``) with a copy of ``source`` (optionally updating ``active_project``)."""
+        if not isinstance(source, LSDJSong):
+            raise TypeError(f"Expected LSDJSong for source, got {type(source).__name__}.")
+        _, src_proj = source._active_proj(subsong)
+        working = src_proj.copy()
+        working.slot = None
+        sub, ch_steps = _build_subsong_from_project(working)
+        self._projects[0] = working
+        self.subsongs[0] = sub
+        self._channel_steps[0] = ch_steps
+        self.title = working.name
+        if active_project is not None:
+            self.active_project = active_project
 
     # --- Standalone Instrument / Table / Wavetable Transfer Helpers ---
 
@@ -667,8 +1043,16 @@ class LSDJSong(Song):
         filename: str = "",
     ) -> None:
         """Load an LSDJ ``.lsdsng`` project or 128 KiB ``.sav`` flashcart bank into this instance."""
+        eff_name = _io.detection_name(source, filename)
         data = self._read_source_bytes(source, filename=filename)
-        if is_valid_sav(data):
+        self._coercing_subsong = None
+        is_sav_candidate = (
+            is_valid_sav(data)
+            or eff_name.lower().endswith(".sav")
+            or len(data) == LSDJ_SAV_SIZE
+            or (len(data) >= 0x8140 and data[0x813E:0x8140] == b"jk")
+        )
+        if is_sav_candidate:
             working, archived, active_slot, reserved_30 = parse_sav_bytes(data)
             self._container_format = "sav"
             self._active_project = active_slot
@@ -702,13 +1086,22 @@ class LSDJSong(Song):
         *,
         container_format: str | None = None,
     ) -> None:
-        """Write this LSDJ song or bank to ``destination`` (path or writable binary stream)."""
-        if container_format is not None:
-            if container_format not in ("lsdsng", "sav"):
-                raise ValueError(f"container_format must be 'lsdsng' or 'sav', got {container_format!r}.")
-            payload = self.to_sav_bytes() if container_format == "sav" else self.to_lsdsng_bytes()
-            from ... import _io
+        """Write this LSDJ song or bank to ``destination`` (path or writable binary stream).
 
+        When ``container_format`` is omitted, infers ``'sav'`` or ``'lsdsng'`` from the
+        destination filename suffix if present, falling back to :attr:`container_format`.
+        """
+        fmt = container_format
+        if fmt is None:
+            dest_name = _io.detection_name(destination, "").lower()
+            if dest_name.endswith(".sav"):
+                fmt = "sav"
+            elif dest_name.endswith(".lsdsng"):
+                fmt = "lsdsng"
+        if fmt is not None:
+            if fmt not in ("lsdsng", "sav"):
+                raise ValueError(f"container_format must be 'lsdsng' or 'sav', got {fmt!r}.")
+            payload = self.to_sav_bytes() if fmt == "sav" else self.to_lsdsng_bytes()
             _io.write(destination, payload)
             return
         super().save(destination)
@@ -716,19 +1109,68 @@ class LSDJSong(Song):
     # --- Effect Coercion & Validation ---
 
     def _coerce_effect(self, effect: object) -> Effect | None:
+        sub_idx = self.current_subsong if self._coercing_subsong is None else self._coercing_subsong
+        fmt_ver = self._projects[sub_idx].format_version
+        if isinstance(effect, Effect) and effect.code.startswith("#") and len(effect.code) == 3:
+            if effect.param is None:
+                raise ValueError(f"{self.FORMAT_NAME} requires an explicit effect parameter (got {effect!r}).")
+            try:
+                encode_lsdj_command_code(effect.code, fmt_ver)
+            except Exception as exc:
+                raise ValueError(str(exc)) from exc
+            return effect
+        if isinstance(effect, str):
+            stripped = effect.strip().upper()
+            if stripped.startswith("#") and len(stripped) == 5:
+                code_part = stripped[:3]
+                param_part = stripped[3:]
+                try:
+                    encode_lsdj_command_code(code_part, fmt_ver)
+                    param_val = int(param_part, 16)
+                except Exception as exc:
+                    raise ValueError(f"Invalid raw LSDJ effect {effect!r}: {exc}") from exc
+                return Effect(code_part, param_val)
         fx = super()._coerce_effect(effect)
         if fx is None:
             return None
         code = fx.code.upper()
-        fmt_ver = self._projects[self.current_subsong].format_version
         valid_cmds = _VALID_CMDS_V8 if fmt_ver >= 8 else _VALID_CMDS_PRE_V8
         if code not in valid_cmds:
             if code == "B" and fmt_ver < 8:
                 raise ValueError(
-                    f"LSDJ command 'B' requires format_version >= 8 (active song has format_version={fmt_ver})."
+                    f"LSDJ command 'B' requires format_version >= 8 (target subsong has format_version={fmt_ver})."
                 )
             raise ValueError(f"Unsupported LSDJ effect code {fx.code!r}.")
         return Effect(code, fx.param)
+
+    def _format_cell_ascii(self, cell: Cell) -> str:
+        note_s = cell.note if cell.note else "..."
+        inst_s = "--" if cell.instrument is None else f"{cell.instrument:02X}"
+        if cell.effects:
+            fx_parts = [fx.raw() if fx is not None else "..." for fx in cell.effects]
+            return f"{note_s} {inst_s} {' '.join(fx_parts)}"
+        return f"{note_s} {inst_s} ..."
+
+    def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
+        del sub
+        return [LSDJ_CHANNEL_NAMES[ch] if 0 <= ch < len(LSDJ_CHANNEL_NAMES) else f"CH{ch}" for ch in channels]
+
+    def _extra_subsong_dict(self, subsong_idx: int, serializer: Any) -> dict[str, Any]:
+        if len(self._projects) <= 1 and self._container_format != "sav":
+            return {}
+        proj = self._projects[subsong_idx]
+        return {
+            "project_slot": proj.slot,
+            "project_version": proj.project_version,
+            "format_version": proj.format_version,
+            "tempo": proj.tempo,
+            "transposition": proj.transposition,
+            "instruments": [serializer.serialize_item(i, inst) for i, inst in enumerate(proj.instruments)],
+            "wavetables": [serializer.serialize_item(i, wt) for i, wt in enumerate(proj.wavetables)],
+            "synths": serializer.serialize_value(proj.synths, field_name="synths"),
+            "tables": serializer.serialize_value(proj.tables, field_name="tables"),
+            "grooves": serializer.serialize_value(proj.grooves, field_name="grooves"),
+        }
 
     # --- Diff / Copy ---
 
@@ -743,6 +1185,7 @@ class LSDJSong(Song):
         clone._container_format = self._container_format
         clone._active_project = self._active_project
         clone._sav_reserved_30 = self._sav_reserved_30
+        clone._coercing_subsong = None
         clone._projects = [p.copy() for p in self._projects]
         clone.subsongs = []
         clone._channel_steps = []
@@ -855,27 +1298,108 @@ class LSDJSong(Song):
             tone_portamento=tone_porta,
         )
 
+    def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
+        del subsong_idx, chip_hint
+        if 0 <= channel < len(LSDJ_CHANNEL_NAMES):
+            return LSDJ_CHANNEL_NAMES[channel]
+        return f"Ch {channel}"
+
+    def _default_midi_bpm(self, subsong_idx: int) -> float:
+        return float(self._projects[subsong_idx].tempo)
+
+    def _midi_tempo_map(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+    ) -> list[tuple[float, float]] | None:
+        proj = self._projects[subsong_idx]
+        init_bpm = float(proj.tempo)
+        changes: list[tuple[float, float]] = [(0.0, init_bpm)]
+        last_bpm = init_bpm
+        for step in self._simulate_playback_rows(
+            subsong_idx,
+            start_order=start_order,
+            max_loops=max_loops,
+            max_steps=max_steps,
+            include_cells=False,
+            include_raw_cells=False,
+            steady_state_loops=True,
+        ):
+            rv = step.row_view
+            if max_seconds is not None and rv.start_sec >= max_seconds:
+                break
+            cur_bpm = round(rv.tick_hz / 0.4, 6)
+            if abs(cur_bpm - last_bpm) > 1e-6:
+                if rv.start_sec <= 0.0:
+                    changes[0] = (0.0, cur_bpm)
+                else:
+                    changes.append((rv.start_sec, cur_bpm))
+                last_bpm = cur_bpm
+        return changes
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        proj = self._projects[subsong_idx]
+        inst = (
+            proj.instruments[instrument]
+            if instrument is not None and 0 <= instrument < LSDJ_INSTRUMENT_COUNT
+            else None
+        )
+        is_kit = inst is not None and inst.instrument_type == "kit"
+        is_noise = channel == 3 or (inst is not None and inst.instrument_type == "noise")
+
+        # LSDJ skips chain + global transposition on KIT instruments and when inst.transpose is False.
+        if is_kit or (inst is not None and not inst.transpose):
+            eff_tr = 0
+        else:
+            global_tr = proj.transposition - 256 if proj.transposition >= 0x80 else proj.transposition
+            eff_tr = transpose + global_tr
+
+        abs_semi = octave * 12 + semi + eff_tr
+        eff_note = semitone_to_note(abs_semi)
+
+        # LSDJ note numbering: C-3 (0x01) = 65.41 Hz = MIDI 36, C-5 = MIDI 60, A-5 = MIDI 69.
+        # parse_note("C-3") gives octave*12 + semi == 36, so MIDI pitch == abs_semi (no +12 shift).
+        if 0 <= abs_semi <= 127:
+            midi: int | None = abs_semi
+        elif is_kit or is_noise:
+            # Fold high KIT sample triggers / NOISE LFSR pitches into MIDI 36..83 so no hits are dropped.
+            midi = 36 + ((abs_semi - 36) % 48)
+        else:
+            midi = None
+        return eff_note, midi
+
     def _extract_midi_velocity(
         self,
         ev: NoteEvent,
         subsong_idx: int,
         channel: int,
+        default_velocity: int = 100,
     ) -> int:
+        # Game Boy DMG NR32 wave/kit volume bits (6..5): 0=0%, 1=100%, 2=50%, 3=25%.
+        nr32_vel = (1, 127, 64, 32)
         # Check cell-level Exy envelope/volume override first
         for fx in reversed(ev.effects):
             if fx.code.upper() == "E" and fx.param is not None:
                 if channel == 2:
-                    # Wave channel volume byte (00=mute, 20=25%, 40=50%, 60/A8=100%)
                     wvol = fx.param
-                    if wvol == 0:
-                        return 1
-                    if wvol <= 0x20:
-                        return 32
-                    if wvol <= 0x40:
-                        return 64
-                    if wvol <= 0x60:
-                        return 96
-                    return 127
+                    if wvol <= 3:
+                        return (1, 32, 64, 127)[wvol]
+                    return nr32_vel[(wvol >> 5) & 0x03]
                 level = (fx.param >> 4) & 0x0F
                 return max(1, round(level * 127 / 15)) if level > 0 else 1
 
@@ -885,20 +1409,12 @@ class LSDJSong(Song):
             if 0 <= ev.instrument < LSDJ_INSTRUMENT_COUNT:
                 inst = proj.instruments[ev.instrument]
                 if inst.instrument_type in ("wave", "kit"):
-                    wvol = inst.wave_volume
-                    if wvol == 0:
-                        return 1
-                    if wvol <= 0x20:
-                        return 32
-                    if wvol <= 0x40:
-                        return 64
-                    if wvol <= 0x60:
-                        return 96
-                    return 127
+                    return nr32_vel[(inst.wave_volume >> 5) & 0x03]
                 level = inst.initial_level
-                if level > 0:
-                    return max(1, round(level * 127 / 15))
-        return 100
+                if level == 0 and inst.attack_level > 0:
+                    level = inst.attack_level
+                return max(1, round(level * 127 / 15)) if level > 0 else 1
+        return default_velocity
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):
@@ -988,6 +1504,8 @@ class LSDJSong(Song):
         tick = 0
         elapsed_sec = 0.0
         visit_idx = 0
+        async_period_ticks: int | None = None
+        next_async_end: int | None = None
         pack_key = _STEP_KEY_STRUCT.pack
         key_args = [0] * (4 * 8 + 1)
         ch_range = range(4)
@@ -1111,44 +1629,91 @@ class LSDJSong(Song):
                             groove_idx[ch] = g_new
                             groove_pos[ch] = 0
 
-            # Cycle detection on steady-state loops
+            # Cycle detection on steady-state loops (with asynchronous channel-LCM guard)
             if steady_state_loops:
-                base = 0
-                for c in ch_range:
-                    if active[c]:
-                        key_args[base] = 1
-                        key_args[base + 1] = snap_step[c]
-                        key_args[base + 2] = snap_row[c]
-                        key_args[base + 3] = groove_idx[c]
-                        key_args[base + 4] = groove_pos[c]
-                        key_args[base + 5] = hop_src_row[c]
-                        key_args[base + 6] = hop_rem[c]
-                        key_args[base + 7] = tick_rem[c]
-                    else:
-                        key_args[base] = 0
-                        key_args[base + 1] = 0
-                        key_args[base + 2] = 0
-                        key_args[base + 3] = 0
-                        key_args[base + 4] = 0
-                        key_args[base + 5] = -1
-                        key_args[base + 6] = 0
-                        key_args[base + 7] = 0
-                    base += 8
-                key_args[base] = bpm
-                state_key = pack_key(*key_args)
-
                 ref_ch = primary_ch if primary_ch in due else due[0]
-                if not trk.check_state(
-                    state_key,
-                    elapsed=elapsed_sec,
-                    total_ticks=tick,
-                    visit_idx=visit_idx,
-                    loop_target=(snap_step[ref_ch], snap_row[ref_ch]),
-                    reason="order_wrap",
-                    orders_for_visited=(snap_step[ch] for ch in due),
-                    first_order_candidate=snap_step[ref_ch],
-                ):
-                    break
+                if next_async_end is not None:
+                    if tick >= next_async_end:
+                        trk.loop_iter += 1
+                        if trk.loop_iter >= max_loops:
+                            break
+                        assert async_period_ticks is not None
+                        next_async_end = tick + async_period_ticks
+                    for ch in due:
+                        trk.visited_orders.add(snap_step[ch])
+                else:
+                    base = 0
+                    for c in ch_range:
+                        if active[c]:
+                            key_args[base] = 1
+                            key_args[base + 1] = snap_step[c]
+                            key_args[base + 2] = snap_row[c]
+                            key_args[base + 3] = groove_idx[c]
+                            key_args[base + 4] = groove_pos[c]
+                            key_args[base + 5] = hop_src_row[c]
+                            key_args[base + 6] = hop_rem[c]
+                            key_args[base + 7] = tick_rem[c]
+                        else:
+                            key_args[base] = 0
+                            key_args[base + 1] = 0
+                            key_args[base + 2] = 0
+                            key_args[base + 3] = 0
+                            key_args[base + 4] = 0
+                            key_args[base + 5] = -1
+                            key_args[base + 6] = 0
+                            key_args[base + 7] = 0
+                        base += 8
+                    key_args[base] = bpm
+                    state_key = pack_key(*key_args)
+
+                    if not trk.check_state(
+                        state_key,
+                        elapsed=elapsed_sec,
+                        total_ticks=tick,
+                        visit_idx=visit_idx,
+                        loop_target=(snap_step[ref_ch], snap_row[ref_ch]),
+                        reason="order_wrap",
+                        orders_for_visited=(snap_step[ch] for ch in due),
+                        first_order_candidate=snap_step[ref_ch],
+                    ):
+                        break
+
+                    # Guard against multi-hour LCM blowup when independent LSDJ channels have
+                    # slightly mismatched lengths (e.g. 82 vs 83 phrases) or drifting grooves.
+                    if trk.outcome is None and all(done is not None for done in pass1_done_at):
+                        t_pass1 = max(done for done in pass1_done_at if done is not None)
+                        if t_pass1 > 0 and tick >= t_pass1:
+                            active_periods: list[int] = [
+                                done
+                                for c in ch_range
+                                if active[c] and (done := pass1_done_at[c]) is not None and done > 0
+                            ]
+                            trigger_async = False
+                            if len(active_periods) >= 2 and len(set(active_periods)) > 1:
+                                est_lcm = math.lcm(*active_periods)
+                                if est_lcm > 4 * t_pass1 or (est_lcm > t_pass1 and est_lcm > 6144):
+                                    trigger_async = True
+                            if not trigger_async and tick >= max(12288, 4 * t_pass1):
+                                trigger_async = True
+                            if trigger_async:
+                                trk.outcome = _PlaybackOutcome(
+                                    loops=True,
+                                    intro_seconds=0.0,
+                                    loop_seconds=elapsed_sec,
+                                    total_seconds=elapsed_sec,
+                                    loop_target=(snap_step[ref_ch], snap_row[ref_ch]),
+                                    termination_reason="order_wrap",
+                                    visited_rows=visit_idx,
+                                    visited_orders=tuple(sorted(trk.visited_orders)),
+                                    intro_ticks=0,
+                                    loop_ticks=tick,
+                                    total_ticks=tick,
+                                )
+                                trk.loop_iter = 1
+                                if max_loops <= 1:
+                                    break
+                                async_period_ticks = tick
+                                next_async_end = tick + async_period_ticks
             else:
                 ref_ch = primary_ch if primary_ch in due else due[0]
                 if trk.first_order is None:

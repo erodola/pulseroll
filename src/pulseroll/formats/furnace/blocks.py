@@ -987,7 +987,7 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
     ch_names = [r.read_cstr() for _ in range(n_channels)]
     ch_short = [r.read_cstr() for _ in range(n_channels)]
 
-    speeds = [max(1, speed1)] if speed1 == speed2 else [max(1, speed1), max(1, speed2)]
+    speeds = [max(1, speed1), max(1, speed2)]
     if version >= 139 and r.remaining >= 17:
         spd_len = r.read_u8()
         spd_bytes = [r.read_u8() for _ in range(16)]
@@ -1716,7 +1716,7 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     if version >= 138 and r.remaining >= 8:
         more_compat = r.read_bytes(8)
 
-    speeds0 = [max(1, speed1)] if speed1 == speed2 else [max(1, speed1), max(1, speed2)]
+    speeds0 = [max(1, speed1), max(1, speed2)]
     song.grooves = []
     if version >= 139 and r.remaining >= 17:
         spd_len = r.read_u8()

@@ -201,12 +201,29 @@ def _cmd_info(args: argparse.Namespace) -> int:
     from .loader import load_song
 
     song = load_song(args.path)
+    selected_sub: int | None = None
+    if args.subsong is not None:
+        selected_sub, _ = song._resolve_subsong(args.subsong)
+        song.select_subsong(selected_sub)
     view = song.view()
     chips = song._song_chips()
     has_aux = song._auxiliary_song() is not None
 
-    subsongs_data = [
-        {
+    is_lsdj_sav = song.FORMAT_NAME == "lsdj" and getattr(song, "container_format", None) == "sav"
+    bank_info = song.bank_info() if is_lsdj_sav else None  # type: ignore[attr-defined]
+    slot_by_sub: dict[int, Any] = {}
+    if bank_info is not None:
+        for proj_slot_idx, proj_slot in enumerate(bank_info.projects):
+            slot_by_sub[proj_slot_idx + 1] = proj_slot
+
+    subsongs_to_emit = (
+        [sv for sv in view.subsongs if sv.index == selected_sub]
+        if selected_sub is not None
+        else list(view.subsongs)
+    )
+    subsongs_data: list[dict[str, Any]] = []
+    for sv in subsongs_to_emit:
+        entry: dict[str, Any] = {
             "index": sv.index,
             "name": sv.name,
             "n_channels": sv.n_channels,
@@ -217,9 +234,23 @@ def _cmd_info(args: argparse.Namespace) -> int:
             "effect_columns": list(sv.effect_columns),
             "restart_order": sv.restart_order,
         }
-        for sv in view.subsongs
-    ]
+        if is_lsdj_sav:
+            if sv.index == 0:
+                entry["role"] = "working_ram"
+            elif sv.index in slot_by_sub:
+                ps = slot_by_sub[sv.index]
+                entry["role"] = "archived_project"
+                entry["slot"] = ps.slot
+                entry["project_version"] = ps.version
+                entry["format_version"] = ps.format_version
+                entry["block_count"] = ps.block_count
+        subsongs_data.append(entry)
 
+    n_used_inst = (
+        len(song.get_used_instruments(scope="order", order="sorted", subsong=selected_sub))
+        if selected_sub is not None
+        else view.n_used_instruments
+    )
     payload: dict[str, Any] = {
         "path": str(args.path),
         "format": view.format,
@@ -232,12 +263,31 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "n_channels": view.n_channels,
         "has_second_chip": has_aux,
         "n_instruments": view.n_instruments,
-        "n_used_instruments": view.n_used_instruments,
+        "n_used_instruments": n_used_inst,
         "n_wavetables": view.n_wavetables,
         "n_samples": view.n_samples,
         "load_warnings": list(song.load_warnings),
         "subsongs": subsongs_data,
     }
+    if bank_info is not None:
+        payload["bank"] = {
+            "total_blocks": bank_info.total_blocks,
+            "used_blocks": bank_info.used_blocks,
+            "free_blocks": bank_info.free_blocks,
+            "active_project": bank_info.active_project,
+            "project_count": bank_info.project_count,
+            "free_slots": bank_info.free_slots,
+            "projects": [
+                {
+                    "slot": p.slot,
+                    "name": p.name,
+                    "version": p.version,
+                    "block_count": p.block_count,
+                    "format_version": p.format_version,
+                }
+                for p in bank_info.projects
+            ],
+        }
 
     if args.json:
         print(_dump_json(payload))
@@ -256,11 +306,28 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(f"Chips:       {', '.join(chips)}")
     print(f"Channels:    {view.n_channels}" + (" (+second chip)" if has_aux else ""))
     print(f"Subsongs:    {view.n_subsongs}")
-    print(f"Instruments: {view.n_instruments} ({view.n_used_instruments} used)")
+    if bank_info is not None:
+        act_str = (
+            f", active slot {bank_info.active_project:02d}"
+            if bank_info.active_project is not None
+            else ""
+        )
+        print(
+            f"SRAM Bank:   {bank_info.used_blocks}/{bank_info.total_blocks} blocks "
+            f"({bank_info.free_blocks} free), {bank_info.project_count}/32 slots{act_str}"
+        )
+    print(f"Instruments: {view.n_instruments} ({n_used_inst} used)")
     print(f"Wavetables:  {view.n_wavetables}")
     print(f"Samples:     {view.n_samples}")
-    for sv in view.subsongs:
-        label = f" ({sv.name})" if sv.name else ""
+    for sv in subsongs_to_emit:
+        if is_lsdj_sav and sv.index == 0:
+            label = f" (working RAM: {sv.name})" if sv.name else " (working RAM)"
+        elif is_lsdj_sav and sv.index in slot_by_sub:
+            ps = slot_by_sub[sv.index]
+            name_part = f", {sv.name}" if sv.name else ""
+            label = f" (slot {ps.slot:02d}{name_part}, v{ps.version}, fmt v{ps.format_version}, {ps.block_count} blk)"
+        else:
+            label = f" ({sv.name})" if sv.name else ""
         print(
             f"  Subsong {sv.index}{label}: {sv.n_orders} orders, {sv.n_rows} rows, "
             f"{sv.n_channels} ch, {sv.tick_hz:g} Hz, speeds={list(sv.speeds)}"
@@ -417,6 +484,7 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
     used_set: set[int] = set()
     if args.subsong is not None:
         sub_idx, _ = song._resolve_subsong(args.subsong)
+        song.select_subsong(sub_idx)
         used_set.update(song.get_used_instruments(scope=scope, order="sorted", subsong=sub_idx))
     else:
         for idx in range(song.n_subsongs):
@@ -427,7 +495,11 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
         slot = song._instrument_slot(idx, inst)
         inst_name = str(getattr(inst, "name", "") or "")
         inst_type = type(inst).__name__
-        inst_kind = getattr(inst, "inst_type", getattr(inst, "mode", getattr(inst, "type", None)))
+        inst_kind = getattr(
+            inst,
+            "inst_type",
+            getattr(inst, "instrument_type", getattr(inst, "mode", getattr(inst, "type", None))),
+        )
         entry: dict[str, Any] = {
             "index": slot,
             "name": inst_name,
@@ -638,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Display full song metadata, chips, subsongs, instruments, and load warnings.",
     )
     p_info.add_argument("path", help="Module file path.")
+    p_info.add_argument("--subsong", type=int, default=None, help="0-based subsong index to focus on.")
     p_info.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     p_info.set_defaults(_handler=_cmd_info)
 

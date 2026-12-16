@@ -24,7 +24,14 @@ from ._validation import (
     validate_optional_int,
 )
 from .effects import Effect, EffectInfo, parse_effect_text
-from .timeline import LegatoMode, NoteEvent, _CellNoteControls, _iter_song_note_events, _SimulatedStep
+from .timeline import (
+    LegatoMode,
+    NoteEvent,
+    _CellNoteControls,
+    _iter_song_note_events,
+    _resolve_note_pitch,
+    _SimulatedStep,
+)
 from .timing import (
     TimingEvent,
     TimingSetup,
@@ -76,6 +83,7 @@ class Song(ABC):
     MAX_INSTRUMENTS: int = 256
     IMMUTABLE_SHARED_TRACK_ZERO: bool = False
     _HOLD_INSTRUMENT_VALUE: int | None = None
+    _MIDI_PITCH_BEND_RESETS_ON_NOTE: ClassVar[bool] = False
     _EFFECT_DECODER: ClassVar[staticmethod[[Effect], EffectInfo] | None] = None
 
     def __init__(
@@ -1122,6 +1130,74 @@ class Song(ABC):
         del ev
         return None
 
+    def _extract_midi_velocity(
+        self,
+        ev: NoteEvent,
+        subsong_idx: int,
+        channel: int,
+        default_velocity: int = 100,
+    ) -> int:
+        """Return Note-On velocity (1..127) for formats without a per-cell volume column."""
+        del ev, subsong_idx, channel
+        return default_velocity
+
+    def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
+        """Return the SMF track-name meta-event label for ``channel``."""
+        chip = chip_hint
+        if chip is None and 0 <= channel < self.subsongs[subsong_idx].n_channels:
+            chip = self._channel_chip(subsong_idx, channel)
+        if chip:
+            return f"{chip} Ch {channel}"
+        return f"Ch {channel}"
+
+    def _default_midi_bpm(self, subsong_idx: int) -> float:
+        """Return the default SMF conductor tempo in BPM when ``bpm`` is omitted."""
+        del subsong_idx
+        return 120.0
+
+    def _midi_tempo_map(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+    ) -> list[tuple[float, float]] | None:
+        """Return optional ``[(time_sec, bpm), ...]`` conductor tempo changes when ``bpm`` is omitted."""
+        del subsong_idx, max_loops, max_seconds, max_steps, start_order
+        return None
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        """Resolve effective note text and MIDI note (``0..127`` or ``None``) during timeline simulation."""
+        del subsong_idx, channel, instrument
+        return _resolve_note_pitch(raw_note, transpose)
+
+    def _supports_single_pass_export(self) -> bool:
+        """Return ``True`` if :func:`~pulseroll.export.song_to_dict` can collect timing and notes in one pass."""
+        return (
+            self._auxiliary_song() is None
+            and type(self).iter_note_events is Song.iter_note_events
+            and type(self)._combine_loop_outcome is Song._combine_loop_outcome
+        )
+
+    def _extra_subsong_dict(self, subsong_idx: int, serializer: Any) -> dict[str, Any]:
+        """Return optional per-subsong extra entries for :func:`~pulseroll.export.song_to_dict`."""
+        del subsong_idx, serializer
+        return {}
+
+    def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
+        """Return optional column header labels for :meth:`_render_ascii_orders`."""
+        del sub, channels
+        return None
+
     def _midi_stream_source(
         self,
         subsong_idx: int,
@@ -1707,6 +1783,7 @@ class Song(ABC):
                 )
 
         n_sel = len(channels)
+        ch_headers = self._ascii_channel_headers(sub, channels) if include_headers else None
         tracks_banks = sub.tracks
         for o in order_indices:
             row_tids = [self._channel_order_track(sub, o, ch) for ch in channels]
@@ -1729,6 +1806,10 @@ class Song(ABC):
             ]
             rendered_rows: list[list[str]] = []
             col_widths = [empty_len] * n_sel
+            if ch_headers is not None:
+                for i in range(n_sel):
+                    if len(ch_headers[i]) > col_widths[i]:
+                        col_widths[i] = len(ch_headers[i])
             for r in range(n_rows):
                 cols: list[str] = []
                 for i in range(n_sel):
@@ -1747,6 +1828,9 @@ class Song(ABC):
                     if tlen > col_widths[i]:
                         col_widths[i] = tlen
                 rendered_rows.append(cols)
+            if ch_headers is not None:
+                hdr_padded = [ch_headers[i].ljust(col_widths[i]) for i in range(n_sel)]
+                lines.append("   | " + " | ".join(hdr_padded).rstrip())
             for r, cols in enumerate(rendered_rows):
                 padded = [cols[i].ljust(col_widths[i]) for i in range(n_sel)]
                 lines.append(f"{r:02X} | " + " | ".join(padded))
@@ -1878,7 +1962,7 @@ class Song(ABC):
         start_order: int | None = None,
         legato_mode: LegatoMode = "merge",
         ticks_per_beat: int = 480,
-        bpm: float = 120.0,
+        bpm: float | None = None,
         velocity: int = 100,
         include_volume_cc: bool = True,
         include_program_changes: bool = True,
@@ -1919,7 +2003,7 @@ class Song(ABC):
         start_order: int | None = None,
         legato_mode: LegatoMode = "merge",
         ticks_per_beat: int = 480,
-        bpm: float = 120.0,
+        bpm: float | None = None,
         velocity: int = 100,
         include_volume_cc: bool = True,
         include_program_changes: bool = True,

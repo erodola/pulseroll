@@ -12,6 +12,7 @@ from ...probe import ProbeResult
 from ...types import Cell, OrderMatrix, Track
 from .compression import (
     LSDJ_BLOCK_SIZE,
+    LSDJ_DEFAULT_WAVE,
     LSDJ_LSDSNG_HEADER_SIZE,
     LSDJ_LSDSNG_NAME_LENGTH,
     LSDJ_MAX_LSDSNG_BLOCKS,
@@ -122,26 +123,8 @@ _SAV_BLOCK_ALLOC_OFF = 0x8141
 _SAV_NO_ACTIVE_PROJECT = 0xFF
 _SAV_FREE_BLOCK = 0xFF
 
-_DEFAULT_WAVE_EMPTY = bytes(
-    (
-        0x71,
-        0x32,
-        0x33,
-        0x44,
-        0x45,
-        0x55,
-        0x66,
-        0x77,
-        0x78,
-        0x89,
-        0x99,
-        0xAA,
-        0xAB,
-        0xBC,
-        0xCD,
-        0xCE,
-    )
-)
+_DEFAULT_INSTRUMENT_RECORD = b"\x00\xa8\x00\x00\xff\x00\x00\x03\x00\x00\xd0\x00\x00\x00\xf3\x00"
+_SPEECH_NOTE_PREFIXES = ("C ", "C#", "D ", "D#", "E ", "F ", "F#", "G ", "G#", "A ", "A#", "B ")
 
 
 def lsdj_bpm_to_tick_hz(bpm: int) -> float:
@@ -158,14 +141,18 @@ def _encode_tempo_byte(bpm: int) -> int:
     return b - 256 if b > 255 else b
 
 
-def _has_rb_marker(song_bytes: bytes) -> bool:
+def _rb_marker_count(song_bytes: bytes) -> int:
     if len(song_bytes) < LSDJ_SONG_SIZE:
-        return False
+        return 0
     return (
-        song_bytes[_RB1_OFF : _RB1_OFF + 2] == b"rb"
-        or song_bytes[_RB2_OFF : _RB2_OFF + 2] == b"rb"
-        or song_bytes[_RB3_OFF : _RB3_OFF + 2] == b"rb"
+        int(song_bytes[_RB1_OFF : _RB1_OFF + 2] == b"rb")
+        + int(song_bytes[_RB2_OFF : _RB2_OFF + 2] == b"rb")
+        + int(song_bytes[_RB3_OFF : _RB3_OFF + 2] == b"rb")
     )
+
+
+def _has_rb_marker(song_bytes: bytes) -> bool:
+    return _rb_marker_count(song_bytes) > 0
 
 
 def _is_valid_project_name_bytes(raw: bytes) -> bool:
@@ -184,6 +171,18 @@ def _is_valid_project_name_bytes(raw: bytes) -> bool:
     return True
 
 
+def _validate_lsdj_name_str(name: object, *, field_name: str = "name", for_save: bool = False) -> None:
+    if not isinstance(name, str):
+        raise TypeError(f"Expected str for {field_name}, got {type(name).__name__}.")
+    for ch in name:
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E:
+            msg = f"LSDJ {field_name} {name!r} contains non-printable/control character {ch!r}; use printable ASCII (0x20..0x7E)."
+            if for_save:
+                raise FormatError(msg)
+            raise ValueError(msg)
+
+
 def _decode_name_bytes(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").rstrip(" ")
 
@@ -191,7 +190,8 @@ def _decode_name_bytes(raw: bytes) -> str:
 def _encode_name_bytes(name: str, max_len: int, raw_hint: bytes | None = None) -> bytes:
     if raw_hint is not None and len(raw_hint) == max_len and _decode_name_bytes(raw_hint) == name:
         return raw_hint
-    encoded = name.encode("ascii", errors="replace")[:max_len]
+    _validate_lsdj_name_str(name, for_save=True)
+    encoded = name.encode("ascii")[:max_len]
     return encoded.ljust(max_len, b"\x00")
 
 
@@ -203,22 +203,22 @@ def make_empty_song_bytes(format_version: int = DEFAULT_LSDJ_FORMAT_VERSION) -> 
     """Build a canonical initialized 32 KiB (``0x8000``-byte) empty LSDJ song buffer."""
     ver = validate_format_int(format_version, min_value=0, max_value=255, name="format_version")
     buf = bytearray(LSDJ_SONG_SIZE)
-    buf[_BOOKMARKS_OFF : _BOOKMARKS_OFF + 16] = b"\xff" * 16
+    buf[_BOOKMARKS_OFF : _BOOKMARKS_OFF + 64] = b"\xff" * 64
     for i in range(_GROOVES_OFF, _GROOVES_OFF + LSDJ_GROOVE_COUNT * LSDJ_GROOVE_LENGTH, LSDJ_GROOVE_LENGTH):
         buf[i] = 6
         buf[i + 1] = 6
     buf[_SONG_CHAINS_OFF : _SONG_CHAINS_OFF + LSDJ_SONG_ROW_COUNT * 4] = b"\xff" * (LSDJ_SONG_ROW_COUNT * 4)
-    # Default speech word names (W-0 .. W-F)
-    loops = 0
-    for i in range(0x1DD0, 0x1DF9, 6):
-        buf[i : i + 6] = bytes((0x57, 0x2D, 0x30 + loops, 0x57, 0x2D, 0x31 + loops))
-        loops += 2
-        if loops == 10:
-            loops += 7
+    # Default 42 × 4-byte speech word names (C 2 .. F 5)
+    for w_idx in range(42):
+        oct_num = 2 + (w_idx // 12)
+        label = f"{_SPEECH_NOTE_PREFIXES[w_idx % 12]}{oct_num} ".encode("ascii")
+        buf[0x1DD0 + w_idx * 4 : 0x1DD0 + (w_idx + 1) * 4] = label
     buf[_RB1_OFF : _RB1_OFF + 2] = b"rb"
     buf[_CHAIN_PHRASES_OFF : _CHAIN_PHRASES_OFF + LSDJ_CHAIN_COUNT * LSDJ_CHAIN_LENGTH] = b"\xff" * (
         LSDJ_CHAIN_COUNT * LSDJ_CHAIN_LENGTH
     )
+    for i in range(_INSTRUMENT_PARAMS_OFF, _INSTRUMENT_PARAMS_OFF + LSDJ_INSTRUMENT_COUNT * 16, 16):
+        buf[i : i + 16] = _DEFAULT_INSTRUMENT_RECORD
     buf[_RB2_OFF : _RB2_OFF + 2] = b"rb"
     for i in range(_SYNTH_PARAMS_OFF, _SYNTH_PARAMS_OFF + LSDJ_SYNTH_COUNT * 16, 16):
         buf[i + 5] = 0x10
@@ -230,7 +230,7 @@ def make_empty_song_bytes(format_version: int = DEFAULT_LSDJ_FORMAT_VERSION) -> 
     buf[0x3FC0:0x3FC4] = b"\x00\x20\x00\x01"
     buf[0x3FC6:0x3FCA] = b"\xff\xff\xff\xff"
     for i in range(_WAVES_OFF, _WAVES_OFF + LSDJ_WAVE_COUNT * 16, 16):
-        buf[i : i + 16] = _DEFAULT_WAVE_EMPTY
+        buf[i : i + 16] = LSDJ_DEFAULT_WAVE
     buf[_PHRASE_INSTRUMENTS_OFF : _PHRASE_INSTRUMENTS_OFF + LSDJ_PHRASE_COUNT * LSDJ_PHRASE_LENGTH] = b"\xff" * (
         LSDJ_PHRASE_COUNT * LSDJ_PHRASE_LENGTH
     )
@@ -572,7 +572,7 @@ def serialize_project_memory(proj: LSDJProjectData) -> bytes:
                     semi = parsed[1] * 12 + parsed[0]
                     if not (LSDJ_MIN_SEMITONE <= semi <= LSDJ_MAX_SEMITONE):
                         raise FormatError(
-                            f"LSDJ note {cell.note!r} out of range C-3..B-15 in phrase {p_idx:02X} step {step:X}."
+                            f"LSDJ note {cell.note!r} out of range C-3..D-24 in phrase {p_idx:02X} step {step:X}."
                         )
                     buf[_PHRASE_NOTES_OFF + idx] = semi - LSDJ_MIN_SEMITONE + 1
                 else:
@@ -613,6 +613,8 @@ def serialize_project_memory(proj: LSDJProjectData) -> bytes:
         was_alloc = p_idx < len(proj.phrase_allocated) and proj.phrase_allocated[p_idx]
         if was_alloc or has_data or p_idx in used_phrases:
             phrase_alloc[p_idx >> 3] |= 1 << (p_idx & 7)
+    # Preserve phrase 0xFF sentinel bit (0x3EA1 bit 7) used in v2/v3 songs
+    phrase_alloc[31] |= buf[_PHRASE_ALLOC_OFF + 31] & 0x80
     buf[_PHRASE_ALLOC_OFF : _PHRASE_ALLOC_OFF + 32] = phrase_alloc
 
     # Instruments (64)
@@ -906,11 +908,36 @@ def serialize_sav_bytes(
     return bytes(out)
 
 
+def _validate_sav_header_and_bat(data: bytes) -> tuple[int | None, set[int], bytes]:
+    """Validate 128 KiB ``.sav`` header magic, active project index, and BAT owner values."""
+    active_raw = data[_SAV_ACTIVE_PROJECT_OFF]
+    active_slot: int | None = None if active_raw == _SAV_NO_ACTIVE_PROJECT else active_raw
+    if active_slot is not None and not (0 <= active_slot < LSDJ_SAV_MAX_PROJECTS):
+        raise FormatError(f"Invalid active project slot 0x{active_raw:02X} in LSDJ .sav header.")
+    bat = data[_SAV_BLOCK_ALLOC_OFF : _SAV_BLOCK_ALLOC_OFF + LSDJ_SAV_BLOCK_COUNT]
+    occupied: set[int] = set()
+    for b_idx, owner in enumerate(bat):
+        if owner == _SAV_FREE_BLOCK:
+            continue
+        if owner >= LSDJ_SAV_MAX_PROJECTS:
+            raise FormatError(
+                f"LSDJ .sav block allocation table entry {b_idx + 1} has invalid project owner 0x{owner:02X}."
+            )
+        occupied.add(owner)
+    return active_slot, occupied, bat
+
+
 def is_valid_sav(data: bytes) -> bool:
     """Return ``True`` if ``data`` is a structurally valid 128 KiB LSDJ ``.sav`` bank."""
     if len(data) != LSDJ_SAV_SIZE:
         return False
-    return data[_SAV_MAGIC_OFF : _SAV_MAGIC_OFF + 2] == b"jk" and _has_rb_marker(data[:LSDJ_SONG_SIZE])
+    if data[_SAV_MAGIC_OFF : _SAV_MAGIC_OFF + 2] != b"jk" or not _has_rb_marker(data[:LSDJ_SONG_SIZE]):
+        return False
+    active_raw = data[_SAV_ACTIVE_PROJECT_OFF]
+    if active_raw != _SAV_NO_ACTIVE_PROJECT and active_raw >= LSDJ_SAV_MAX_PROJECTS:
+        return False
+    bat = data[_SAV_BLOCK_ALLOC_OFF : _SAV_BLOCK_ALLOC_OFF + LSDJ_SAV_BLOCK_COUNT]
+    return all(owner == _SAV_FREE_BLOCK or owner < LSDJ_SAV_MAX_PROJECTS for owner in bat)
 
 
 def is_valid_lsdsng(data: bytes) -> bool:
@@ -937,14 +964,35 @@ def is_valid_lsdj(data: bytes) -> bool:
 
 
 def is_damaged_lsdj(data: bytes) -> bool:
-    """Return ``True`` if ``data`` matches a valid LSDJ file or exhibits a damaged ``.sav`` signature."""
+    """Return ``True`` if ``data`` matches a valid LSDJ file or exhibits a strong damaged ``.sav`` signature."""
     if is_valid_lsdsng(data):
         return True
-    if len(data) >= _SAV_MAGIC_OFF + 2 and data[_SAV_MAGIC_OFF : _SAV_MAGIC_OFF + 2] == b"jk":
+    if (
+        len(data) >= _SAV_MAGIC_OFF + 2
+        and data[_SAV_MAGIC_OFF : _SAV_MAGIC_OFF + 2] == b"jk"
+        and _has_rb_marker(data[:LSDJ_SONG_SIZE])
+    ):
         return True
-    if len(data) == LSDJ_SAV_SIZE and _has_rb_marker(data[:LSDJ_SONG_SIZE]):
+    if len(data) == LSDJ_SAV_SIZE and _rb_marker_count(data[:LSDJ_SONG_SIZE]) >= 2:
         return True
     return False
+
+
+def _probe_sav_lightweight(data: bytes) -> tuple[int | None, int, int, str]:
+    """Lightweight header/BAT/block-chain probe for 128 KiB ``.sav`` files (avoids full 32-song parse)."""
+    active_slot, occupied_slots, bat = _validate_sav_header_and_bat(data)
+    used_blocks = 0
+    for slot in sorted(occupied_slots):
+        # Verify block chain acyclicity, bounds, ownership, and uncompressed size without parsing song structs.
+        song_mem, chain = decompress_sav_project(data, slot, bat)
+        if not _has_rb_marker(song_mem):
+            raise FormatError(f"LSDJ .sav project slot {slot} failed 'rb' initialization marker check.")
+        used_blocks += len(chain)
+    work_name = ""
+    if active_slot is not None and active_slot in occupied_slots:
+        n_off = _SAV_NAMES_OFF + active_slot * LSDJ_LSDSNG_NAME_LENGTH
+        work_name = _decode_name_bytes(data[n_off : n_off + LSDJ_LSDSNG_NAME_LENGTH])
+    return active_slot, len(occupied_slots), used_blocks, work_name
 
 
 def probe_lsdj(path: str, data: bytes) -> ProbeResult:
@@ -988,7 +1036,7 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
                 metadata={"container": "sav"},
             )
         try:
-            working, archived, active_slot, _ = parse_sav_bytes(data)
+            active_slot, project_count, used_blocks, work_name = _probe_sav_lightweight(data)
         except (FormatError, TruncatedDataError) as exc:
             return ProbeResult(
                 path=path,
@@ -999,7 +1047,6 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
                 errors=(str(exc),),
                 metadata={"container": "sav"},
             )
-        used_blocks = sum(len(p.blocks) for p in archived)
         return ProbeResult(
             path=path,
             detected_format="lsdj",
@@ -1009,23 +1056,35 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
             errors=(),
             metadata={
                 "container": "sav",
-                "title": working.name,
+                "title": work_name,
                 "system": "Game Boy DMG",
                 "channels": 4,
-                "format_version": working.format_version,
-                "tempo": working.tempo,
+                "format_version": data[_FORMAT_VERSION_OFF],
+                "tempo": _decode_tempo_byte(data[_TEMPO_OFF]),
                 "active_project": active_slot,
-                "project_count": len(archived),
-                "subsongs": 1 + len(archived),
+                "project_count": project_count,
+                "subsongs": 1 + project_count,
                 "used_blocks": used_blocks,
                 "free_blocks": LSDJ_SAV_BLOCK_COUNT - used_blocks,
                 "total_blocks": LSDJ_SAV_BLOCK_COUNT,
             },
         )
 
-    # .lsdsng candidate
+    # .lsdsng candidate: lightweight decompress + metadata-only inspect (no full song parse)
     try:
-        proj = parse_lsdsng_bytes(data)
+        if len(data) < LSDJ_LSDSNG_HEADER_SIZE + LSDJ_BLOCK_SIZE:
+            raise TruncatedDataError(
+                f"LSDJ .lsdsng file too short ({len(data)} bytes; minimum {LSDJ_LSDSNG_HEADER_SIZE + LSDJ_BLOCK_SIZE})."
+            )
+        raw_name = data[:LSDJ_LSDSNG_NAME_LENGTH]
+        if not _is_valid_project_name_bytes(raw_name):
+            raise FormatError("Invalid ASCII project name in LSDJ .lsdsng header.")
+        name = _decode_name_bytes(raw_name)
+        proj_ver = data[LSDJ_LSDSNG_NAME_LENGTH]
+        blocks_payload = data[LSDJ_LSDSNG_HEADER_SIZE:]
+        song_mem = decompress_lsdsng_blocks(blocks_payload)
+        if not _has_rb_marker(song_mem):
+            raise FormatError("LSDJ song memory failed 'rb' initialization marker check.")
     except (FormatError, TruncatedDataError) as exc:
         return ProbeResult(
             path=path,
@@ -1037,6 +1096,7 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
             metadata={"container": "lsdsng"},
         )
 
+    n_blocks = len(blocks_payload) // LSDJ_BLOCK_SIZE
     return ProbeResult(
         path=path,
         detected_format="lsdj",
@@ -1046,14 +1106,14 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
         errors=(),
         metadata={
             "container": "lsdsng",
-            "title": proj.name,
+            "title": name,
             "system": "Game Boy DMG",
             "channels": 4,
-            "project_name": proj.name,
-            "project_version": proj.project_version,
-            "format_version": proj.format_version,
-            "tempo": proj.tempo,
-            "block_count": len(proj.blocks),
+            "project_name": name,
+            "project_version": proj_ver,
+            "format_version": song_mem[_FORMAT_VERSION_OFF],
+            "tempo": _decode_tempo_byte(song_mem[_TEMPO_OFF]),
+            "block_count": n_blocks,
             "subsongs": 1,
         },
     )
