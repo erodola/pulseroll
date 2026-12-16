@@ -76,6 +76,16 @@ from pulseroll import (
     HVLSong,
     IBKBank,
     InstrumentProbeResult,
+    LSDJBankInfo,
+    LSDJChain,
+    LSDJChainStep,
+    LSDJInstrument,
+    LSDJProjectSlot,
+    LSDJSong,
+    LSDJSynth,
+    LSDJTable,
+    LSDJTableStep,
+    LSDJWave,
     LegatoMode,
     LoopInfo,
     LoopRules,
@@ -366,6 +376,22 @@ def check_core_types() -> None:
 def main() -> None:
     check_package()
     check_core_types()
+    lsdj = LSDJSong(name="TYPECHK", tempo=128)
+    lsdj.set_song_chain(0, 0, 0)
+    lsdj.set_chain_step(0, 0, 0)
+    lsdj.set_cell(0, 0, 0, note="C-4", instrument=0)
+    lsdj_bank_info: LSDJBankInfo = lsdj.bank_info()
+    lsdj_bytes: bytes = lsdj.to_bytes()
+    assert lsdj_bank_info.total_blocks == 191 and len(lsdj_bytes) > 512
+    assert isinstance(lsdj.instruments[0], LSDJInstrument)
+    assert isinstance(lsdj.synths[0], LSDJSynth)
+    assert isinstance(lsdj.wavetables[0], LSDJWave)
+    assert isinstance(lsdj.tables[0], LSDJTable)
+    assert isinstance(lsdj.tables[0].steps[0], LSDJTableStep)
+    assert isinstance(lsdj.chains[0], LSDJChain)
+    assert isinstance(lsdj.chains[0].steps[0], LSDJChainStep)
+    assert isinstance(lsdj_bank_info.projects[0], LSDJProjectSlot)
+
     fur_ver = FurnaceSong(n_rows=4, compressed=False)
     b_info: bytes = fur_ver.to_bytes(format_version=232)
     b_inf2: bytes = fur_ver.to_bytes(format_version=245)

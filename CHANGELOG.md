@@ -4,6 +4,22 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
+Game Boy flagship format release adding full native Little Sound DJ (LSDJ) `.lsdsng` and 128 KiB `.sav` flashcart bank support (`#117`), alongside `v1.3.1` and `v1.3.3` follow-up polish (`#157`, `#175`).
+
+### Added
+- **Little Sound DJ (`.lsdsng` & `.sav`) format support (`#117`)**:
+  - Added `LSDJSong` supporting both single compressed `.lsdsng` project files and full 128 KiB `.sav` Game Boy SRAM flashcart banks (working memory as `subsongs[0]` plus up to 32 archived compressed projects as `subsongs[1:]`) with automatic detection, two-stage probing, and lossless round-trip serialization across format versions `v0`–`v22+`.
+  - Implemented pure-Python LSDJ 512-byte RLE / special-action block compression & decompression (`0xC0`, `0xE0`, `0xF0` default wave, `0xF1` default instrument, block switching, `0xFF` EOF) hardened against truncated tokens, output overflows, out-of-range jumps, cross-slot ownership violations, and cyclic `.sav` block chains.
+  - Preserved LSDJ's native Song (256 × 4) → Chain (`LSDJChain`, 128 × 16 phrase+transpose) → Phrase (255 × 16 shared pool) hierarchy alongside projected `OrderMatrix` access, 64 format-native `LSDJInstrument` definitions (Pulse, Wave, Kit, Noise across v3–v22+ bit layouts), 16 `LSDJSynth` wave-channel softsynths, 256 lazy 4-bit `LSDJWave` wavetables, 32 16-step `LSDJTable` macro tables, and 32 16-step grooves.
+  - Added Game Boy DMG timing & playback simulation (`bpm * 0.4` Hz across `40..295` BPM, `Txx` tempo, per-channel `Gxx` grooves, `H0y` next-phrase hop, `Hxy` phrase loop, `HFF` halt, `Dxx` delay, `Kxx` kill, `Lxx` legato/slide, and `Pxx` pitch bend) integrated with `get_loop_info()`, `iter_note_events()`, `to_midi()`, `to_dict()`/`to_json()`, `diff()`, and all 6 CLI subcommands.
+  - Added `.sav` flashcart bank diagnostics & project management (`bank_info()` returning `LSDJBankInfo`/`LSDJProjectSlot` with 191-block used/free counts, `get_project()`, `get_subsong_as_lsdsng()`, `import_project()`, `remove_project()`, `to_lsdsng_bytes()`, `to_sav_bytes()`) plus standalone portable patch export/import (`export_instrument()`/`import_instrument()`, `export_table()`/`import_table()`, `export_wavetable()`/`import_wavetable()`).
+
+### Fixed
+- **v1.3.1 follow-up polish (`#157`)**: Deduplicated shared-matrix `pulseroll timing --discover` hidden subsongs per subsong on AHX/HVL; replaced unpicklable local closures in `DMFWavetable` with a picklable `_DMFWaveDecoder` dataclass and added `__getstate__`/`__setstate__` on `BTMADPCMSample` so all bundled fixtures pickle cleanly; added Atari Lynx and Y8950/Y8950-Drums MIDI volume ceilings on `FurnaceSong` and rightmost-wins pitch-bend extraction across `FTMSong`, `FurnaceSong`, `DMFSong`, and `BambooTrackerSong` (plus clarified continuation-row behavior in `song_to_midi()`); handled `BrokenPipeError` cleanly on `pulseroll --help`/`--version`; enabled single-pass export on single-chip `VT2Song`; and documented `pulseroll tracks --second-chip` in `docs/usage.md`.
+- **v1.3.3 follow-up polish (`#175`)**: Repaired `< 4`-byte `ADIR` payloads in Furnace `INFO` serialization; allowed editing legacy DMF v17 Game Boy `vol_macro.values` without false `FormatError` while rejecting v17 `vol_macro` + v24+ feature conflicts; guarded Furnace `_can_init_two_slot_from()` against odd-step slot-parity inversion and aligned 3+ slot `0Fxx` writes to slot `0` (matching Furnace 0.6.8.3); and bumped edited legacy Furnace `< 119` songs to the minimum compatible milestone version (checking `< 51` pattern names and `< 96` `virtual_tempo` across all subsongs).
+
 ## [1.3.3] - 2026-12-16
 
 Ground-truth follow-up fixes for `v1.3.2`: 100% bit-exact Furnace `.fur`/`.ftm` WAV parity, live oracle suite fixes, remaining `steady_state_loops=True` timing edge cases, and Furnace `INFO` / DMF v17 writer hardening (`#169`–`#173`).

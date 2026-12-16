@@ -338,7 +338,7 @@ class FTMSong(Song):
         return sample.index if isinstance(sample, FTMDPCMSample) else list_idx
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
-        for fx in ev.effects:
+        for fx in reversed(ev.effects):
             if fx.code.upper() == "P" and fx.param is not None and 0 <= fx.param <= 0xFF:
                 return self._fine_pitch_param_to_bend(fx.param)
         return None

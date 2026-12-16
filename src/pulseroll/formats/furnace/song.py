@@ -201,13 +201,16 @@ class FurnaceSong(Song):
                     ceiling = 31
                 elif cid == 0x81:
                     ceiling = 64
-                elif cid in (0x8F, 0x90, 0x91, 0x9C, 0xA2, 0xA3, 0xA4, 0xAC, 0xB2, 0xB3):
+                elif cid in (0x8F, 0x90, 0x91, 0x9C, 0xA2, 0xA3, 0xA4, 0xAC):
                     ceiling = 63
+                elif cid in (0xB2, 0xB3):
+                    n_fm = 9 if cid == 0xB2 else 11
+                    ceiling = 63 if local_ch < n_fm else 255
                 elif cid in (0xAE, 0xAF):
                     n_fm = 18 if cid == 0xAE else 20
                     ceiling = 63 if local_ch < n_fm else 127
                 elif cid in (
-                    0x01, 0x82, 0x83, 0x87, 0x92, 0x98, 0x9B, 0xA0, 0xB0,
+                    0x01, 0x82, 0x83, 0x87, 0x92, 0x98, 0x9B, 0xA0, 0xA8, 0xB0,
                     0xBD, 0xBE, 0xC1, 0xCC, 0xCE, 0xCF, 0xD0, 0xD1, 0xD6,
                     0xDD, 0xDF, 0xE1,
                 ):
@@ -243,7 +246,7 @@ class FurnaceSong(Song):
         return super()._normalize_midi_volume(0, channel, volume, eff_scale)
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
-        for fx in ev.effects:
+        for fx in reversed(ev.effects):
             if fx.code.upper() == "E5" and fx.param is not None and 0 <= fx.param <= 0xFF:
                 return self._fine_pitch_param_to_bend(fx.param)
         return None
@@ -382,8 +385,9 @@ class FurnaceSong(Song):
                     elif code == "FF":
                         halt = True
                 if v09 is not None and v0f is not None:
-                    # Paired 09xx+0Fyy sets both slots unconditionally regardless of initial 1-slot vs 2-slot state.
-                    return True
+                    # Paired 09xx+0Fyy merges 1-slot and 2-slot states only when landing on an even step index,
+                    # because 1-slot does not advance groove_step before expansion while 2-slot advances every row.
+                    return ((steps - 1) % 2) == 0
                 if v09 is not None:
                     if v09 != init_speed:
                         return False
@@ -392,7 +396,7 @@ class FurnaceSong(Song):
                     if v0f != init_speed:
                         return False
                     if sim_seen_09:
-                        return True
+                        return ((steps - 1) % 2) == 0
                 if halt:
                     return True
                 if jump_target is not None:

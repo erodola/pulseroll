@@ -409,7 +409,10 @@ class _Serializer:
             and self.include_note_events
             and self.max_seconds is None
             and song._auxiliary_song() is None
-            and type(song).iter_note_events is _Song.iter_note_events
+            and (
+                type(song).iter_note_events is _Song.iter_note_events
+                or type(song)._combine_loop_outcome is _Song._combine_loop_outcome
+            )
         ):
             # Single-pass simulation capturing both LoopInfo and NoteEvents together.
             tracker = _LoopTracker(max_loops=self.max_loops)
@@ -426,6 +429,7 @@ class _Serializer:
                 )
             ]
             outcome = tracker.outcome if tracker.outcome is not None else _EMPTY_OUTCOME
+            outcome = song._combine_loop_outcome(idx, outcome, start_order=None, max_steps=self.max_steps)
             out["timing"] = _serialize_loop_info(_outcome_to_loop_info(idx, outcome))
             out["note_events"] = events_list
         else:

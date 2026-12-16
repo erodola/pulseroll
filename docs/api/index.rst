@@ -15,6 +15,7 @@ Public symbols exported by :mod:`pulseroll`.
    bambootracker
    rad
    a2m
+   lsdj
 
 Loading & Probing
 -----------------

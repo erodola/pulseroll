@@ -298,8 +298,9 @@ pulseroll timing track.fur --discover --json
 # List instruments, wavetables, and samples with usage summary
 pulseroll instruments track.fur --scope reachable --json
 
-# Render pattern/track rows as readable ASCII (full or filtered by order/channel)
+# Render pattern/track rows as readable ASCII (full, filtered, or VT2 TurboSound Chip 2)
 pulseroll tracks track.fur --order 0 --channel 0
+pulseroll tracks dual.vt2 --second-chip
 
 # Structural diff between two modules (exit 0 identical, 1 different, 2 error)
 pulseroll diff original.fur edited.fur --json

@@ -46,6 +46,7 @@ from pulseroll import (
     GoatTableEntry,
     GoatTrackerSong,
     HVLSong,
+    LSDJSong,
     PListEntry,
     PulserollError,
     RADInstrument,
@@ -148,6 +149,11 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     a2m.instruments = [A2MInstrument(name="Lead")]
     a2m.set_note(0, 0, 0, "C-4", instrument=0, effect="F06")
 
+    lsdj_sng = LSDJSong(name="FUZZLSDJ", tempo=128)
+    lsdj_sng.set_song_chain(0, 0, 0)
+    lsdj_sng.set_chain_step(0, 0, 0)
+    lsdj_sng.set_cell(0, 0, 0, note="C-4", instrument=0, effects=["T80"])
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -161,6 +167,7 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("bambootracker", btm.to_bytes()),
         ("rad", rad.to_bytes()),
         ("a2m", a2m.to_bytes()),
+        ("lsdj_lsdsng", lsdj_sng.to_bytes()),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -191,6 +198,8 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "a2m_v3_lzss_legacy.a2m",
         "a2m_v7_lzss_18ch.a2m",
         "a2m_v14_opl3_macros.a2m",
+        "lsdj_v22_demo.lsdsng",
+        "lsdj_bank_multi.sav",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():

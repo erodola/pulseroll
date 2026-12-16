@@ -1853,6 +1853,12 @@ def _info_version_incompatibilities(
     """Return human-readable reasons why ``song`` cannot be represented losslessly at INFO ``target_ver``."""
     reasons: list[str] = []
     sub0 = subsongs[0]
+    if target_ver < 51 and any(
+        tr.name
+        for sub in subsongs
+        for _, _, tr in sub.iter_unique_tracks()
+    ):
+        reasons.append("pattern names require format_version >= 51")
     if target_ver < 59 and _f32(master_volume) != _f32(2.0):
         reasons.append(f"master_volume={master_volume} != 2.0 requires format_version >= 59")
     if target_ver < 95:
@@ -1860,10 +1866,8 @@ def _info_version_incompatibilities(
             reasons.append(f"multiple subsongs ({len(subsongs)}) require format_version >= 95")
         if sub0.name or sub0.comment:
             reasons.append("subsong name/comment requires format_version >= 95")
-    if target_ver < 96 and (sub0.virtual_tempo_num != 150 or sub0.virtual_tempo_den != 150):
-        reasons.append(
-            f"virtual_tempo=({sub0.virtual_tempo_num}, {sub0.virtual_tempo_den}) requires format_version >= 96"
-        )
+    if target_ver < 96 and any(s.virtual_tempo_num != 150 or s.virtual_tempo_den != 150 for s in subsongs):
+        reasons.append("non-default virtual_tempo requires format_version >= 96")
     if target_ver < 103 and any(
         (song.system, song.category, song.title_jp, song.author_jp, song.system_jp, song.category_jp)
     ):
@@ -2238,10 +2242,10 @@ def _serialize_furnace_info(
         w.write_bytes(f_payload)
 
     if out_version >= 156:
-        # Official Furnace 0.6.8.3 unconditionally seeks to assetDirPtr[0..2] and requires valid ADIR blocks.
+        # Official Furnace 0.6.8.3 unconditionally seeks to assetDirPtr[0..2] and requires valid >=4-byte ADIR blocks.
         for idx, pos in enumerate(adir_ptr_pos):
             rb = song.asset_dirs_raw[idx] if idx < len(song.asset_dirs_raw) else None
-            if rb is not None and rb.tag == b"ADIR" and rb.can_passthrough and rb.payload is not None:
+            if rb is not None and rb.tag == b"ADIR" and rb.can_passthrough and rb.payload is not None and len(rb.payload) >= 4:
                 adir_payload = rb.payload
             else:
                 adir_payload = b"\x00\x00\x00\x00"  # empty ADIR (0 directories)
@@ -2628,21 +2632,30 @@ def serialize_furnace(song: FurnaceSong, *, format_version: int | None = None) -
 
     # Preserve loaded INFO format_version (37..238) whenever all current song features fit losslessly,
     # because Furnace 0.6.8.3 gates legacy playback/synthesis behaviors on header.format_version.
+    # If an edit adds a newer feature to a legacy song, bump to the minimum compatible milestone version
+    # (e.g., <119 + system edit -> v103, keeping legacyFlags=<u32> intact instead of jumping past v119).
     # Fresh songs (default 232) and songs downgraded from INF2 (>= 241) use STABLE_FUR_VERSION (232).
     out_info_ver = STABLE_FUR_VERSION
     if 37 <= song.format_version <= 238:
-        incompat = _info_version_incompatibilities(
-            song,
-            subsongs,
-            chips,
-            target_ver=song.format_version,
-            master_volume=master_volume,
-            compat1=compat1,
-            ext_compat=ext_compat,
-            more_compat=more_compat,
-        )
-        if not incompat:
-            out_info_ver = song.format_version
+        candidates = [song.format_version] + [
+            v
+            for v in (51, 59, 70, 95, 96, 103, 115, 119, 127, 135, 136, 138, 139, 156, STABLE_FUR_VERSION)
+            if v > song.format_version
+        ]
+        for cand in candidates:
+            incompat = _info_version_incompatibilities(
+                song,
+                subsongs,
+                chips,
+                target_ver=cand,
+                master_volume=master_volume,
+                compat1=compat1,
+                ext_compat=ext_compat,
+                more_compat=more_compat,
+            )
+            if not incompat:
+                out_info_ver = cand
+                break
 
     return _serialize_furnace_info(
         song,
