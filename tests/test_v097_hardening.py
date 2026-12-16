@@ -319,7 +319,7 @@ def test_v097_furnace_pointer_amplification_capped() -> None:
     # Craft an INF2 module with 5000 duplicate INS2 pointers pointing to one valid INS2 block
     base_song = FurnaceSong()
     base_song.compressed = False
-    raw = bytearray(base_song.to_bytes())
+    raw = bytearray(base_song.to_bytes(format_version=245))
     # Locate end of INF2 element list (byte 0 just before first SNG2 block)
     sng2_off = raw.index(b"SNG2")
     # Build an INF2 with element 0x04 having 5000 repeated pointers to a minimal INS2 block
@@ -358,7 +358,7 @@ def test_v097_furnace_compressed_large_info_ptr_probe_load_parity() -> None:
     song.compressed = False
     for ch in range(song.n_channels):
         song.subsong.tracks[ch].clear()
-    raw = song.to_bytes()
+    raw = song.to_bytes(format_version=245)
     # Insert 70 KiB padding between 32-byte header and INF2, shifting SNG2/FLAG pointers by 70 KiB
     pad = 70_000
     sng2_off = raw.index(b"SNG2")

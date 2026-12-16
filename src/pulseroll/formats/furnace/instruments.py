@@ -236,7 +236,7 @@ class FurnaceInstrument:
 
     name: str = ""
     type: int = 0
-    format_version: int = 245
+    format_version: int = 232
     fm: FMFeature | None = None
     macros: list[FurnaceMacro] = field(default_factory=list)
     op_macros: dict[int, list[FurnaceMacro]] = field(default_factory=dict)

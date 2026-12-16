@@ -311,8 +311,9 @@ def test_vt2_omitted_playorder_pattern_allocated_64_rows() -> None:
     for ch in range(3):
         tr2 = song.get_track(ch, 2)
         assert tr2 is not None and tr2.n_rows == 64
-    # Duration: (4 + 64) rows * 3 ticks / 50 Hz = 4.08 s
-    assert song.get_duration() == pytest.approx((4 + 64) * 3 / 50.0)
+    # Omitted IntFreq= defaults to Pentagon 128K 48.828 Hz (48_828 mHz): (4 + 64) rows * 3 ticks / 48.828 Hz
+    assert song.int_freq == 48_828
+    assert song.get_duration() == pytest.approx((4 + 64) * 3 / 48.828)
     reloaded = load_song_from_bytes(song.to_bytes())
     assert isinstance(reloaded, VT2Song)
     assert reloaded.get_duration() == pytest.approx(song.get_duration())

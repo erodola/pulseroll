@@ -4,6 +4,22 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-16
+
+External ground-truth compatibility, round-trip audio parity, timing accuracy, concurrency, and oracle-testing release (`#158`–`#167`).
+
+### Fixed
+- **Furnace (`.fur`) stable `v232` `INFO` serializer (`#158`)**: `FurnaceSong.to_bytes()` / `save()` now defaults to stable Furnace 0.6.8.3 `INFO` (`format_version=232`, `INFO` + `SONG` + `FLAG` + 3 valid `ADIR` blocks + `INS2` + `WAVE` + `SMP2` + `PATN`), preserves `< 127` versions with `PATR` when legacy `INST` blocks are present, fixes `chanShow` bit polarity, preserves full historical compatibility-flag defaults in `CFLG` <-> `INFO`, and automatically upgrades to `INF2` (`v245`/`v246`/`v248`) only when `INF2`-only features are present (or when `FurnaceSong.to_bytes(format_version=...)` explicitly requests `>= 241`).
+- **FamiTracker / 0CC / Dn-FamiTracker (`.ftm`/`.0cc`/`.dnm`) codec parity (`#159`, `#160`, `#161`)**: Corrected effect wire IDs `33..44` (`L=33`, `O=34`, `T=35`, N163 `Z=36`, FDS `E=37`/`Z=38`, S5B `W=39`, VRC7 `H=40`/`I=41`, `==42`, `K=43`, `N=44`) with vanilla 0.5.0b (`0x0450`) remapping and chip-aware decode/encode preserving colliding IDs via `#XX`; preserved upper octave bits of NES 2A03 Noise notes across all 96 linear `(note_val, octave_val)` values using bank-qualified `"<P>-#<bank>"` notation (`0-#..F-#` and `0-#1..F-#5`); omitted empty `DPCM SAMPLES` blocks when `song.samples` is empty; preserved `dpcm_keymap` entries with `smp == 0` and non-default `pitch`/`delta`; and preserved vanilla 0.5.0b (`variant="ftm"`, `PARAMS` v8 + `HEADER` v4) across round-trips without mutating to `0cc`.
+- **Furnace `FFxx` halt duration (`#162`)**: Changed Furnace `FFxx` halt event from `arg=1` (0 ticks) to `arg=0` so the halting row plays its full row duration before stopping at the end of the row (matching Furnace 0.6.8.3; FamiTracker `C00` remains `arg=1`).
+- **Timing steady-state canonicalization (`#163`)**: Canonicalized constant speed tuples `(s, s)` to `(s,)` and groove phase to `0` when slot parity cannot be observed (`TimingSetup.slot_parity_sensitive`), eliminating phantom intros and spurious 2× loop doubling on odd-length constant-speed songs while preserving exact phase parity for asymmetric swing and unpaired `09xx`/`0Fxx` mutations; clarified `Song.get_duration()` vs `get_loop_info()` docstring semantics.
+- **AdLib Tracker II (`.a2m`) trailing `0x80` order-table wrap (`#164`)**: Restored AdLib Tracker II / AdPlug order-table wrap semantics so reaching the end of the order table (or jumping into trailing `0x80` slots) wraps cleanly to order `0` with `loops=True`, `termination_reason="order_wrap"`, and accurate `max_loops > 1` rollout.
+- **BambooTracker, Vortex Tracker II, and DefleMask replayer parity (`#165`)**: Fixed BambooTracker `0F 00` (`speed=1`, groove disabled), ignored out-of-range `0Bxx` and `0Dxx`, and matched sequential same-row `0B`/`0C`/`0D` override order; corrected Vortex Tracker II omitted `IntFreq=` default (`DEFAULT_VT2_INT_FREQ`) to Pentagon 128K `48_828` mHz (`48.828 Hz`); and preserved legacy DefleMask `< v18` Game Boy software volume macros (`vol_macro`) across load and v17 save round-trips.
+- **Thread-safe startup registration (`#166`)**: Guarded `_ensure_builtins_registered()` in `pulseroll.probe` and `pulseroll.instruments` with re-entrant locks (`threading.RLock`) and post-registration visibility so concurrent first-call `load_song()` / `probe_file()` calls never race.
+
+### Added
+- **External ground-truth oracle test tier (`#167`)**: Added `tests/test_oracle.py` (`@pytest.mark.oracle`) verifying Furnace CLI bit-exact PCM WAV SHA-256 and timing parity (`.fur`, `.ftm`/`.0cc`/`.dnm`, `.dmf`), expanded `hvl2wav` oracle checks in `tests/test_golden_fixtures.py` to assert bit-exact PCM WAV SHA-256 parity, and added independent `mido` SMF Type 1 validity and duration checks across all 10 formats.
+
 ## [1.3.1] - 2026-12-15
 
 Audit fixes and performance improvements for `v1.3.0` SMF MIDI export, structured dict/JSON export, inspection CLI, and docs/packaging hygiene (`#152`, `#153`, `#154`, `#155`).

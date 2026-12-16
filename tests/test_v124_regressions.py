@@ -163,12 +163,12 @@ def test_v124_furnace_two_slot_state_key_no_phantom_intro() -> None:
 
 def test_v124_vt2_turbosound_start_order_max_seconds_hidden_notes_and_48828mhz() -> None:
     # 4.1: Differing subsong.start_order must bypass identical-timing fast path
-    c1 = VT2Song(n_rows=4, speed=3)  # 0.24s per order
+    c1 = VT2Song(n_rows=4, speed=3, int_freq=50_000)  # 0.24s per order
     c1.orders.append_order([1, 1, 1])
     c1.orders.append_order([2, 2, 2])
     for o in range(3):
         c1.set_note(o, 0, 0, "C-4")
-    c2 = VT2Song(n_rows=4, speed=3)
+    c2 = VT2Song(n_rows=4, speed=3, int_freq=50_000)
     c2.orders.append_order([1, 1, 1])
     c2.orders.append_order([2, 2, 2])
     c2.subsong.start_order = 2
@@ -183,9 +183,9 @@ def test_v124_vt2_turbosound_start_order_max_seconds_hidden_notes_and_48828mhz()
     assert max(e.end_seconds for e in evs_so if e.channel >= 3) == pytest.approx(0.72)
 
     # 4.2: Large non-binding max_seconds=10.0 on coprime 0.20s dual-chip song must NOT emit end_reason="max_seconds"
-    ca = VT2Song(n_rows=2, speed=3)  # 6 ticks = 0.12s
+    ca = VT2Song(n_rows=2, speed=3, int_freq=50_000)  # 6 ticks = 0.12s
     ca.set_note(0, 0, 0, "C-4")
-    cb = VT2Song(n_rows=2, speed=5)  # 10 ticks = 0.20s
+    cb = VT2Song(n_rows=2, speed=5, int_freq=50_000)  # 10 ticks = 0.20s
     cb.set_note(0, 0, 0, "G-4")
     ca.second_chip = cb
     evs_big_cap = list(ca.iter_note_events(max_loops=1, max_seconds=10.0))

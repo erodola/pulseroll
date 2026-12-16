@@ -52,18 +52,32 @@ FTM_EFFECT_ID_TO_CODE: dict[int, str] = {
     30: "H",  # Sunsoft 5B envelope type
     31: "I",  # Sunsoft 5B envelope period high
     32: "J",  # Sunsoft 5B envelope period low
-    33: "W",  # Sunsoft 5B noise pitch
-    34: "H",  # VRC7 custom register port
-    35: "I",  # VRC7 custom register write
-    36: "L",  # delayed note release (0CC/Dn)
-    37: "O",  # groove selection (0CC/Dn)
-    38: "T",  # delayed transpose (0CC/Dn)
-    39: "Z",  # N163 wave buffer offset
-    40: "E",  # FDS volume envelope
-    41: "Z",  # FDS modulation bias
+    33: "L",  # delayed note release (0CC/Dn)
+    34: "O",  # groove selection (0CC/Dn)
+    35: "T",  # delayed transpose (0CC/Dn)
+    36: "Z",  # N163 wave buffer offset
+    37: "E",  # FDS volume envelope
+    38: "Z",  # FDS modulation bias
+    39: "W",  # Sunsoft 5B noise pitch
+    40: "H",  # VRC7 custom register port
+    41: "I",  # VRC7 custom register write
     42: "=",  # phase reset (Dn)
     43: "K",  # harmonic (Dn)
     44: "N",  # target volume slide (Dn)
+}
+
+# Mapping from vanilla FamiTracker 0.5.0 beta wire IDs (file_version >= 0x0450, non-Dn)
+# to canonical 0x0440 / 0CC-FamiTracker / Dn-FamiTracker wire IDs.
+_FTM_050B_TO_CANON_ID: dict[int, int] = {
+    33: 39,  # EF_SUNSOFT_NOISE
+    34: 40,  # EF_VRC7_PORT
+    35: 41,  # EF_VRC7_WRITE
+    36: 33,  # EF_NOTE_RELEASE
+    37: 34,  # EF_GROOVE
+    38: 35,  # EF_TRANSPOSE
+    39: 36,  # EF_N163_WAVE_BUFFER
+    40: 37,  # EF_FDS_VOLUME
+    41: 38,  # EF_FDS_MOD_BIAS
 }
 
 # Canonical 1-char effect code -> default (2A03) binary pattern effect ID.
@@ -94,9 +108,9 @@ FTM_EFFECT_CODE_TO_ID: dict[str, int] = {
     "M": 25,
     "J": 28,
     "W": 29,
-    "L": 36,
-    "O": 37,
-    "T": 38,
+    "L": 33,
+    "O": 34,
+    "T": 35,
     "=": 42,
     "K": 43,
     "N": 44,
@@ -109,21 +123,34 @@ def effect_code_to_id(code: str, *, channel_id: int = 0) -> int | None:
         raw_id = int(code[1:], 16)
         return raw_id if 1 <= raw_id <= 255 else None
     if channel_id == 19:  # FDS
-        fds_map = {"H": 26, "I": 27, "J": 28, "E": 40, "Z": 41}
+        fds_map = {"H": 26, "I": 27, "J": 28, "E": 37, "Z": 38}
         if code in fds_map:
             return fds_map[code]
     elif 26 <= channel_id <= 28:  # S5B
-        s5b_map = {"H": 30, "I": 31, "J": 32, "W": 33}
+        s5b_map = {"H": 30, "I": 31, "J": 32, "W": 39}
         if code in s5b_map:
             return s5b_map[code]
     elif 20 <= channel_id <= 25:  # VRC7
-        vrc7_map = {"H": 34, "I": 35}
+        vrc7_map = {"H": 40, "I": 41}
         if code in vrc7_map:
             return vrc7_map[code]
     elif 11 <= channel_id <= 18:  # N163
         if code == "Z":
-            return 39
+            return 36
     return FTM_EFFECT_CODE_TO_ID.get(code)
+
+
+def effect_id_to_code(ef_id: int, *, channel_id: int = 0) -> str:
+    """Decode a canonical FTM wire effect ID on ``channel_id`` without lossy letter collisions.
+
+    If ``ef_id`` maps to a letter that would re-encode to a different binary ID on
+    ``channel_id`` (for example, an FDS-only effect ID appearing on a 2A03 channel),
+    preserves the exact wire ID as ``#XX`` so round-tripping never remaps it.
+    """
+    letter = FTM_EFFECT_ID_TO_CODE.get(ef_id)
+    if letter is not None and effect_code_to_id(letter, channel_id=channel_id) == ef_id:
+        return letter
+    return f"#{ef_id:02X}"
 
 
 FTM_GLOBAL_EFFECTS: frozenset[str] = frozenset({"B", "C", "D", "F", "O"})

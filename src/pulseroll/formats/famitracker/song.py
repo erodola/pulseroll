@@ -204,6 +204,13 @@ class FTMSong(Song):
                 return "echo"
             if len(note) == 3 and note[1:] == "-#" and note[0].upper() in HEX_DIGITS_UPPER:
                 return f"{note[0].upper()}-#"
+            if (
+                len(note) == 4
+                and note[1:3] == "-#"
+                and note[0].upper() in HEX_DIGITS_UPPER
+                and note[3] in "012345"
+            ):
+                return f"{note[0].upper()}-#" if note[3] == "0" else f"{note[0].upper()}-#{note[3]}"
         return validate_note(
             note,
             min_semitone=self.MIN_SEMITONE,
@@ -218,10 +225,10 @@ class FTMSong(Song):
         if not validated or validated in self.ALLOWED_SPECIAL_NOTES:
             return validated
         is_noise = channel < len(self.channel_ids) and self.channel_ids[channel] == 3
-        is_noise_note = len(validated) == 3 and validated[1:] == "-#"
+        is_noise_note = len(validated) in (3, 4) and validated[1:3] == "-#"
         if is_noise and not is_noise_note:
             raise ValueError(
-                f"Channel {channel} is the 2A03 Noise channel and requires noise notes ('0-#'..'F-#') or special notes, got {validated!r}."
+                f"Channel {channel} is the 2A03 Noise channel and requires noise notes ('0-#'..'F-#' or '0-#1'..'F-#5') or special notes, got {validated!r}."
             )
         if not is_noise and is_noise_note:
             raise ValueError(

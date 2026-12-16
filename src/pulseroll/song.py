@@ -1368,6 +1368,12 @@ class Song(ABC):
     ) -> float:
         """Compute first-pass playback duration of ``subsong`` in seconds up to halt or first revisit.
 
+        Uses ``steady_state_loops=False`` (stopping on the first revisited position regardless
+        of whether tempo/groove state shifted across the loop boundary). By contrast,
+        :func:`~pulseroll.analysis.get_loop_info`, :meth:`iter_note_events`, and
+        :meth:`to_midi` use ``steady_state_loops=True`` so songs whose speed/tempo changes
+        across a loop boundary converge to their true steady-state cycle.
+
         :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
         :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
         :param start_order: Optional 0-based order index overriding ``subsong.start_order``.

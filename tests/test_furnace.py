@@ -160,15 +160,16 @@ def test_furnace_timing_and_effect_decoder() -> None:
     song = FurnaceSong(n_rows=8, tick_hz=60.0, speeds=(6,))
     song.grooves = [[3, 5]]
     # Row 0: speed 6 (0.1s), Row 1: switch to groove 0 -> ticks 3 (0.05s),
-    # Row 2: ticks 5 (0.0833s), Row 3: F078 (120 BPM = 48 Hz), ticks 3 (3/48s), Row 4: FF00 halt (0 ticks)!
+    # Row 2: ticks 5 (0.0833s), Row 3: F078 (120 BPM = 48 Hz), ticks 3 (3/48s),
+    # Row 4: FF00 halt plays full row (5 ticks @ 48 Hz) before stopping at end of row!
     song.set_effect(0, 1, 0, "0900")
     song.set_effect(0, 3, 0, "F078")
     song.set_effect(0, 4, 1, "FF00")
 
     rows = list(song.iter_playback_rows())
     assert len(rows) == 5
-    assert [r.ticks for r in rows] == [6, 3, 5, 3, 0]
-    expected = (6 + 3 + 5) / 60.0 + 3 / 48.0
+    assert [r.ticks for r in rows] == [6, 3, 5, 3, 5]
+    expected = (6 + 3 + 5) / 60.0 + (3 + 5) / 48.0
     assert song.get_duration() == pytest.approx(expected)
 
     info = song.decode_effect("C120")
@@ -282,7 +283,7 @@ def test_audit_regressions_furnace_roundtrip_timing_and_validation() -> None:
     assert not probe_bytes(trunc_comp).supported
 
     # Malformed SNG2 tick_hz (inf / subnormal) raises FormatError, never raw ValueError
-    base_bytes = bytearray(FurnaceSong(n_rows=4, compressed=False).to_bytes())
+    base_bytes = bytearray(FurnaceSong(n_rows=4, compressed=False).to_bytes(format_version=245))
     sng2_pos = base_bytes.index(b"SNG2")
     for bad_hz in (float("inf"), 1e-10):
         patched = bytearray(base_bytes)

@@ -133,10 +133,10 @@ def test_get_loop_info_all_termination_reasons_and_duration_agreement() -> None:
     assert info_rad.intro_seconds == pytest.approx(info_rad.loop_seconds)
     assert info_rad.total_seconds == pytest.approx(rad.get_duration())
 
-    a2m_stop = A2MSong(n_rows=8)
-    info_a2m = get_loop_info(a2m_stop)
-    assert info_a2m.loops is False and info_a2m.termination_reason == "order_end"
-    assert info_a2m.total_seconds == pytest.approx(a2m_stop.get_duration())
+    a2m_wrap = A2MSong(n_rows=8)
+    info_a2m = get_loop_info(a2m_wrap)
+    assert info_a2m.loops is True and info_a2m.termination_reason == "order_wrap"
+    assert info_a2m.total_seconds == pytest.approx(a2m_wrap.get_duration())
 
     a2m_loop = A2MSong(n_rows=8)
     a2m_loop.subsong.orders.append_order([1] * a2m_loop.n_channels)

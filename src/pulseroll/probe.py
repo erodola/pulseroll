@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, BinaryIO
@@ -59,6 +60,7 @@ _MAX_PROBE_READ_BYTES = DEFAULT_MAX_DECOMPRESSED_BYTES
 _REGISTRY: list[_FormatSpec] = []
 _BY_NAME: dict[str, _FormatSpec] = {}
 _BUILTINS_LOADED: bool = False
+_BUILTINS_LOCK = threading.RLock()
 
 
 def _is_zlib_header(head: bytes, _filename: str = "") -> bool:
@@ -80,10 +82,13 @@ def _ensure_builtins_registered() -> None:
     global _BUILTINS_LOADED
     if _BUILTINS_LOADED:
         return
-    _BUILTINS_LOADED = True
-    from . import formats
+    with _BUILTINS_LOCK:
+        if _BUILTINS_LOADED:
+            return
+        from . import formats
 
-    formats.register_all()
+        formats.register_all()
+        _BUILTINS_LOADED = True
 
 
 def _known_module_extensions() -> tuple[str, ...]:

@@ -22,7 +22,7 @@ from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
 from ...probe import ProbeResult
 from ...types import Cell, OrderMatrix, RawBlock, Subsong, Track
-from .effects import FTM_EFFECT_ID_TO_CODE, effect_code_to_id
+from .effects import _FTM_050B_TO_CANON_ID, effect_code_to_id, effect_id_to_code
 from .instruments import (
     INST_2A03,
     INST_FDS,
@@ -380,10 +380,15 @@ def _decode_ftm_note(note_val: int, octave_val: int, *, is_noise: bool) -> str:
         buf_idx = octave_val & 0x03
         return "echo" if buf_idx == 0 else f"^{buf_idx}"
     if 1 <= note_val <= 12:
-        if is_noise:
-            period = ((note_val - 1) + octave_val * 12) & 0x0F
-            return f"{period:X}-#"
         semi = octave_val * 12 + (note_val - 1)
+        if is_noise:
+            if 0 <= semi <= 15:
+                return f"{semi:X}-#"
+            if 16 <= semi <= 95:
+                period = semi & 0x0F
+                bank = semi >> 4
+                return f"{period:X}-#{bank}"
+            return f"{semi & 0x0F:X}-#"
         if 0 <= semi <= 95:
             return semitone_to_note(semi)
     return ""
@@ -400,11 +405,17 @@ def _encode_ftm_note(note: str) -> tuple[int, int]:
         return 15, 0
     if len(note) == 2 and note[0] == "^" and note[1] in ("1", "2", "3"):
         return 15, int(note[1])
-    if len(note) == 3 and note[1:] == "-#":
+    if len(note) in (3, 4) and note[1:3] == "-#":
         if note[0].upper() not in HEX_DIGITS_UPPER:
             raise FormatError(f"Cannot serialize invalid FTM noise note {note!r}.")
         period = int(note[0], 16)
-        return (period % 12) + 1, period // 12
+        bank = 0
+        if len(note) == 4:
+            if note[3] not in "012345":
+                raise FormatError(f"Cannot serialize invalid FTM noise note {note!r} (bank must be 0..5).")
+            bank = int(note[3])
+        linear = (bank << 4) | period
+        return (linear % 12) + 1, linear // 12
     parsed = parse_note(note)
     if parsed is None:
         raise FormatError(f"Cannot serialize invalid FTM note {note!r}.")
@@ -753,7 +764,7 @@ def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
                             smp = inr.read_u8()
                             pitch = inr.read_u8()
                             delta = inr.read_i8() if ins_ver >= 6 else -1
-                            if smp > 0:
+                            if smp > 0 or pitch != 0 or delta != -1:
                                 inst.dpcm_keymap[oct_i * 12 + note_i] = (smp, pitch, delta)
             elif itype == INST_VRC7:
                 inst.vrc7_patch = inr.read_u32le()
@@ -963,7 +974,10 @@ def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
                                 ef_param += 1
                         if file_version == 0x0200 and ef_id == 1 and ef_param < 20:
                             ef_param += 1
-                        code = FTM_EFFECT_ID_TO_CODE.get(ef_id, f"#{ef_id:02X}")
+                        if file_version >= 0x0450 and not is_dn_magic:
+                            ef_id = _FTM_050B_TO_CANON_ID.get(ef_id, ef_id)
+                        chan_id = channel_ids[ch] if ch < len(channel_ids) else ch
+                        code = effect_id_to_code(ef_id, channel_id=chan_id)
                         fxs.append(Effect(code, ef_param))
                         if col_i + 1 > max_used_col:
                             max_used_col = col_i + 1
@@ -1097,19 +1111,39 @@ def serialize_ftm(song: FTMSong) -> bytes:
     w.write_bytes(FTM_MAGIC)
     w.write_u32le(CANONICAL_FTM_VERSION)
 
-    # 1. PARAMS (v6)
+    # 1. PARAMS (v8 when vanilla FTM carries global tuning without linear_pitch, else v6)
+    use_params_v8 = (
+        song.variant == "ftm"
+        and (global_semitone != 0 or global_cent != 0)
+        and not song.linear_pitch
+    )
     pw = BinaryWriter()
     pw.write_u8(expansion)
     pw.write_u32le(n_channels)
     pw.write_u32le(machine)
-    pw.write_u32le(engine_speed)
-    pw.write_u32le(vibrato_style)
-    pw.write_u32le(_check_save_int(subsongs[0].highlight_a, 0, 255, "highlight_a"))
-    pw.write_u32le(_check_save_int(subsongs[0].highlight_b, 0, 255, "highlight_b"))
-    if expansion & EXP_N163:
-        pw.write_u32le(n163_channels)
-    pw.write_u32le(speed_split_point)
-    _write_block(w, b"PARAMS", 6, pw.to_bytes())
+    if use_params_v8:
+        if engine_speed > 0:
+            pw.write_u32le(1)
+            pw.write_u32le(max(1, round(1_000_000.0 / engine_speed)))
+        else:
+            pw.write_u32le(0)
+            pw.write_u32le(0)
+        pw.write_u32le(vibrato_style)
+        if expansion & EXP_N163:
+            pw.write_u32le(n163_channels)
+        pw.write_u32le(speed_split_point)
+        pw.write_i8(global_semitone)
+        pw.write_i8(global_cent)
+        _write_block(w, b"PARAMS", 8, pw.to_bytes())
+    else:
+        pw.write_u32le(engine_speed)
+        pw.write_u32le(vibrato_style)
+        pw.write_u32le(_check_save_int(subsongs[0].highlight_a, 0, 255, "highlight_a"))
+        pw.write_u32le(_check_save_int(subsongs[0].highlight_b, 0, 255, "highlight_b"))
+        if expansion & EXP_N163:
+            pw.write_u32le(n163_channels)
+        pw.write_u32le(speed_split_point)
+        _write_block(w, b"PARAMS", 6, pw.to_bytes())
 
     # 2. INFO (v1)
     iw = BinaryWriter()
@@ -1142,7 +1176,13 @@ def serialize_ftm(song: FTMSong) -> bytes:
         hw.write_u8(_check_save_int(ch_ids[ch], 0, 255, f"channel_ids[{ch}]"))
         for sub in subsongs:
             hw.write_u8(sub.effect_columns[ch] - 1)
-    _write_block(w, b"HEADER", 3, hw.to_bytes())
+    if use_params_v8:
+        for sub in subsongs:
+            hw.write_u8(_check_save_int(sub.highlight_a, 0, 255, "highlight_a"))
+            hw.write_u8(_check_save_int(sub.highlight_b, 0, 255, "highlight_b"))
+        _write_block(w, b"HEADER", 4, hw.to_bytes())
+    else:
+        _write_block(w, b"HEADER", 3, hw.to_bytes())
 
     # 4. INSTRUMENTS (v6)
     if len(song.instruments) > 64:
@@ -1343,24 +1383,25 @@ def serialize_ftm(song: FTMSong) -> bytes:
                             pat_w.write_u8(0 if fx.param is None else (fx.param & 0xFF))
     _write_block(w, b"PATTERNS", 5, pat_w.to_bytes())
 
-    # 8. DPCM SAMPLES (v1)
+    # 8. DPCM SAMPLES (v1) — omit when empty (matches FamiTracker/Dn-FamiTracker and Furnace ftm.cpp)
     if len(song.samples) > 64:
         raise FormatError(f"FamiTracker supports at most 64 DPCM samples, got {len(song.samples)}.")
-    dw = BinaryWriter()
-    dw.write_u8(len(song.samples))
-    for dpcm_smp in song.samples:
-        _check_save_int(dpcm_smp.index, 0, 63, "DPCM sample index")
-        dw.write_u8(dpcm_smp.index)
-        try:
-            nbytes = encode_text_once(dpcm_smp.name, encoding="latin-1", what="DPCM sample name")
-        except (TypeError, ValueError) as exc:
-            raise FormatError(str(exc)) from exc
-        dw.write_u32le(len(nbytes))
-        dw.write_bytes(nbytes)
-        raw_dpcm = dpcm_smp.encoded_dpcm_bytes()
-        dw.write_u32le(len(raw_dpcm))
-        dw.write_bytes(raw_dpcm)
-    _write_block(w, b"DPCM SAMPLES", 1, dw.to_bytes())
+    if song.samples:
+        dw = BinaryWriter()
+        dw.write_u8(len(song.samples))
+        for dpcm_smp in song.samples:
+            _check_save_int(dpcm_smp.index, 0, 63, "DPCM sample index")
+            dw.write_u8(dpcm_smp.index)
+            try:
+                nbytes = encode_text_once(dpcm_smp.name, encoding="latin-1", what="DPCM sample name")
+            except (TypeError, ValueError) as exc:
+                raise FormatError(str(exc)) from exc
+            dw.write_u32le(len(nbytes))
+            dw.write_bytes(nbytes)
+            raw_dpcm = dpcm_smp.encoded_dpcm_bytes()
+            dw.write_u32le(len(raw_dpcm))
+            dw.write_bytes(raw_dpcm)
+        _write_block(w, b"DPCM SAMPLES", 1, dw.to_bytes())
 
     # Optional COMMENTS, GROOVES, BOOKMARKS, PARAMS_EXTRA, and unknown blocks
     if song.comment or song.show_comment_on_open:
@@ -1420,7 +1461,7 @@ def serialize_ftm(song: FTMSong) -> bytes:
             tw.write_i8(global_semitone)
             tw.write_i8(global_cent)
             _write_block(w, b"TUNING", 1, tw.to_bytes())
-    elif song.linear_pitch or global_semitone or global_cent:
+    elif not use_params_v8 and (song.linear_pitch or global_semitone or global_cent):
         pew = BinaryWriter()
         pew.write_u32le(1 if song.linear_pitch else 0)
         pew.write_i8(global_semitone)

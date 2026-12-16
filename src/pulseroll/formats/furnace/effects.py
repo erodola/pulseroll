@@ -149,7 +149,7 @@ def extract_timing_events(
         elif code == "0D":
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=val))
         elif code == "FF":
-            events.append(TimingEvent(EventKind.HALT, arg=1))
+            events.append(TimingEvent(EventKind.HALT, arg=0))
         elif code == "F0":
             if val >= 1:
                 events.append(TimingEvent(EventKind.SET_TICK_HZ, float_arg=val / 2.5))

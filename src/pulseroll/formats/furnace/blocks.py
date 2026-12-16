@@ -32,11 +32,13 @@ from ...errors import FormatError, TruncatedDataError
 from ...pcm import encode_dpcm_1bit
 from ...probe import ProbeResult
 from ...types import Cell, OrderMatrix, RawBlock, Subsong, Track
-from .chips import FurnaceChip, expand_legacy_chip
+from .chips import FurnaceChip, chip_channel_count, expand_legacy_chip
 from .instruments import (
     FurnaceInstrument,
     FurnaceSample,
     FurnaceWavetable,
+    NESFeature,
+    SampleMapFeature,
     parse_ins2_block,
     parse_legacy_inst_block,
     serialize_instrument_block,
@@ -54,7 +56,9 @@ __all__ = [
 ]
 
 FURNACE_MAGIC = b"-Furnace module-"
-CANONICAL_FUR_VERSION = 245  # INF2 + SNG2 + PATN + INS2 + SMP2 + WAVE + GROV
+STABLE_FUR_VERSION = 232  # Official Furnace 0.6.8.3 DIV_ENGINE_VERSION (INFO + SONG + PATN + INS2 + SMP2 + WAVE)
+CANONICAL_FUR_VERSION = STABLE_FUR_VERSION
+INF2_FUR_VERSION = 245  # Furnace 0.6.9-dev INF2 + SNG2 + GROV + CFLG + CMNT
 
 
 class FurnaceSubsong(Subsong):
@@ -552,6 +556,82 @@ def _decode_patr(
     return subsong_idx, channel, pat_idx, Track._from_cells(n_rows, cells, name=pat_name)
 
 
+def _encode_patr(
+    subsong_idx: int,
+    channel: int,
+    pat_idx: int,
+    track: Track,
+    *,
+    effect_cols: int,
+    version: int,
+) -> bytes:
+    if not (0 <= subsong_idx <= 0xFFFF):
+        raise FormatError(f"Furnace PATR subsong index {subsong_idx} out of range 0..65535.")
+    if not (0 <= channel <= 0xFFFF):
+        raise FormatError(f"Furnace PATR channel index {channel} out of range 0..65535.")
+    if not (0 <= pat_idx <= 0xFFFF):
+        raise FormatError(f"Furnace PATR pattern index {pat_idx} out of range 0..65535.")
+    w = BinaryWriter()
+    w.write_u16le(channel)
+    w.write_u16le(pat_idx)
+    w.write_u16le(subsong_idx if version >= 95 else 0)
+    w.write_u16le(0)
+
+    cells_map = dict(track.iter_nonempty())
+    for row in range(track.n_rows):
+        cell = cells_map.get(row)
+        if cell is None:
+            w.write_i16le(0)
+            w.write_i16le(0)
+            w.write_i16le(-1)
+            w.write_i16le(-1)
+            for _ in range(effect_cols):
+                w.write_i16le(-1)
+                w.write_i16le(-1)
+            continue
+
+        nv = 0
+        ov = 0
+        if cell.note == "off":
+            nv = 100
+        elif cell.note == "release":
+            nv = 101
+        elif cell.note == "macro_release":
+            nv = 102
+        elif cell.note:
+            semi = note_to_semitone(cell.note)
+            if not (-60 <= semi <= 119):
+                raise FormatError(f"Furnace PATR note {cell.note!r} out of range C--5..B-9.")
+            nv = ((semi - 1) % 12) + 1
+            ov = (semi - 1) // 12
+
+        w.write_i16le(nv)
+        w.write_i16le(ov)
+        w.write_i16le(-1 if cell.instrument is None else validate_format_int(
+            cell.instrument, min_value=0, max_value=0x7FFF, name="Furnace instrument"
+        ))
+        w.write_i16le(-1 if cell.volume is None else validate_format_int(
+            cell.volume, min_value=0, max_value=0x7FFF, name="Furnace volume"
+        ))
+        for col in range(effect_cols):
+            fx = cell.effects[col] if col < len(cell.effects) else None
+            if fx is None:
+                w.write_i16le(-1)
+                w.write_i16le(-1)
+            else:
+                if fx.code == "..":
+                    w.write_i16le(-1)
+                else:
+                    if len(fx.code) != 2 or not all(ch in HEX_DIGITS_UPPER for ch in fx.code):
+                        raise FormatError(f"Invalid Furnace effect code {fx.code!r}; expected 2 hex digits.")
+                    w.write_i16le(int(fx.code, 16))
+                w.write_i16le(-1 if fx.param is None else (fx.param & 0xFF))
+
+    if version >= 51:
+        _write_fur_cstr(w, track.name, "Pattern name")
+    return w.to_bytes()
+
+
 def _encode_patn(subsong_idx: int, channel: int, pat_idx: int, track: Track) -> bytes:
     if not (0 <= subsong_idx <= 255):
         raise FormatError(f"Furnace PATN subsong index {subsong_idx} out of range 0..255.")
@@ -851,7 +931,7 @@ def _parse_sng2(r: BinaryReader, n_channels: int) -> FurnaceSubsong:
     comment = r.read_cstr()
     orders = _read_orders_table(r, n_channels, ord_len)
     fx_cols = [max(1, min(8, r.read_u8())) for _ in range(n_channels)]
-    hide = [r.read_u8() for _ in range(n_channels)]
+    show = [r.read_u8() for _ in range(n_channels)]
     collapse = [r.read_u8() for _ in range(n_channels)]
     ch_names = [r.read_cstr() for _ in range(n_channels)]
     ch_short = [r.read_cstr() for _ in range(n_channels)]
@@ -870,7 +950,7 @@ def _parse_sng2(r: BinaryReader, n_channels: int) -> FurnaceSubsong:
         highlight_a=hl_a,
         highlight_b=hl_b,
         channel_names=ch_names,
-        channel_enabled=[h == 0 for h in hide],
+        channel_enabled=[(b & 1) != 0 for b in show],
         arp_len=arp_len,
         effect_divider=max(1, fx_div),
         virtual_tempo_num=max(1, vt_num),
@@ -901,7 +981,7 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
     comment = r.read_cstr()
     orders = _read_orders_table(r, n_channels, ord_len)
     fx_cols = [max(1, min(8, r.read_u8())) for _ in range(n_channels)]
-    hide = [r.read_u8() for _ in range(n_channels)]
+    show = [r.read_u8() for _ in range(n_channels)]
     collapse = [r.read_u8() for _ in range(n_channels)]
     ch_names = [r.read_cstr() for _ in range(n_channels)]
     ch_short = [r.read_cstr() for _ in range(n_channels)]
@@ -927,7 +1007,7 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
         highlight_a=hl_a,
         highlight_b=hl_b,
         channel_names=ch_names,
-        channel_enabled=[h == 0 for h in hide],
+        channel_enabled=[(b & 1) != 0 for b in show],
         arp_len=arp_len,
         effect_divider=1,
         virtual_tempo_num=max(1, vt_num),
@@ -981,7 +1061,7 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     for col in fx_cols:
         w.write_u8(col)
     for en in sub.channel_enabled:
-        w.write_u8(0 if en else 1)
+        w.write_u8(3 if en else 0)
     for c in (sub.channel_collapsed + [0] * sub.n_channels)[: sub.n_channels]:
         w.write_u8(validate_format_int(c, min_value=0, max_value=0xFF, name="Furnace channel_collapsed"))
     for nm in (sub.channel_names + [""] * sub.n_channels)[: sub.n_channels]:
@@ -1075,6 +1155,67 @@ _MORE_COMPAT_SPEC: tuple[tuple[int, int, str, bool], ...] = (
 )
 
 
+_DIVSONG_COMPAT_DEFAULTS: dict[str, int] = {
+    "limitSlides": 0,
+    "linearPitch": 2,
+    "loopModality": 2,
+    "properNoiseLayout": 1,
+    "waveDutyIsVol": 0,
+    "resetMacroOnPorta": 0,
+    "legacyVolumeSlides": 0,
+    "compatibleArpeggio": 0,
+    "noteOffResetsSlides": 1,
+    "targetResetsSlides": 1,
+    "arpNonPorta": 0,
+    "algMacroBehavior": 0,
+    "brokenShortcutSlides": 0,
+    "ignoreDuplicateSlides": 0,
+    "stopPortaOnNoteOff": 0,
+    "continuousVibrato": 0,
+    "brokenDACMode": 0,
+    "oneTickCut": 0,
+    "newInsTriggersInPorta": 1,
+    "arp0Reset": 1,
+    "brokenSpeedSel": 0,
+    "noSlidesOnFirstTick": 0,
+    "rowResetsArpPos": 0,
+    "ignoreJumpAtEnd": 0,
+    "buggyPortaAfterSlide": 0,
+    "gbInsAffectsEnvelope": 1,
+    "sharedExtStat": 1,
+    "ignoreDACModeOutsideIntendedChannel": 0,
+    "e1e2AlsoTakePriority": 0,
+    "newSegaPCM": 1,
+    "fbPortaPause": 0,
+    "snDutyReset": 0,
+    "pitchMacroIsLinear": 1,
+    "pitchSlideSpeed": 4,
+    "oldOctaveBoundary": 0,
+    "noOPN2Vol": 0,
+    "newVolumeScaling": 1,
+    "volMacroLinger": 1,
+    "brokenOutVol": 0,
+    "e1e2StopOnSameNote": 0,
+    "brokenPortaArp": 0,
+    "snNoLowPeriods": 0,
+    "delayBehavior": 2,
+    "jumpTreatment": 0,
+    "disableSampleMacro": 0,
+    "brokenOutVol2": 0,
+    "oldArpStrategy": 0,
+    "brokenPortaLegato": 0,
+    "brokenFMOff": 0,
+    "preNoteNoEffect": 0,
+    "oldDPCM": 0,
+    "resetArpPhaseOnNewNote": 0,
+    "ceilVolumeScaling": 0,
+    "oldAlwaysSetVolume": 0,
+    "oldSampleOffset": 0,
+}
+
+_ALL_LEGACY_COMPAT_KEYS: frozenset[str] = frozenset(_DIVSONG_COMPAT_DEFAULTS)
+
+
 def _legacy_compat_to_cflg(
     version: int,
     compat1: bytes,
@@ -1082,49 +1223,169 @@ def _legacy_compat_to_cflg(
     more_compat: bytes | None,
 ) -> RawBlock:
     """Convert legacy ``INFO`` compatibility flag bytes into a canonical ``CFLG`` key=value block."""
-    kv: dict[str, str] = {}
+    # Start from Furnace's DivSong() constructor defaults, then apply historical version<X rules,
+    # then overlay the bytes explicitly stored in the file for this version.
+    int_keys = {
+        name for _, _, name, is_int in (*_COMPAT1_SPEC, *_EXT_COMPAT_SPEC, *_MORE_COMPAT_SPEC) if is_int
+    }
+    vals: dict[str, int] = dict(_DIVSONG_COMPAT_DEFAULTS)
+
     if version < 37:
-        kv["limitSlides"] = "true"
-        kv["linearPitch"] = "1"
-        kv["loopModality"] = "0"
+        vals["limitSlides"] = 1
+        vals["linearPitch"] = 1
+        vals["loopModality"] = 0
     if version < 43:
-        kv["properNoiseLayout"] = "false"
-        kv["waveDutyIsVol"] = "false"
+        vals["properNoiseLayout"] = 0
+        vals["waveDutyIsVol"] = 0
     if version < 45:
-        kv["resetMacroOnPorta"] = "true"
-        kv["legacyVolumeSlides"] = "true"
-        kv["compatibleArpeggio"] = "true"
-        kv["noteOffResetsSlides"] = "true"
-        kv["targetResetsSlides"] = "true"
+        vals["resetMacroOnPorta"] = 1
+        vals["legacyVolumeSlides"] = 1
+        vals["compatibleArpeggio"] = 1
+        vals["noteOffResetsSlides"] = 1
+        vals["targetResetsSlides"] = 1
     if version < 46:
-        kv["arpNonPorta"] = "true"
-        kv["algMacroBehavior"] = "true"
+        vals["arpNonPorta"] = 1
+        vals["algMacroBehavior"] = 1
     if version < 49:
-        kv["brokenShortcutSlides"] = "true"
+        vals["brokenShortcutSlides"] = 1
+    if version < 50:
+        vals["ignoreDuplicateSlides"] = 0
     if version < 62:
-        kv["stopPortaOnNoteOff"] = "true"
+        vals["stopPortaOnNoteOff"] = 1
+    if version < 64:
+        vals["brokenDACMode"] = 0
+    if version < 65:
+        vals["oneTickCut"] = 0
+    if version < 66:
+        vals["newInsTriggersInPorta"] = 0
+    if version < 69:
+        vals["arp0Reset"] = 0
     if version < 71:
-        kv["ignoreJumpAtEnd"] = "true"
+        vals["noSlidesOnFirstTick"] = 0
+        vals["rowResetsArpPos"] = 0
+        vals["ignoreJumpAtEnd"] = 1
+    if version < 72:
+        vals["buggyPortaAfterSlide"] = 1
+        vals["gbInsAffectsEnvelope"] = 0
+    if version < 78:
+        vals["sharedExtStat"] = 0
+    if version < 83:
+        vals["ignoreDACModeOutsideIntendedChannel"] = 1
+        vals["e1e2AlsoTakePriority"] = 0
+    if version < 84:
+        vals["newSegaPCM"] = 0
+    if version < 85:
+        vals["fbPortaPause"] = 1
+    if version < 86:
+        vals["snDutyReset"] = 1
+    if version < 90:
+        vals["pitchMacroIsLinear"] = 0
+    if version < 97:
+        vals["oldOctaveBoundary"] = 1
+        vals["noOPN2Vol"] = 1
+    if version < 99:
+        vals["newVolumeScaling"] = 0
+        vals["volMacroLinger"] = 0
+        vals["brokenOutVol"] = 1
+    if version < 100:
+        vals["e1e2StopOnSameNote"] = 0
+    if version < 101:
+        vals["brokenPortaArp"] = 1
+    if version < 108:
+        vals["snNoLowPeriods"] = 1
+    if version < 110:
+        vals["delayBehavior"] = 1
+    if version < 113:
+        vals["jumpTreatment"] = 1
+    if version < 117:
+        vals["disableSampleMacro"] = 1
+    if version < 121:
+        vals["brokenOutVol2"] = 0
+    if version < 130:
+        vals["oldArpStrategy"] = 1
+    if version < 138:
+        vals["brokenPortaLegato"] = 1
+    if version < 155:
+        vals["brokenFMOff"] = 1
+    if version < 168:
+        vals["preNoteNoEffect"] = 1
+    if version < 183:
+        vals["oldDPCM"] = 1
+    if version < 184:
+        vals["resetArpPhaseOnNewNote"] = 0
+    if version < 188:
+        vals["ceilVolumeScaling"] = 0
+    if version < 191:
+        vals["oldAlwaysSetVolume"] = 1
+    if version < 200:
+        vals["oldSampleOffset"] = 1
 
     if version >= 37 and len(compat1) >= 20:
-        for idx, min_ver, name, is_int in _COMPAT1_SPEC:
+        for idx, min_ver, name, _is_int in _COMPAT1_SPEC:
             if version >= min_ver:
-                val = compat1[idx]
-                kv[name] = str(val) if is_int else ("true" if val else "false")
+                vals[name] = compat1[idx]
     if ext_compat is not None and len(ext_compat) >= 28:
-        for idx, min_ver, name, is_int in _EXT_COMPAT_SPEC:
+        for idx, min_ver, name, _is_int in _EXT_COMPAT_SPEC:
             if version >= min_ver:
-                val = ext_compat[idx]
-                kv[name] = str(val) if is_int else ("true" if val else "false")
+                vals[name] = ext_compat[idx]
     if more_compat is not None and len(more_compat) >= 8:
-        for idx, min_ver, name, is_int in _MORE_COMPAT_SPEC:
+        for idx, min_ver, name, _is_int in _MORE_COMPAT_SPEC:
             if version >= min_ver:
-                val = more_compat[idx]
-                kv[name] = str(val) if is_int else ("true" if val else "false")
+                vals[name] = more_compat[idx]
 
-    text = "".join(f"{k}={v}\n" for k, v in sorted(kv.items()))
-    payload = text.encode("utf-8") + b"\x00"
+    lines: list[str] = []
+    for k in sorted(vals):
+        v = vals[k]
+        lines.append(f"{k}={v}\n" if k in int_keys else f"{k}={'true' if v else 'false'}\n")
+    payload = "".join(lines).encode("utf-8") + b"\x00"
     return RawBlock.capture(b"CFLG", payload, expected_len=len(payload))
+
+
+def _cflg_to_legacy_compat(
+    cflg: RawBlock | None,
+    *,
+    auto_system: bool,
+) -> tuple[bytes, bytes, bytes, bool]:
+    """Convert ``CFLG`` key=value text into ``(compat1[20], ext_compat[28], more_compat[8], has_unknown_keys)``."""
+    vals: dict[str, int] = dict(_DIVSONG_COMPAT_DEFAULTS)
+    has_unknown = False
+    if cflg is not None and cflg.can_passthrough and cflg.payload is not None:
+        raw_text = cflg.payload.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            k, v_str = line.split("=", 1)
+            k = k.strip()
+            v_str = v_str.strip()
+            if k not in _ALL_LEGACY_COMPAT_KEYS:
+                has_unknown = True
+                continue
+            low = v_str.lower()
+            if low == "true":
+                vals[k] = 1
+            elif low == "false":
+                vals[k] = 0
+            else:
+                try:
+                    vals[k] = max(0, min(255, int(v_str)))
+                except ValueError:
+                    has_unknown = True
+
+    compat1 = bytearray(20)
+    for idx, _min_ver, name, _is_int in _COMPAT1_SPEC:
+        compat1[idx] = vals[name] & 0xFF
+
+    ext_compat = bytearray(28)
+    for idx, _min_ver, name, _is_int in _EXT_COMPAT_SPEC:
+        ext_compat[idx] = vals[name] & 0xFF
+    ext_compat[24] = 1 if auto_system else 0
+
+    more_compat = bytearray(8)
+    for idx, _min_ver, name, _is_int in _MORE_COMPAT_SPEC:
+        more_compat[idx] = vals[name] & 0xFF
+
+    return bytes(compat1), bytes(ext_compat), bytes(more_compat), has_unknown
 
 
 def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> None:
@@ -1380,7 +1641,7 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
 
     orders0 = _read_orders_table(r, total_channels, ord_len)
     fx_cols0 = [max(1, min(8, r.read_u8())) for _ in range(total_channels)]
-    hide0 = [r.read_u8() for _ in range(total_channels)]
+    show0 = [r.read_u8() for _ in range(total_channels)]
     collapse0 = [r.read_u8() for _ in range(total_channels)]
     ch_names0 = [r.read_cstr() for _ in range(total_channels)]
     ch_short0 = [r.read_cstr() for _ in range(total_channels)]
@@ -1503,7 +1764,7 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         highlight_a=hl_a,
         highlight_b=hl_b,
         channel_names=ch_names0,
-        channel_enabled=[h == 0 for h in hide0],
+        channel_enabled=[(b & 1) != 0 for b in show0],
         arp_len=arp_len,
         effect_divider=1,
         virtual_tempo_num=max(1, vt_num),
@@ -1541,47 +1802,385 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     song.unknown_elements = []
 
 
-def serialize_furnace(song: FurnaceSong) -> bytes:
-    """Serialize ``song`` to canonical Furnace INF2 binary format (zlib-compressed when ``song.compressed``)."""
-    if not (1 <= len(song.subsongs) <= 256):
-        raise FormatError(f"Furnace supports 1..256 subsongs, got {len(song.subsongs)}.")
+_LEGACY_SINGLE_CHIP_OVERRIDES: dict[tuple[int, int], int] = {
+    (0xA5, 13): 0x09,  # Neo Geo CD (YM2610 13ch)
+    (0xA6, 16): 0x49,  # Neo Geo CD Extended (YM2610 16ch)
+    (0x9B, 5): 0xA9,   # SegaPCM compat (5ch)
+}
 
-    # Prepare element payloads before writing INF2 so we know exact element counts & patch offsets
-    subsongs: list[FurnaceSubsong] = [
-        s if isinstance(s, FurnaceSubsong) else FurnaceSubsong(
-            s.n_channels,
-            n_rows=s.n_rows,
-            name=s.name,
-            comment=s.comment,
-            orders=s.orders,
-            tracks=s.tracks,
-            effect_columns=s.effect_columns,
-            tick_hz=s.tick_hz,
-            speeds=s.speeds,
-            highlight_a=s.highlight_a,
-            highlight_b=s.highlight_b,
-            channel_names=s.channel_names,
-            channel_enabled=s.channel_enabled,
+
+def _chip_to_legacy_u8(chip: FurnaceChip) -> int | None:
+    """Return the legacy INFO u8 chip ID for ``chip``, or None if INF2 is required."""
+    override = _LEGACY_SINGLE_CHIP_OVERRIDES.get((chip.chip_id, chip.channels))
+    if override is not None:
+        return override
+    if 1 <= chip.chip_id <= 0xFF and chip_channel_count(chip.chip_id) == chip.channels:
+        return chip.chip_id
+    return None
+
+
+def _parse_legacy_flags_u32(flags: str) -> int | None:
+    """Parse ``legacyFlags=<int>`` text back into a 32-bit integer, or None if not a pure legacy flag."""
+    stripped = flags.strip()
+    if not stripped:
+        return 0
+    if stripped.startswith("legacyFlags=") and "\n" not in stripped:
+        try:
+            val = int(stripped[len("legacyFlags=") :].strip())
+        except ValueError:
+            return None
+        if 0 <= val <= 0xFFFFFFFF:
+            return val
+    return None
+
+
+def _write_old_song(sub: FurnaceSubsong, *, version: int) -> bytes:
+    """Serialize a Furnace ``SONG`` block (used for subsongs 1..N-1 in ``INFO`` containers)."""
+    n_rows = validate_format_int(sub.n_rows, min_value=1, max_value=256, name="Furnace pattern length")
+    n_orders = validate_format_int(sub.n_orders, min_value=1, max_value=256, name="Furnace order length")
+    if not (1 <= len(sub.speeds) <= 16):
+        raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub.speeds)}.")
+    for s_idx, sv in enumerate(sub.speeds):
+        validate_format_int(sv, min_value=1, max_value=255, name=f"Furnace speed[{s_idx}]")
+    tick_hz = _check_finite_float(sub.tick_hz, "tick_hz")
+    if tick_hz < 0.001:
+        raise FormatError(f"Furnace tick_hz must be >= 0.001, got {tick_hz!r}.")
+    vt_num = validate_format_int(sub.virtual_tempo_num, min_value=1, max_value=65535, name="Furnace virtual_tempo_num")
+    vt_den = validate_format_int(sub.virtual_tempo_den, min_value=1, max_value=65535, name="Furnace virtual_tempo_den")
+    if len(sub.effect_columns) != sub.n_channels:
+        raise FormatError(
+            f"Furnace effect_columns length ({len(sub.effect_columns)}) must match n_channels ({sub.n_channels})."
         )
-        for s in song.subsongs
+    if len(sub.channel_enabled) != sub.n_channels:
+        raise FormatError(
+            f"Furnace channel_enabled length ({len(sub.channel_enabled)}) must match n_channels ({sub.n_channels})."
+        )
+    fx_cols = [
+        validate_format_int(fc, min_value=1, max_value=8, name=f"Furnace effect_columns[{ch_idx}]")
+        for ch_idx, fc in enumerate(sub.effect_columns)
     ]
 
-    total_channels = subsongs[0].n_channels
-    if not (1 <= total_channels <= 255):
-        raise FormatError(f"Furnace INF2 channel count must be 1..255, got {total_channels}.")
-    for sub in subsongs:
-        if sub.n_channels != total_channels:
-            raise FormatError(f"All Furnace subsongs must have {total_channels} channels, got {sub.n_channels}.")
+    w = BinaryWriter()
+    w.write_u8(0)  # timeBase
+    w.write_u8(sub.speeds[0])
+    w.write_u8(sub.speeds[1] if len(sub.speeds) >= 2 else sub.speeds[0])
+    w.write_u8(validate_format_int(sub.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
+    w.write_f32le(tick_hz)
+    w.write_u16le(n_rows)
+    w.write_u16le(n_orders)
+    w.write_u8(validate_format_int(sub.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))
+    w.write_u8(validate_format_int(sub.highlight_b, min_value=0, max_value=0xFF, name="Furnace highlight_b"))
+    w.write_u16le(vt_num)
+    w.write_u16le(vt_den)
+    _write_fur_cstr(w, sub.name, "Subsong name")
+    _write_fur_cstr(w, sub.comment, "Subsong comment")
+    _write_orders_table(w, sub.orders)
+    for col in fx_cols:
+        w.write_u8(col)
+    show_on = 3 if version >= 189 else 1
+    for en in sub.channel_enabled:
+        w.write_u8(show_on if en else 0)
+    for c in (sub.channel_collapsed + [0] * sub.n_channels)[: sub.n_channels]:
+        w.write_u8(validate_format_int(c, min_value=0, max_value=0xFF, name="Furnace channel_collapsed"))
+    for nm in (sub.channel_names + [""] * sub.n_channels)[: sub.n_channels]:
+        _write_fur_cstr(w, nm, "Channel name")
+    for snm in (sub.channel_short_names + [""] * sub.n_channels)[: sub.n_channels]:
+        _write_fur_cstr(w, snm, "Channel short name")
+    if version >= 139:
+        w.write_u8(len(sub.speeds))
+        for i in range(16):
+            w.write_u8(sub.speeds[i] if i < len(sub.speeds) else 6)
+    return w.to_bytes()
 
-    # Emit v248 when any pattern cell uses a raw frequency note ("FREQ:<val>") so decoding recognizes note byte 183.
-    needs_v248 = any(
-        cell.note.startswith("FREQ:")
-        for sub in subsongs
-        for _, _, tr in sub.iter_unique_tracks()
-        for _, cell in tr.iter_nonempty()
-    )
-    out_version = 248 if needs_v248 else CANONICAL_FUR_VERSION
 
+def _serialize_furnace_info(
+    song: FurnaceSong,
+    subsongs: list[FurnaceSubsong],
+    chips: list[FurnaceChip],
+    legacy_chip_ids: list[int],
+    *,
+    out_version: int,
+    tuning: float,
+    master_volume: float,
+    compat1: bytes,
+    ext_compat: bytes,
+    more_compat: bytes,
+) -> bytes:
+    """Serialize ``song`` to Furnace ``INFO`` format (compatible with stable Furnace 0.6.8.3)."""
+    sub0 = subsongs[0]
+    n_rows0 = validate_format_int(sub0.n_rows, min_value=1, max_value=256, name="Furnace pattern length")
+    n_orders0 = validate_format_int(sub0.n_orders, min_value=1, max_value=256, name="Furnace order length")
+    if not (1 <= len(sub0.speeds) <= 16):
+        raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub0.speeds)}.")
+    for s_idx, sv in enumerate(sub0.speeds):
+        validate_format_int(sv, min_value=1, max_value=255, name=f"Furnace speed[{s_idx}]")
+    tick_hz0 = _check_finite_float(sub0.tick_hz, "tick_hz")
+    if tick_hz0 < 0.001:
+        raise FormatError(f"Furnace tick_hz must be >= 0.001, got {tick_hz0!r}.")
+    vt_num0 = validate_format_int(sub0.virtual_tempo_num, min_value=1, max_value=65535, name="Furnace virtual_tempo_num")
+    vt_den0 = validate_format_int(sub0.virtual_tempo_den, min_value=1, max_value=65535, name="Furnace virtual_tempo_den")
+    if len(sub0.effect_columns) != sub0.n_channels:
+        raise FormatError(
+            f"Furnace effect_columns length ({len(sub0.effect_columns)}) must match n_channels ({sub0.n_channels})."
+        )
+    if len(sub0.channel_enabled) != sub0.n_channels:
+        raise FormatError(
+            f"Furnace channel_enabled length ({len(sub0.channel_enabled)}) must match n_channels ({sub0.n_channels})."
+        )
+    fx_cols0 = [
+        validate_format_int(fc, min_value=1, max_value=8, name=f"Furnace effect_columns[{ch_idx}]")
+        for ch_idx, fc in enumerate(sub0.effect_columns)
+    ]
+
+    if len(song.grooves) > 255:
+        raise FormatError(f"Furnace INFO supports at most 255 grooves, got {len(song.grooves)}.")
+    for g_idx, g in enumerate(song.grooves):
+        if not (1 <= len(g) <= 16):
+            raise FormatError(f"Furnace groove[{g_idx}] length must be 1..16, got {len(g)}.")
+        for v_idx, gv in enumerate(g):
+            validate_format_int(gv, min_value=1, max_value=255, name=f"Furnace groove[{g_idx}][{v_idx}]")
+
+    # Prepare blocks up front
+    extra_song_blocks: list[bytes] = [_write_old_song(sub, version=out_version) for sub in subsongs[1:]]
+    inst_blocks: list[tuple[bytes, bytes]] = [serialize_instrument_block(ins) for ins in song.instruments]
+    wave_blocks: list[bytes] = [_write_wave(wt) for wt in song.wavetables]
+    smp_blocks: list[bytes] = [_write_smp2(smp) for smp in song.samples]
+
+    pat_blocks: list[tuple[bytes, bytes]] = []
+    use_patn = out_version >= 157
+    for s_idx, sub in enumerate(subsongs):
+        for ch in range(sub.n_channels):
+            fx_c = validate_format_int(
+                sub.effect_columns[ch], min_value=1, max_value=8, name=f"Furnace effect_columns[{ch}]"
+            )
+            for pat_idx in sorted(sub.tracks[ch]):
+                tr = sub.tracks[ch][pat_idx]
+                if tr.n_rows > sub.n_rows:
+                    raise FormatError(
+                        f"Furnace track (subsong={s_idx}, channel={ch}, pattern={pat_idx}) has {tr.n_rows} rows, "
+                        f"exceeding subsong n_rows={sub.n_rows}."
+                    )
+                if use_patn:
+                    pat_blocks.append((b"PATN", _encode_patn(s_idx, ch, pat_idx, tr)))
+                else:
+                    pat_blocks.append(
+                        (b"PATR", _encode_patr(s_idx, ch, pat_idx, tr, effect_cols=fx_c, version=out_version))
+                    )
+
+    if len(inst_blocks) > 0xFFFF or len(wave_blocks) > 0xFFFF or len(smp_blocks) > 0xFFFF:
+        raise FormatError("Furnace INFO asset count exceeds 65535.")
+
+    w = BinaryWriter()
+    # 32-byte header
+    w.write_bytes(FURNACE_MAGIC)
+    w.write_u16le(out_version)
+    w.write_u16le(0)
+    w.write_u32le(32)
+    w.write_zeros(8)
+
+    # INFO block
+    w.write_bytes(b"INFO")
+    info_size_pos = w.tell()
+    w.write_u32le(0)
+    info_body_start = w.tell()
+
+    w.write_u8(0)  # timeBase
+    w.write_u8(sub0.speeds[0])
+    w.write_u8(sub0.speeds[1] if len(sub0.speeds) >= 2 else sub0.speeds[0])
+    w.write_u8(validate_format_int(sub0.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
+    w.write_f32le(tick_hz0)
+    w.write_u16le(n_rows0)
+    w.write_u16le(n_orders0)
+    w.write_u8(validate_format_int(sub0.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))
+    w.write_u8(validate_format_int(sub0.highlight_b, min_value=0, max_value=0xFF, name="Furnace highlight_b"))
+    w.write_u16le(len(inst_blocks))
+    w.write_u16le(len(wave_blocks))
+    w.write_u16le(len(smp_blocks))
+    w.write_u32le(len(pat_blocks))
+
+    # 32 chip IDs, legacy vols, legacy pans, flag pointers (or legacy flags for < 119)
+    for i in range(32):
+        w.write_u8(legacy_chip_ids[i] if i < len(legacy_chip_ids) else 0)
+    for i in range(32):
+        if i < len(chips):
+            w.write_i8(max(-128, min(127, round(chips[i].volume * 64.0))))
+        else:
+            w.write_i8(64)
+    for i in range(32):
+        if i < len(chips):
+            w.write_i8(max(-128, min(127, round(chips[i].panning * 127.0))))
+        else:
+            w.write_i8(0)
+
+    flag_ptr_positions: list[tuple[int, str]] = []
+    for i in range(32):
+        if i < len(chips):
+            if out_version >= 119:
+                if chips[i].flags:
+                    flag_ptr_positions.append((w.tell(), chips[i].flags))
+                w.write_u32le(0)
+            else:
+                legacy_u32 = _parse_legacy_flags_u32(chips[i].flags)
+                w.write_u32le(0 if legacy_u32 is None else legacy_u32)
+        else:
+            w.write_u32le(0)
+
+    _write_fur_cstr(w, song.title, "Title")
+    _write_fur_cstr(w, song.author, "Author")
+    w.write_f32le(tuning)
+    w.write_bytes(compat1)
+
+    inst_ptr_pos: list[int] = []
+    for _ in inst_blocks:
+        inst_ptr_pos.append(w.tell())
+        w.write_u32le(0)
+    wave_ptr_pos: list[int] = []
+    for _ in wave_blocks:
+        wave_ptr_pos.append(w.tell())
+        w.write_u32le(0)
+    smp_ptr_pos: list[int] = []
+    for _ in smp_blocks:
+        smp_ptr_pos.append(w.tell())
+        w.write_u32le(0)
+    pat_ptr_pos: list[int] = []
+    for _ in pat_blocks:
+        pat_ptr_pos.append(w.tell())
+        w.write_u32le(0)
+
+    _write_orders_table(w, sub0.orders)
+    for col in fx_cols0:
+        w.write_u8(col)
+    show_on = 3 if out_version >= 189 else 1
+    for en in sub0.channel_enabled:
+        w.write_u8(show_on if en else 0)
+    for c in (sub0.channel_collapsed + [0] * sub0.n_channels)[: sub0.n_channels]:
+        w.write_u8(validate_format_int(c, min_value=0, max_value=0xFF, name="Furnace channel_collapsed"))
+    for nm in (sub0.channel_names + [""] * sub0.n_channels)[: sub0.n_channels]:
+        _write_fur_cstr(w, nm, "Channel name")
+    for snm in (sub0.channel_short_names + [""] * sub0.n_channels)[: sub0.n_channels]:
+        _write_fur_cstr(w, snm, "Channel short name")
+    _write_fur_cstr(w, song.comment, "Song comment")
+
+    if out_version >= 59:
+        w.write_f32le(master_volume)
+    if out_version >= 70:
+        w.write_bytes(ext_compat)
+    extra_sub_ptr_pos: list[int] = []
+    if out_version >= 95:
+        w.write_u16le(vt_num0)
+        w.write_u16le(vt_den0)
+        _write_fur_cstr(w, sub0.name, "Subsong name")
+        _write_fur_cstr(w, sub0.comment, "Subsong comment")
+        w.write_u8(len(extra_song_blocks))
+        w.write_zeros(3)
+        for _ in extra_song_blocks:
+            extra_sub_ptr_pos.append(w.tell())
+            w.write_u32le(0)
+    if out_version >= 103:
+        _write_fur_cstr(w, song.system, "System")
+        _write_fur_cstr(w, song.category, "Category")
+        _write_fur_cstr(w, song.title_jp, "Title (JP)")
+        _write_fur_cstr(w, song.author_jp, "Author (JP)")
+        _write_fur_cstr(w, song.system_jp, "System (JP)")
+        _write_fur_cstr(w, song.category_jp, "Category (JP)")
+    if out_version >= 135:
+        for chip in chips:
+            w.write_f32le(chip.volume)
+            w.write_f32le(chip.panning)
+            w.write_f32le(chip.front_rear)
+        w.write_u32le(len(song.patchbay))
+        for conn in song.patchbay:
+            w.write_u32le(validate_format_int(conn, min_value=0, max_value=0xFFFFFFFF, name="Furnace patchbay entry"))
+        if out_version >= 136:
+            w.write_u8(1 if song.auto_patchbay else 0)
+    if out_version >= 138:
+        w.write_bytes(more_compat)
+    if out_version >= 139:
+        w.write_u8(len(sub0.speeds))
+        for i in range(16):
+            w.write_u8(sub0.speeds[i] if i < len(sub0.speeds) else 6)
+        w.write_u8(len(song.grooves))
+        for g in song.grooves:
+            w.write_u8(len(g))
+            for i in range(16):
+                w.write_u8(g[i] if i < len(g) else 6)
+
+    adir_ptr_pos: list[int] = []
+    if out_version >= 156:
+        for _ in range(3):
+            adir_ptr_pos.append(w.tell())
+            w.write_u32le(0)
+
+    w.patch_u32le(info_size_pos, w.tell() - info_body_start)
+
+    # Emit blocks in Furnace's canonical order and patch offsets
+    for pos, payload in zip(extra_sub_ptr_pos, extra_song_blocks, strict=True):
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(b"SONG")
+        w.write_u32le(len(payload))
+        w.write_bytes(payload)
+
+    for pos, flag_text in flag_ptr_positions:
+        fw = BinaryWriter()
+        _write_fur_cstr(fw, flag_text, "Chip flags")
+        f_payload = fw.to_bytes()
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(b"FLAG")
+        w.write_u32le(len(f_payload))
+        w.write_bytes(f_payload)
+
+    if out_version >= 156:
+        # Official Furnace 0.6.8.3 unconditionally seeks to assetDirPtr[0..2] and requires valid ADIR blocks.
+        for idx, pos in enumerate(adir_ptr_pos):
+            rb = song.asset_dirs_raw[idx] if idx < len(song.asset_dirs_raw) else None
+            if rb is not None and rb.tag == b"ADIR" and rb.can_passthrough and rb.payload is not None:
+                adir_payload = rb.payload
+            else:
+                adir_payload = b"\x00\x00\x00\x00"  # empty ADIR (0 directories)
+            w.patch_u32le(pos, w.tell())
+            w.write_bytes(b"ADIR")
+            w.write_u32le(len(adir_payload))
+            w.write_bytes(adir_payload)
+
+    for pos, (tag, payload) in zip(inst_ptr_pos, inst_blocks, strict=True):
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(tag)
+        w.write_u32le(len(payload))
+        w.write_bytes(payload)
+
+    for pos, payload in zip(wave_ptr_pos, wave_blocks, strict=True):
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(b"WAVE")
+        w.write_u32le(len(payload))
+        w.write_bytes(payload)
+
+    for pos, payload in zip(smp_ptr_pos, smp_blocks, strict=True):
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(b"SMP2")
+        w.write_u32le(len(payload))
+        w.write_bytes(payload)
+
+    for pos, (tag, payload) in zip(pat_ptr_pos, pat_blocks, strict=True):
+        w.patch_u32le(pos, w.tell())
+        w.write_bytes(tag)
+        w.write_u32le(len(payload))
+        w.write_bytes(payload)
+
+    uncompressed = w.to_bytes()
+    return zlib.compress(uncompressed) if song.compressed else uncompressed
+
+
+def _serialize_furnace_inf2(
+    song: FurnaceSong,
+    subsongs: list[FurnaceSubsong],
+    chips: list[FurnaceChip],
+    *,
+    out_version: int,
+    total_channels: int,
+    tuning: float,
+    master_volume: float,
+) -> bytes:
+    """Serialize ``song`` to Furnace ``INF2`` format (format_version >= 241)."""
     w = BinaryWriter()
     # 32-byte header
     w.write_bytes(FURNACE_MAGIC)
@@ -1589,22 +2188,6 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
     w.write_u16le(0)
     w.write_u32le(32)  # INF2 starts immediately at byte 32
     w.write_zeros(8)
-
-    tuning = _check_finite_float(song.tuning, "tuning")
-    master_volume = _check_finite_float(song.master_volume, "master_volume")
-    chips = song.chips if song.chips else [FurnaceChip(chip_id=0x06, channels=total_channels)]
-    chip_channels_total = 0
-    for ci, chip in enumerate(chips):
-        validate_format_int(chip.chip_id, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].chip_id")
-        ch_cnt = validate_format_int(chip.channels, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].channels")
-        chip_channels_total += ch_cnt
-        _check_finite_float(chip.volume, f"chips[{ci}].volume")
-        _check_finite_float(chip.panning, f"chips[{ci}].panning")
-        _check_finite_float(chip.front_rear, f"chips[{ci}].front_rear")
-    if chip_channels_total != total_channels:
-        raise FormatError(
-            f"Furnace chip channel sum ({chip_channels_total}) does not match subsong channel count ({total_channels})."
-        )
 
     # Build ordered element groups: (el_type, list[(tag, payload) | None])
     element_groups: list[tuple[int, list[tuple[bytes, bytes] | None]]] = []
@@ -1738,6 +2321,221 @@ def serialize_furnace(song: FurnaceSong) -> bytes:
 
     uncompressed = w.to_bytes()
     return zlib.compress(uncompressed) if song.compressed else uncompressed
+
+
+def serialize_furnace(song: FurnaceSong, *, format_version: int | None = None) -> bytes:
+    """Serialize ``song`` to Furnace ``.fur`` binary format (zlib-compressed when ``song.compressed``).
+
+    Defaults to stable Furnace 0.6.8.3 ``INFO`` (v232) whenever all song data fits losslessly,
+    preserving legacy ``< 127`` versions when legacy ``INST`` blocks are present and automatically
+    upgrading to ``INF2`` (v245/v246/v248) only when ``INF2``-only features are used or when
+    ``format_version >= 241`` is explicitly requested.
+    """
+    if not (1 <= len(song.subsongs) <= 256):
+        raise FormatError(f"Furnace supports 1..256 subsongs, got {len(song.subsongs)}.")
+
+    subsongs: list[FurnaceSubsong] = [
+        s if isinstance(s, FurnaceSubsong) else FurnaceSubsong(
+            s.n_channels,
+            n_rows=s.n_rows,
+            name=s.name,
+            comment=s.comment,
+            orders=s.orders,
+            tracks=s.tracks,
+            effect_columns=s.effect_columns,
+            tick_hz=s.tick_hz,
+            speeds=s.speeds,
+            highlight_a=s.highlight_a,
+            highlight_b=s.highlight_b,
+            channel_names=s.channel_names,
+            channel_enabled=s.channel_enabled,
+        )
+        for s in song.subsongs
+    ]
+
+    total_channels = subsongs[0].n_channels
+    if not (1 <= total_channels <= 255):
+        raise FormatError(f"Furnace channel count must be 1..255, got {total_channels}.")
+    for sub in subsongs:
+        if sub.n_channels != total_channels:
+            raise FormatError(f"All Furnace subsongs must have {total_channels} channels, got {sub.n_channels}.")
+
+    tuning = _check_finite_float(song.tuning, "tuning")
+    master_volume = _check_finite_float(song.master_volume, "master_volume")
+    chips = song.chips if song.chips else [FurnaceChip(chip_id=0x06, channels=total_channels)]
+    chip_channels_total = 0
+    for ci, chip in enumerate(chips):
+        validate_format_int(chip.chip_id, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].chip_id")
+        ch_cnt = validate_format_int(chip.channels, min_value=0, max_value=0xFFFF, name=f"chips[{ci}].channels")
+        chip_channels_total += ch_cnt
+        _check_finite_float(chip.volume, f"chips[{ci}].volume")
+        _check_finite_float(chip.panning, f"chips[{ci}].panning")
+        _check_finite_float(chip.front_rear, f"chips[{ci}].front_rear")
+    if chip_channels_total != total_channels:
+        raise FormatError(
+            f"Furnace chip channel sum ({chip_channels_total}) does not match subsong channel count ({total_channels})."
+        )
+
+    needs_v248 = any(
+        cell.note.startswith("FREQ:")
+        for sub in subsongs
+        for _, _, tr in sub.iter_unique_tracks()
+        for _, cell in tr.iter_nonempty()
+    )
+    needs_v246 = any(
+        (
+            isinstance(ins.sample_map, SampleMapFeature)
+            and isinstance(ins.sample_map.flags, int)
+            and not isinstance(ins.sample_map.flags, bool)
+            and (ins.sample_map.flags & 1)
+            and isinstance(ins.sample_map.sample_map, (list, tuple))
+            and len(ins.sample_map.sample_map) > 120
+        )
+        or (
+            isinstance(ins.nes_dpcm, NESFeature)
+            and ins.nes_dpcm.use_sample_map
+            and isinstance(ins.nes_dpcm.dpcm_map, (list, tuple))
+            and len(ins.nes_dpcm.dpcm_map) > 120
+        )
+        for ins in song.instruments
+    )
+
+    compat1, ext_compat, more_compat, has_unknown_cflg = _cflg_to_legacy_compat(
+        song.compat_flags_raw,
+        auto_system=song.auto_system,
+    )
+
+    legacy_chip_ids: list[int] | None = None
+    if len(chips) <= 32:
+        mapped: list[int] = []
+        for chip in chips:
+            lid = _chip_to_legacy_u8(chip)
+            if lid is None:
+                mapped = []
+                break
+            mapped.append(lid)
+        if len(mapped) == len(chips):
+            legacy_chip_ids = mapped
+
+    has_unknown_elements = any(
+        rb.can_passthrough and rb.payload is not None
+        for _, raw_blocks in song.unknown_elements
+        for rb in raw_blocks
+    )
+    has_adi2_or_extra_dirs = (
+        len(song.asset_dirs_raw) > 3
+        or any(
+            rb is not None and rb.tag != b"ADIR" and rb.can_passthrough and rb.payload is not None
+            for rb in song.asset_dirs_raw
+        )
+    )
+    has_u16_speeds = any(
+        isinstance(sv, int) and not isinstance(sv, bool) and sv > 255
+        for sub in subsongs
+        for sv in sub.speeds
+    )
+    has_u16_grooves = len(song.grooves) > 255 or any(
+        isinstance(gv, int) and not isinstance(gv, bool) and gv > 255
+        for g in song.grooves
+        for gv in g
+    )
+    has_inf2_subsong_fields = any(
+        sub.effect_divider != 1 or any(c != 0 for c in sub.channel_colors)
+        for sub in subsongs
+    )
+    too_many_info_assets = (
+        len(song.instruments) > 256 or len(song.wavetables) > 256 or len(song.samples) > 256
+    )
+
+    needs_inf2 = (
+        needs_v248
+        or needs_v246
+        or legacy_chip_ids is None
+        or has_unknown_cflg
+        or has_unknown_elements
+        or has_adi2_or_extra_dirs
+        or has_u16_speeds
+        or has_u16_grooves
+        or has_inf2_subsong_fields
+        or too_many_info_assets
+    )
+
+    if format_version is not None:
+        req_ver = validate_format_int(format_version, min_value=37, max_value=0xFFFF, name="format_version")
+        if req_ver >= 241:
+            out_ver = max(req_ver, 248 if needs_v248 else (246 if needs_v246 else req_ver))
+            return _serialize_furnace_inf2(
+                song,
+                subsongs,
+                chips,
+                out_version=out_ver,
+                total_channels=total_channels,
+                tuning=tuning,
+                master_volume=master_volume,
+            )
+        if needs_inf2 or legacy_chip_ids is None:
+            raise FormatError(
+                f"Furnace format_version={req_ver} (INFO) cannot represent INF2-only features in this song "
+                "(e.g. FREQ: notes, 180-note sample maps, >32 chips, custom chip channel counts, "
+                "speeds/grooves > 255, effect_divider != 1, channel colors, ADI2, or unknown CFLG/elements)."
+            )
+        return _serialize_furnace_info(
+            song,
+            subsongs,
+            chips,
+            legacy_chip_ids,
+            out_version=req_ver,
+            tuning=tuning,
+            master_volume=master_volume,
+            compat1=compat1,
+            ext_compat=ext_compat,
+            more_compat=more_compat,
+        )
+
+    if needs_inf2 or legacy_chip_ids is None:
+        out_ver = 248 if needs_v248 else (246 if needs_v246 else INF2_FUR_VERSION)
+        return _serialize_furnace_inf2(
+            song,
+            subsongs,
+            chips,
+            out_version=out_ver,
+            total_channels=total_channels,
+            tuning=tuning,
+            master_volume=master_volume,
+        )
+
+    # Preserve legacy < 127 version when legacy INST blocks are present and all song features fit,
+    # because Furnace's DivInstrument::readInsDataOld() parses INST byte layouts based on ds.version.
+    out_info_ver = STABLE_FUR_VERSION
+    has_legacy_inst = any(
+        ins.legacy_raw is not None and ins.legacy_raw.can_passthrough and ins.legacy_raw.payload is not None
+        for ins in song.instruments
+    )
+    if has_legacy_inst and 37 <= song.format_version < 127:
+        fv = song.format_version
+        fits_legacy_ver = (
+            not song.grooves
+            and all(len(s.speeds) <= 2 for s in subsongs)
+            and (len(subsongs) == 1 or fv >= 95)
+            and (fv >= 119 or all(_parse_legacy_flags_u32(c.flags) is not None for c in chips))
+            and not song.patchbay
+            and not any(rb is not None for rb in song.asset_dirs_raw)
+        )
+        if fits_legacy_ver:
+            out_info_ver = fv
+
+    return _serialize_furnace_info(
+        song,
+        subsongs,
+        chips,
+        legacy_chip_ids,
+        out_version=out_info_ver,
+        tuning=tuning,
+        master_volume=master_volume,
+        compat1=compat1,
+        ext_compat=ext_compat,
+        more_compat=more_compat,
+    )
 
 
 def _load_song_assets_and_patterns(

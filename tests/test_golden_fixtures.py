@@ -13,6 +13,7 @@ wire layouts. Real-world external tracker exports are tested separately via
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -41,7 +42,7 @@ from pulseroll import (
 )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
-HVL2WAV_BIN = os.environ.get("HVL2WAV_BIN") or shutil.which("hvl2wav") or ""
+HVL2WAV_BIN = os.environ.get("HVL2WAV") or os.environ.get("HVL2WAV_BIN") or shutil.which("hvl2wav") or ""
 
 
 def _fixture(name: str) -> Path:
@@ -131,12 +132,21 @@ def test_golden_furnace_v157_adir_null_slot_preservation() -> None:
     assert song.asset_dirs_raw[1] is not None and song.asset_dirs_raw[1].tag == b"ADIR"
     assert song.asset_dirs_raw[2] is None
 
+    # Default v232 INFO fills null ADIR slots with valid empty ADIR blocks for Furnace 0.6.8.3 compatibility
     reloaded = load_song_from_bytes(song.to_bytes())
     assert isinstance(reloaded, FurnaceSong)
     assert len(reloaded.asset_dirs_raw) == 3
-    assert reloaded.asset_dirs_raw[0] is None
-    assert reloaded.asset_dirs_raw[1] is not None
-    assert reloaded.asset_dirs_raw[2] is None
+    assert reloaded.asset_dirs_raw[0] is not None and reloaded.asset_dirs_raw[0].payload == b"\x00\x00\x00\x00"
+    assert reloaded.asset_dirs_raw[1] is not None and reloaded.asset_dirs_raw[1].payload == song.asset_dirs_raw[1].payload
+    assert reloaded.asset_dirs_raw[2] is not None and reloaded.asset_dirs_raw[2].payload == b"\x00\x00\x00\x00"
+
+    # Explicit INF2 (v245) preserves sparse None null slots verbatim
+    reloaded_inf2 = load_song_from_bytes(song.to_bytes(format_version=245))
+    assert isinstance(reloaded_inf2, FurnaceSong)
+    assert len(reloaded_inf2.asset_dirs_raw) == 3
+    assert reloaded_inf2.asset_dirs_raw[0] is None
+    assert reloaded_inf2.asset_dirs_raw[1] is not None
+    assert reloaded_inf2.asset_dirs_raw[2] is None
 
 
 def test_golden_furnace_v245_inf2_and_v254_modern() -> None:
@@ -204,9 +214,9 @@ def test_golden_ftm_classic_legacy_beta_0cc_and_dn() -> None:
     b_beta = s_beta.to_bytes()
     r_beta = load_song_from_bytes(b_beta)
     assert isinstance(r_beta, FTMSong)
-    # Canonical 0x0440 preserves 0.5.0b global tuning via 0CC PARAMS_EXTRA; only variant/tracker upgrade
-    assert r_beta.variant == "0cc" and r_beta.tracker == "0CC-FamiTracker"
-    assert [d.field for d in s_beta.diff(r_beta)] == ["tracker", "variant"]
+    # 0.5.0 beta round-trip preserves variant="ftm" and global tuning via PARAMS v8 (s_beta.diff(r_beta) == [])
+    assert r_beta.variant == "ftm" and r_beta.tracker == "FamiTracker"
+    assert s_beta.diff(r_beta) == []
     assert r_beta.global_semitone == 2 and r_beta.global_cent == -10
     assert r_beta.get_cell(0, 3, 0) == c_beta
     assert r_beta.diff(load_song_from_bytes(r_beta.to_bytes())) == []
@@ -306,6 +316,7 @@ def test_golden_ahx_v0_and_nonempty_track0_and_hvl_variants() -> None:
     assert s_hm.diff(load_song_from_bytes(s_hm.to_bytes())) == []
 
 
+@pytest.mark.oracle
 @pytest.mark.skipif(not (HVL2WAV_BIN and Path(HVL2WAV_BIN).is_file()), reason="hvl2wav not installed")
 @pytest.mark.parametrize(
     "name",
@@ -333,6 +344,10 @@ def test_golden_ahx_hvl_verified_in_hvl2wav(name: str) -> None:
             with wave.open(str(w_orig), "rb") as wf1, wave.open(str(w_saved), "rb") as wf2:
                 d1 = wf1.getnframes() / wf1.getframerate()
                 d2 = wf2.getnframes() / wf2.getframerate()
+                pcm1 = wf1.readframes(wf1.getnframes())
+                pcm2 = wf2.readframes(wf2.getnframes())
+            assert len(pcm1) > 0
+            assert hashlib.sha256(pcm1).hexdigest() == hashlib.sha256(pcm2).hexdigest()
             assert abs(d1 - d2) <= 0.025
             assert abs(song.get_duration(subsong=sub_idx) - d1) <= 0.025
 

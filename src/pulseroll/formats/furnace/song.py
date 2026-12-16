@@ -277,12 +277,72 @@ class FurnaceSong(Song):
             legato_set=legato_set,
         )
 
+    def _has_asymmetric_slot_speeds(self, subsong_idx: int, *, has_grooves: bool) -> bool:
+        """Return True if single-slot 09xx/0Fxx updates can observe or create asymmetric speed slots."""
+        sub = self.subsongs[subsong_idx]
+        if len(set(sub.speeds)) > 1:
+            return True
+        if has_grooves:
+            # In groove mode, 09xx selects a groove (resetting phase), while 0Fxx mutates slot 1 if >=2 slots.
+            multi_slot = len(sub.speeds) >= 2 or any(len(g) >= 2 for g in self.grooves)
+            if not multi_slot:
+                return False
+            for _ch, _tid, tr in sub.iter_unique_tracks():
+                for _r, cell in tr.iter_nonempty():
+                    for fx in cell.effects:
+                        if fx is not None and fx.code == "0F" and (fx.param or 0) >= 1:
+                            return True
+            return False
+
+        # Non-groove mode: scan per-(order, row) 09xx/0Fxx pairs across referenced orders.
+        any_09 = False
+        unpaired_or_mismatch = False
+        all_vals: set[int] = set(sub.speeds)
+        n_ch = sub.n_channels
+        tracks_banks = sub.tracks
+        for o in range(sub.n_orders):
+            row_speed_fx: dict[int, list[tuple[str, int]]] = {}
+            for ch in range(n_ch):
+                tid = sub.orders[o, ch]
+                track = tracks_banks[ch].get(tid)
+                if track is None:
+                    continue
+                for r, cell in track.iter_nonempty():
+                    if not cell.effects:
+                        continue
+                    for fx in cell.effects:
+                        if fx is None or fx.param is None:
+                            continue
+                        if fx.code == "09" and fx.param >= 1:
+                            any_09 = True
+                            all_vals.add(fx.param)
+                            row_speed_fx.setdefault(r, []).append(("09", fx.param))
+                        elif fx.code == "0F" and fx.param >= 1:
+                            all_vals.add(fx.param)
+                            row_speed_fx.setdefault(r, []).append(("0F", fx.param))
+            for items in row_speed_fx.values():
+                v09: int | None = None
+                v0f: int | None = None
+                for code, val in items:
+                    if code == "09":
+                        v09 = val
+                    else:
+                        v0f = val
+                if v09 is None or v0f is None or v09 != v0f:
+                    unpaired_or_mismatch = True
+        if len(all_vals) <= 1:
+            return False
+        if not any_09 and len(sub.speeds) == 1:
+            return False
+        return unpaired_or_mismatch
+
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]
         vt_num = sub.virtual_tempo_num if isinstance(sub, FurnaceSubsong) else 150
         vt_den = sub.virtual_tempo_den if isinstance(sub, FurnaceSubsong) else 150
         has_grooves = bool(self.grooves)
         grooves_tuple = tuple(tuple(g) for g in self.grooves)
+        slot_parity = self._has_asymmetric_slot_speeds(subsong_idx, has_grooves=has_grooves)
         state = {"speed_count": len(sub.speeds), "seen_09": False}
 
         def _rows_for(order_idx: int) -> int:
@@ -327,7 +387,12 @@ class FurnaceSong(Song):
             start_order=sub.start_order,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
-            state_key=lambda: (int(state["speed_count"]) >= 2) or ((not has_grooves) and bool(state["seen_09"])),
+            state_key=(
+                (lambda: (int(state["speed_count"]) >= 2) or ((not has_grooves) and bool(state["seen_09"])))
+                if slot_parity
+                else None
+            ),
+            slot_parity_sensitive=slot_parity,
         )
 
     def export_instrument(self, index: int) -> FurnaceInstrument:
@@ -373,5 +438,5 @@ class FurnaceSong(Song):
         raw = self._read_source_bytes(source, filename=filename)
         load_furnace_into(self, raw)
 
-    def to_bytes(self) -> bytes:
-        return serialize_furnace(self)
+    def to_bytes(self, *, format_version: int | None = None) -> bytes:
+        return serialize_furnace(self, format_version=format_version)
