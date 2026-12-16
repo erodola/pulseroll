@@ -354,7 +354,12 @@ class LSDJSong(Song):
         return insert_at
 
     def remove_subsong(self, idx: int) -> None:
-        """Remove subsong ``idx`` while keeping ``.sav`` projects and subsong arrays synchronized."""
+        """Remove subsong ``idx`` while keeping ``.sav`` projects and subsong arrays synchronized.
+
+        Note: When removing working RAM (``idx == 0``), the first archived project is promoted
+        into working RAM and ``active_project`` is cleared to ``None`` (working RAM without a
+        matching archived slot carries no wire project name in ``.sav``).
+        """
         if len(self._projects) <= 1:
             raise ValueError("Cannot remove the last remaining subsong.")
         target = validate_int(idx, min_value=0, max_value=len(self._projects) - 1, name="subsong")
@@ -363,9 +368,11 @@ class LSDJSong(Song):
         self._channel_steps.pop(target)
         if target == 0:
             # Promote the first remaining archived project into working RAM (slot=None)
+            # and always clear active_project so a different surviving slot's name never overwrites it.
             self._projects[0].slot = None
             self.title = self._projects[0].name
-        if self._active_project is not None and not any(
+            self._active_project = None
+        elif self._active_project is not None and not any(
             p.slot == self._active_project for p in self._projects[1:]
         ):
             self._active_project = None

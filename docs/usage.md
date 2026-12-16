@@ -86,7 +86,7 @@ song.remove_unused_instruments()
 
 ## Per-Format Creation & Editing Quick Reference
 
-All 11 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
+All 13 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
 
 | Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
 |---|---|---|---|---|---|
@@ -101,6 +101,8 @@ All 11 `Song` subclasses can be constructed directly from scratch with format-na
 | `RADSong` | `speed`, `bpm`, `slow_timer`, `description` | 3 chars (`"F06"`, `"D00"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*9`); `order_jumps` for `0x80\|target` jumps; no wire `title`/`author` |
 | `A2MSong` | `n_channels` (`1..20`), `n_rows`, `tempo`, `speed`, `flag_4op`, `title`, `author` | 3 chars (`"F06"`, `"ZC2"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*n_ch`); 2 FX cols; `order_jumps` synced across order edits |
 | `LSDJSong` | `name`, `tempo`, `format_version`, `container_format` (`"lsdsng"` / `"sav"`) | 3 chars (`"G01"`, `"H00"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`PU1`/`PU2`/`WAV`/`NOI`); Song -> Chain -> Phrase hierarchy; 64 fixed instruments, 256 4-bit waves, 32 tables/grooves; `.sav` banks hold working RAM (`subsongs[0]`) + up to 32 archived slots |
+| `UGESong` | `title`, `author`, `comment`, `ticks_per_row`, `timer_enabled`, `timer_divider` | 3 chars (`"C0F"`, `"B01"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`Duty 1`, `Duty 2`, `Wave`, `Noise`); shared 64-row pattern pool; 3×15 bank-typed `UGEInstrument` slots (`0..14` per bank; `0..44` across `song.instruments`) + v6 subpatterns; 16×32-nibble `UGEWave` wavetables; 16 routines |
+| `ArkosSong` | `title`, `author`, `composer`, `comment`, `psgs`, `initial_speed`, `replay_frequency_hz`, `n_rows` | 4 chars (`"V00F"`, `"G240"`) | `"off"` | `None` (unsupported) | Multi-PSG (`3×N` AY-3-8912 / YM2149F ch); 1–4 FX cols (lossless 12-bit via `arkos_effect()`); slot `0` reserved for RST (`"off"`), playable instruments `>= 1`; per-position variable heights, transposes, and `speed_tracks` / `event_tracks` |
 
 ## Multi-Subsong & Shared Track Pools
 
@@ -124,7 +126,7 @@ print(hvl.get_duration(subsong=0), hvl.get_duration(subsong=sub1))
 
 ## Lazy PCM, Wavetables & Optional NumPy
 
-Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`, `BTMADPCMSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`, `LSDJWave`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
+Samples (`SampleBuffer`, `FurnaceSample`, `FTMDPCMSample`, `DMFSample`, `BTMADPCMSample`) and wavetables (`Wavetable`, `FurnaceWavetable`, `DMFWavetable`, `LSDJWave`, `UGEWave`) remain undecoded until `.data`, `.to_floats()`, or `.to_numpy()` is accessed. Unedited binary payloads pass through losslessly on `to_bytes()` and `diff()`.
 
 ```python
 from pulseroll import SampleBuffer, Wavetable, as_pcm
@@ -263,7 +265,7 @@ json_text = song.to_json(indent=2, sort_keys=True, include_timing=True)
 
 ## Standard MIDI File (SMF Type 1) Export
 
-Export any song across all 11 formats to Standard MIDI File (Type 1) bytes or directly to a file or
+Export any song across all 13 formats to Standard MIDI File (Type 1) bytes or directly to a file or
 writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_midi()` /
 `save_song_midi()`), using pure Python stdlib with zero external dependencies.
 

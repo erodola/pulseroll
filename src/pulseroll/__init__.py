@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         ARKOS_MIXING_OUTPUTS,
         ARKOS_PSG_TYPES,
         ArkosArpeggio,
+        ArkosAutoSpread,
         ArkosInstrument,
         ArkosInstrumentCell,
         ArkosPattern,
@@ -317,6 +318,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "ARKOS_MIXING_OUTPUTS",
         "ARKOS_PSG_TYPES",
         "ArkosArpeggio",
+        "ArkosAutoSpread",
         "ArkosInstrument",
         "ArkosInstrumentCell",
         "ArkosPSGConfig",
@@ -552,6 +554,7 @@ __all__ = [
     "ARKOS_MIXING_OUTPUTS",
     "ARKOS_PSG_TYPES",
     "ArkosArpeggio",
+    "ArkosAutoSpread",
     "ArkosInstrument",
     "ArkosInstrumentCell",
     "ArkosPSGConfig",

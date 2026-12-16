@@ -233,6 +233,7 @@ def _schedule_row_actions(
 
     raw_cells = step.raw_cells
     extract_ctrl = song._extract_cell_note_controls
+    need_bare = type(song)._CELL_CONTROLS_NEED_BARE_NOTES
 
     if raw_cells is not None:
         if not raw_cells:
@@ -247,7 +248,11 @@ def _schedule_row_actions(
     for ch, c_order, c_row, cell in items:
         if ch < 0 or ch >= n_ch:
             continue
-        if cell.effects or (hold_inst_value is not None and cell.instrument == hold_inst_value):
+        if (
+            cell.effects
+            or (hold_inst_value is not None and cell.instrument == hold_inst_value)
+            or (need_bare and bool(cell.note))
+        ):
             ctrl = extract_ctrl(cell)
         else:
             ctrl = _EMPTY_CONTROLS

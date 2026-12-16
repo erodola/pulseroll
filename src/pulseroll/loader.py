@@ -52,11 +52,14 @@ def load_song(
         raise UnsupportedFormatError(f"Unsupported {detected.upper()} module ({label!r}): {details}")
 
     song = spec.factory()
+    prev_limit = song._max_decompressed_bytes
     song._preloaded = (source, data)
+    song._max_decompressed_bytes = limit
     try:
         song.load(source, filename=inner_name)
     finally:
         song._preloaded = None
+        song._max_decompressed_bytes = prev_limit
     return song
 
 

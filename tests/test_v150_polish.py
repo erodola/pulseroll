@@ -23,8 +23,8 @@ def test_lsdj_head_rejects_plain_text_and_sqlite_accepts_zero_bookmark_sav() -> 
 
     # Valid .sav with zeroed bookmarks (0x00*16) and high KIT/NOISE notes must still pass
     sav_bytes = bytearray((FIXTURES_DIR / "lsdj_bank_multi.sav").read_bytes())
-    # Zero out bookmarks at 0x03F0..0x0400 in working RAM
-    sav_bytes[0x03F0:0x0400] = b"\x00" * 16
+    # Zero out bookmarks at actual LSDJ working RAM offset 0x0FF0..0x1000
+    sav_bytes[0x0FF0:0x1000] = b"\x00" * 16
     assert _might_be_lsdj_head(bytes(sav_bytes[:4096]), "ram.bin")
     assert detect_format_from_bytes(bytes(sav_bytes), filename="ram.bin") == "lsdj"
 
@@ -32,10 +32,14 @@ def test_lsdj_head_rejects_plain_text_and_sqlite_accepts_zero_bookmark_sav() -> 
 def test_lsdj_remove_subsong_0_clears_dangling_active_project() -> None:
     song = LSDJSong.from_file(FIXTURES_DIR / "lsdj_bank_multi.sav")
     assert len(song.subsongs) >= 2
-    song._active_project = 99  # point to a non-existent archived slot
+    # Even if active_project points to a surviving archived slot (e.g., slot 1),
+    # removing working RAM (subsong 0) must clear _active_project to None so the
+    # promoted slot 0 does not get renamed to slot 1 on .sav round-trip.
+    surviving_slot = song._projects[-1].slot
+    assert surviving_slot is not None
+    song._active_project = surviving_slot
     song.remove_subsong(0)
     assert song._active_project is None
-    # Round-trip save must succeed cleanly
     raw = song.to_sav_bytes()
     assert len(raw) == 131_072
 

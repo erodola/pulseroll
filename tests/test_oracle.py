@@ -397,12 +397,12 @@ def test_oracle_furnace_ftm_dnm_and_dmf_roundtrip_wav_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Independent mido SMF oracle across all 11 formats
+# 4. Independent mido SMF oracle across all 13 formats
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.oracle
-def test_oracle_mido_smf_validity_all_11_formats() -> None:
+def test_oracle_mido_smf_validity_all_13_formats() -> None:
     mido = pytest.importorskip("mido")
 
     for label, song_obj in _build_oracle_midi_songs():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from ..._validation import parse_note, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
@@ -59,6 +59,7 @@ class UGESong(Song):
     _EFFECT_DECODER = staticmethod(decode_uge_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
+    _DIFF_SKIP = frozenset({"format_version"})
     _DIFF_PROPERTIES = ("comment", "ticks_per_row", "timer_enabled", "timer_divider", "routines")
 
     def __init__(
@@ -187,7 +188,7 @@ class UGESong(Song):
 
     @duty_instruments.setter
     def duty_instruments(self, value: list[UGEInstrument]) -> None:
-        self._validate_bank_list(value, "duty_instruments")
+        self._validate_bank_list(value, "duty_instruments", "duty")
         self._duty_instruments = value
 
     @property
@@ -197,7 +198,7 @@ class UGESong(Song):
 
     @wave_instruments.setter
     def wave_instruments(self, value: list[UGEInstrument]) -> None:
-        self._validate_bank_list(value, "wave_instruments")
+        self._validate_bank_list(value, "wave_instruments", "wave")
         self._wave_instruments = value
 
     @property
@@ -207,11 +208,11 @@ class UGESong(Song):
 
     @noise_instruments.setter
     def noise_instruments(self, value: list[UGEInstrument]) -> None:
-        self._validate_bank_list(value, "noise_instruments")
+        self._validate_bank_list(value, "noise_instruments", "noise")
         self._noise_instruments = value
 
     @staticmethod
-    def _validate_bank_list(value: object, name: str) -> None:
+    def _validate_bank_list(value: object, name: str, expected_type: str) -> None:
         if not isinstance(value, list):
             raise TypeError(f"Expected list[UGEInstrument] for {name}, got {type(value).__name__}.")
         if len(value) != UGE_INSTRUMENTS_PER_BANK:
@@ -219,6 +220,10 @@ class UGESong(Song):
         for i, item in enumerate(value):
             if not isinstance(item, UGEInstrument):
                 raise TypeError(f"Expected UGEInstrument at {name}[{i}], got {type(item).__name__}.")
+            if item.instrument_type != expected_type:
+                raise ValueError(
+                    f"{name}[{i}] must have instrument_type={expected_type!r}, got {item.instrument_type!r}."
+                )
 
     @property
     def instruments(self) -> list[UGEInstrument]:
@@ -233,12 +238,15 @@ class UGESong(Song):
             raise TypeError(f"Expected list[UGEInstrument] for instruments, got {type(value).__name__}.")
         if len(value) != 45:
             raise ValueError(f"UGE instruments must contain exactly 45 entries (15 duty + 15 wave + 15 noise), got {len(value)}.")
-        for i, item in enumerate(value):
-            if not isinstance(item, UGEInstrument):
-                raise TypeError(f"Expected UGEInstrument at instruments[{i}], got {type(item).__name__}.")
-        self._duty_instruments = list(value[0:15])
-        self._wave_instruments = list(value[15:30])
-        self._noise_instruments = list(value[30:45])
+        duty_slice = list(value[0:15])
+        wave_slice = list(value[15:30])
+        noise_slice = list(value[30:45])
+        self._validate_bank_list(duty_slice, "duty_instruments", "duty")
+        self._validate_bank_list(wave_slice, "wave_instruments", "wave")
+        self._validate_bank_list(noise_slice, "noise_instruments", "noise")
+        self._duty_instruments = duty_slice
+        self._wave_instruments = wave_slice
+        self._noise_instruments = noise_slice
 
     @property
     def wavetables(self) -> list[UGEWave]:
@@ -264,6 +272,106 @@ class UGESong(Song):
     def remove_subsong(self, idx: int) -> None:
         raise NotImplementedError("hUGETracker .uge files contain a single song (no multi-subsong support).")
 
+    @staticmethod
+    def _bank_instrument_offset(channel: int) -> int:
+        if channel < 2:
+            return 0
+        if channel == 2:
+            return UGE_INSTRUMENTS_PER_BANK
+        return 2 * UGE_INSTRUMENTS_PER_BANK
+
+    def get_used_instruments(
+        self,
+        *,
+        scope: Literal["order", "reachable", "all"] = "order",
+        order: Literal["sorted", "first_use"] = "sorted",
+        subsong: int | None = None,
+    ) -> list[int]:
+        """Return 45-slot bank-offset instrument indices (``0..14`` Duty, ``15..29`` Wave, ``30..44`` Noise)."""
+        if scope not in ("order", "reachable", "all"):
+            raise ValueError(f"Invalid scope {scope!r}; expected 'order', 'reachable', or 'all'.")
+        if order not in ("sorted", "first_use"):
+            raise ValueError(f"Invalid order {order!r}; expected 'sorted' or 'first_use'.")
+
+        _, sub = self._resolve_subsong(subsong)
+        seen: list[int] = []
+        seen_set: set[int] = set()
+
+        def _record(ch: int, inst: int | None) -> None:
+            if inst is None or not (0 <= inst < UGE_INSTRUMENTS_PER_BANK):
+                return
+            slot = self._bank_instrument_offset(ch) + inst
+            if slot not in seen_set:
+                seen_set.add(slot)
+                seen.append(slot)
+
+        if scope == "reachable":
+            for row_view in self._iter_reachable_rows_for_used(subsong):
+                for cell_view in row_view.cells:
+                    _record(cell_view.channel, cell_view.instrument)
+        elif scope == "order":
+            for o in range(sub.start_order, self._effective_n_orders(sub)):
+                if order == "first_use":
+                    hits: list[tuple[int, int, int]] = []
+                    for ch in range(UGE_CHANNEL_COUNT):
+                        tr = sub.get_track_at(o, ch)
+                        if tr is None:
+                            continue
+                        for r, cell in tr.iter_nonempty():
+                            if cell.instrument is not None:
+                                hits.append((r, ch, cell.instrument))
+                    hits.sort()
+                    for _, ch, inst in hits:
+                        _record(ch, inst)
+                else:
+                    for ch in range(UGE_CHANNEL_COUNT):
+                        tr = sub.get_track_at(o, ch)
+                        if tr is None:
+                            continue
+                        for _, cell in tr.iter_nonempty():
+                            _record(ch, cell.instrument)
+        else:  # all: map each pattern ID to every channel that references it (default Duty if unreferenced)
+            pat_channels: dict[int, set[int]] = {}
+            for o in range(sub.n_orders):
+                for ch in range(UGE_CHANNEL_COUNT):
+                    pid = sub.orders.get(o, ch)
+                    pat_channels.setdefault(pid, set()).add(ch)
+            for pid, tr in sorted(self.track_pool.items()):
+                channels = sorted(pat_channels.get(pid, {0}))
+                for _, cell in tr.iter_nonempty():
+                    if cell.instrument is not None:
+                        for ch in channels:
+                            _record(ch, cell.instrument)
+
+        if order == "sorted":
+            seen.sort()
+        return seen
+
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove unreferenced patterns and remap ``_raw_cell_volumes`` and ``_pattern_key_order``."""
+        mapping = super().remove_unused_tracks(subsong=subsong)
+        # In shared_track_pool mode, all channels share the same old_pid -> new_pid mapping
+        pid_remap: dict[int, int] = {old_pid: new_pid for (_ch, old_pid), new_pid in mapping.items()}
+        if self._raw_cell_volumes:
+            new_vols: dict[tuple[int, int], int] = {}
+            for (old_pid, row), vol in self._raw_cell_volumes.items():
+                if old_pid in pid_remap:
+                    new_vols[(pid_remap[old_pid], row)] = vol
+            self._raw_cell_volumes = new_vols
+        new_order: list[int] = []
+        seen_new: set[int] = set()
+        for old_pid in self._pattern_key_order:
+            if old_pid in pid_remap:
+                npid = pid_remap[old_pid]
+                if npid not in seen_new:
+                    seen_new.add(npid)
+                    new_order.append(npid)
+        for npid in sorted(self.track_pool):
+            if npid not in seen_new:
+                new_order.append(npid)
+        self._pattern_key_order = new_order
+        return mapping
+
     def remove_unused_instruments(self) -> dict[int, int]:
         """Reset unreferenced instrument slots per channel bank while preserving fixed 15-slot bank layout."""
         sub = self.subsongs[0]
@@ -288,7 +396,11 @@ class UGESong(Song):
                 )
             if i not in used_noise:
                 self._noise_instruments[i] = UGEInstrument(instrument_type="noise", initial_volume=15, counter_step=15)
-        kept = sorted(used_duty | used_wave | used_noise)
+        kept = sorted(
+            used_duty
+            | {UGE_INSTRUMENTS_PER_BANK + i for i in used_wave}
+            | {2 * UGE_INSTRUMENTS_PER_BANK + i for i in used_noise}
+        )
         return {i: i for i in kept}
 
     def _coerce_effect(self, effect: object) -> Effect | None:
@@ -358,10 +470,12 @@ class UGESong(Song):
             code = fx.code.upper()
             p = 0 if fx.param is None else fx.param
             if code == "7":
-                note_delay = p
+                # hUGEDriver.asm:1338-1346: 700 (delay 0) never triggers the note on this row
+                note_delay = 257 if p == 0 else p
             elif code == "E":
                 note_cut = p
-            elif code == "3" and p > 0:
+            elif code == "3":
+                # hUGEDriver.asm:1413-1416: 3xx suppresses note retrigger even when xx == 0
                 tone_porta = True
         return _CellNoteControls(
             note_delay=note_delay,
@@ -399,8 +513,16 @@ class UGESong(Song):
         for fx in reversed(ev.effects):
             if fx.code.upper() == "C" and fx.param is not None:
                 if channel == 2:
-                    lvl = (fx.param >> 5) & 0x03 if fx.param > 3 else fx.param
-                    return nr32_vel[lvl]
+                    # hUGEDriver.asm:945-996 (.set_chn_3_vol) & utils.pas:111-116:
+                    # swap nibbles of param then quantize against 0xA0 / 0x50 / 0x00.
+                    a = ((fx.param & 0x0F) << 4) | ((fx.param >> 4) & 0x0F)
+                    if a >= 0xA0:
+                        return 127
+                    if a >= 0x50:
+                        return 64
+                    if a > 0:
+                        return 32
+                    return 1
                 vol = fx.param & 0x0F
                 return max(1, round(vol * 127 / 15)) if vol > 0 else 1
         if ev.instrument is not None and 0 <= ev.instrument < UGE_INSTRUMENTS_PER_BANK:

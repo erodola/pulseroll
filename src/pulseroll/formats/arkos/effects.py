@@ -11,7 +11,7 @@ using a 2-character code ``<letter><high_nibble>`` and an 8-bit ``param`` byte
 from __future__ import annotations
 
 from ..._validation import validate_int
-from ...effects import Effect
+from ...effects import Effect, EffectInfo
 
 __all__ = [
     "ARKOS_EFFECT_LETTERS",
@@ -19,6 +19,7 @@ __all__ = [
     "ARKOS_MAX_EFFECT_COLUMNS",
     "arkos_effect",
     "decode_arkos_effect",
+    "decode_arkos_effect_info",
     "decode_legacy_hex_value",
     "effect_digit_count",
 ]
@@ -57,6 +58,8 @@ _LETTER_DIGITS: dict[str, int] = {letter: digits for letter, digits in _NAME_SPE
 
 def effect_digit_count(name_or_letter: str) -> int:
     """Return the hex-digit width (1, 2, or 3) of an Arkos effect name or letter, or ``0``."""
+    if not isinstance(name_or_letter, str):
+        raise TypeError(f"Expected str for name_or_letter, got {type(name_or_letter).__name__}.")
     if name_or_letter in _NAME_SPEC:
         return _NAME_SPEC[name_or_letter][1]
     upper = name_or_letter.upper()
@@ -90,6 +93,8 @@ def arkos_effect(name: str, logical_value: int = 0) -> Effect:
         Effect parameter value within the effect's digit range (``0..0xF`` for
         1-digit, ``0..0xFF`` for 2-digit, ``0..0xFFF`` for 3-digit effects).
     """
+    if not isinstance(name, str):
+        raise TypeError(f"Expected str for Arkos effect name, got {type(name).__name__}.")
     spec = _NAME_SPEC.get(name)
     if spec is None:
         upper = name.upper()
@@ -110,6 +115,8 @@ def decode_arkos_effect(effect: Effect) -> tuple[str, int]:
 
     Raises :class:`ValueError` if ``effect`` is not a valid Arkos Tracker effect.
     """
+    if not isinstance(effect, Effect):
+        raise TypeError(f"Expected Effect, got {type(effect).__name__}.")
     code = effect.code.upper()
     if len(code) != 2:
         raise ValueError(f"Arkos effect code must be 2 characters (<letter><hi_nibble>), got {effect.code!r}.")
@@ -132,10 +139,35 @@ def decode_arkos_effect(effect: Effect) -> tuple[str, int]:
     return name, val
 
 
+def decode_arkos_effect_info(effect: Effect) -> EffectInfo:
+    """Decode an Arkos :class:`~pulseroll.Effect` into a structured :class:`~pulseroll.EffectInfo`."""
+    try:
+        name, val = decode_arkos_effect(effect)
+    except (TypeError, ValueError):
+        return EffectInfo(
+            raw=effect.raw(),
+            code=effect.code,
+            param=effect.param,
+            x=effect.x,
+            y=effect.y,
+            name=None,
+            value=effect.param,
+        )
+    return EffectInfo(
+        raw=effect.raw(),
+        code=effect.code.upper(),
+        param=effect.param,
+        x=effect.x,
+        y=effect.y,
+        name=name,
+        value=val,
+    )
+
+
 def is_valid_arkos_effect(effect: Effect) -> bool:
     """Return True if ``effect`` is a valid Arkos Tracker effect."""
     try:
         decode_arkos_effect(effect)
         return True
-    except ValueError:
+    except (TypeError, ValueError):
         return False

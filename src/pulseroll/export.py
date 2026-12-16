@@ -63,6 +63,7 @@ _AUDIO_BUFFER_FIELDS: frozenset[str] = frozenset({
     "data",
     "waveform",
     "pcm",
+    "pcm_u8",
     "raw_data",
     "raw_payload",
     "sample_data",

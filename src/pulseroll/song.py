@@ -84,6 +84,7 @@ class Song(ABC):
     IMMUTABLE_SHARED_TRACK_ZERO: bool = False
     _HOLD_INSTRUMENT_VALUE: int | None = None
     _MIDI_PITCH_BEND_RESETS_ON_NOTE: ClassVar[bool] = False
+    _CELL_CONTROLS_NEED_BARE_NOTES: ClassVar[bool] = False
     _EFFECT_DECODER: ClassVar[staticmethod[[Effect], EffectInfo] | None] = None
 
     def __init__(

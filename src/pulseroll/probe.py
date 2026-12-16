@@ -53,6 +53,7 @@ class _FormatSpec:
     needs_extended_head: bool = False
     might_match_head: Callable[[bytes, str], bool] | None = None
     ambiguous_extensions: tuple[str, ...] = ()
+    probe_bounded: Callable[[str, bytes, int], ProbeResult] | None = None
 
 
 _INITIAL_PEEK_BYTES = 4096
@@ -232,11 +233,16 @@ def _probe_data(
             res = _containers.attach_container_meta(res, container_kind, archive_member)
         return res
 
+    def _run_probe(spec: _FormatSpec, target_name: str, payload: bytes) -> ProbeResult:
+        if spec.probe_bounded is not None:
+            return spec.probe_bounded(target_name, payload, max_decompressed_bytes)
+        return spec.probe(target_name, payload)
+
     first_damaged: ProbeResult | None = None
     for spec in _REGISTRY:
         if not spec.check_damaged(data):
             continue
-        res = spec.probe(name or display_path, data)
+        res = _run_probe(spec, name or display_path, data)
         if res.supported:
             return _finalize(res)
         if first_damaged is None:
@@ -249,7 +255,7 @@ def _probe_data(
     if lower:
         for spec in _REGISTRY:
             if lower.endswith(spec.extensions):
-                return _finalize(spec.probe(name or display_path, data))
+                return _finalize(_run_probe(spec, name or display_path, data))
 
     meta: dict[str, object] = {}
     if container_kind is not None:
@@ -440,7 +446,7 @@ def _probe_stream(
         )
 
     if insp.unwrapped is not None:
-        res = _probe_data(display, insp.data, insp.name, _allow_container=False)
+        res = _probe_data(display, insp.data, insp.name, max_decompressed_bytes=limit, _allow_container=False)
         return _containers.attach_container_meta(res, insp.unwrapped.container, insp.unwrapped.archive_member)
 
     if insp.exceeded:
