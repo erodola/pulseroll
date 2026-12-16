@@ -656,20 +656,7 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                     # Legacy GB (< v18) stored a software volume macro instead of
                     # hardware envelope registers; preserve vol_macro losslessly while
                     # also populating fallback DMFGBParams for v18+ inspection.
-                    vals = vol_macro.values
-                    if vals:
-                        env_vol = max(0, min(15, vals[0]))
-                        env_dir = 1 if (len(vals) > 1 and vals[0] < vals[1]) else 0
-                        env_len = 0 if len(vals) == 1 else 2
-                        sound_len = min(64, len(vals) * 2) if vals[-1] == 0 else 64
-                        gb_params = DMFGBParams(
-                            env_vol=env_vol,
-                            env_dir=env_dir,
-                            env_len=env_len,
-                            sound_len=sound_len,
-                        )
-                    else:
-                        gb_params = DMFGBParams()
+                    gb_params = _derive_legacy_gb_params(vol_macro)
             instruments.append(
                 DMFInstrument(
                     name=iname,
@@ -941,21 +928,38 @@ def _validate_u8(val: object, name: str, *, min_value: int = 0, max_value: int =
     return validate_format_int(val, min_value=min_value, max_value=max_value, name=name)
 
 
+def _derive_legacy_gb_params(vol_macro: DMFMacro) -> DMFGBParams:
+    """Derive fallback v18+ ``DMFGBParams`` from a legacy (< v18) GB ``vol_macro``."""
+    vals = vol_macro.values
+    if vals:
+        env_vol = max(0, min(15, vals[0]))
+        env_dir = 1 if (len(vals) > 1 and vals[0] < vals[1]) else 0
+        env_len = 0 if len(vals) == 1 else 2
+        sound_len = min(64, len(vals) * 2) if vals[-1] == 0 else 64
+        return DMFGBParams(
+            env_vol=env_vol,
+            env_dir=env_dir,
+            env_len=env_len,
+            sound_len=sound_len,
+        )
+    return DMFGBParams()
+
+
 def _select_save_version(song: DMFSong, system_id: int) -> int:
     sys_info = get_dmf_system(system_id)
     assert sys_info is not None
     has_pat_names = any(name for name in song.pattern_names.values())
     has_sample_cuts = any(s.cut_start is not None or s.cut_end is not None for s in song.samples)
-    if (
-        system_id == DMF_SYSTEM_GB
-        and any(inst.vol_macro.values for inst in song.instruments)
-        and not has_pat_names
-        and not has_sample_cuts
-        and not song.samples
-        and song.subsongs[0].n_rows <= 255
-    ):
-        # Preserve legacy Game Boy software volume macros losslessly as DMF v17.
-        return 17
+    if system_id == DMF_SYSTEM_GB and any(inst.vol_macro.values for inst in song.instruments):
+        for idx, inst in enumerate(song.instruments):
+            if inst.gb is not None and inst.gb != _derive_legacy_gb_params(inst.vol_macro):
+                raise FormatError(
+                    f"Cannot serialize a Game Boy DMF module mixing legacy v17 vol_macro instruments "
+                    f"with custom v18+ DMFGBParams (instrument {idx}: {inst.name!r})."
+                )
+        if not has_pat_names and not has_sample_cuts and not song.samples and song.subsongs[0].n_rows <= 255:
+            # Preserve legacy Game Boy software volume macros losslessly as DMF v17.
+            return 17
     version = max(CANONICAL_DMF_VERSION, sys_info.min_save_version)
     if has_pat_names:
         version = max(version, 25)

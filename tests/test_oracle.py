@@ -1,4 +1,4 @@
-"""External ground-truth oracle test tier (#167).
+"""External ground-truth oracle test tier (#167, #170).
 
 Verifies ``pulseroll`` save compatibility, bit-exact PCM WAV parity, playback
 timing accuracy, and Standard MIDI File (SMF) validity against independent
@@ -11,8 +11,8 @@ reference tools when installed:
   independent SMF Type 1 structural, stuck-note, range, and duration validation
   across all 10 supported tracker formats.
 
-All tests are marked ``@pytest.mark.oracle`` and auto-skip cleanly when their
-external oracle binary or optional package is absent. Run with::
+All oracle tests are marked ``@pytest.mark.oracle`` and auto-skip cleanly when
+their external oracle binary or optional package is absent. Run with::
 
     FURNACE=/path/to/furnace HVL2WAV=/path/to/hvl2wav pytest -m oracle
 """
@@ -45,6 +45,7 @@ from pulseroll import (
     GoatTrackerSong,
     HVLSong,
     RADSong,
+    Song,
     VT2Song,
     get_loop_info,
     load_song,
@@ -53,7 +54,30 @@ from pulseroll.formats.furnace.instruments import FMFeature, FMOperator, GBFeatu
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FURNACE_BIN = os.environ.get("FURNACE") or os.environ.get("FURNACE_BIN") or shutil.which("furnace") or ""
-CORPUS_DIR = os.environ.get("PULSEROLL_CORPUS_DIR") or ""
+
+_ORACLE_CROSS_FIXTURES: tuple[str, ...] = (
+    "ftm_0440_classic.ftm",
+    "zerocc_echo_s5b.0cc",
+    "dn_0440_standard_magic.dnm",
+    "dn_050_21byte_magic.dnm",
+    "dmf_v17_gb_legacy.dmf",
+    "dmf_v18_c64_legacy.dmf",
+    "dmf_v24_genesis.dmf",
+    "dmf_v27_genesis_cuts.dmf",
+)
+
+_ORACLE_MIDI_FIXTURES: tuple[str, ...] = (
+    "furnace_v157_ins2_adir.fur",
+    "ftm_0440_classic.ftm",
+    "ahx_v0_thx0.ahx",
+    "hvl_v0_basic.hvl",
+    "dmf_v27_genesis_cuts.dmf",
+    "vt2_standard_cyrillic.vt2",
+    "gt2_gts5_mono.sng",
+    "btm_v161_standard.btm",
+    "rad_v21_opl3_riffs.rad",
+    "a2m_v3_lzss_legacy.a2m",
+)
 
 
 def _render_furnace_wav(
@@ -66,6 +90,8 @@ def _render_furnace_wav(
     """Render ``mod_path`` via Furnace CLI and return ``(pcm_sha256, duration_seconds)``."""
     cmd = [
         FURNACE_BIN,
+        "-noreport",
+        "-nostatus",
         "-loglevel",
         "error",
         "-loops",
@@ -76,7 +102,7 @@ def _render_furnace_wav(
         str(wav_path),
         str(mod_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, (
         f"Furnace CLI failed (rc={proc.returncode}) on {mod_path.name}:\n"
         f"stdout={proc.stdout}\nstderr={proc.stderr}"
@@ -95,6 +121,121 @@ def _require_furnace() -> None:
         pytest.skip("Furnace CLI binary not installed (set FURNACE=/path/to/furnace)")
 
 
+def _build_synthetic_fur_cases() -> list[tuple[str, FurnaceSong]]:
+    s_nes = FurnaceSong(title="Oracle NES", chips=[FurnaceChip(0x06, 5)], n_rows=16, tick_hz=60.0, speeds=(6,))
+    s_nes.grooves = [[5, 3]]
+    s_nes.instruments = [FurnaceInstrument(name="Pulse", type=0)]
+    s_nes.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15, effects=[Effect("09", 0)])
+    s_nes.set_cell(0, 4, 0, note="E-4", instrument=0, volume=12)
+    s_nes.set_cell(0, 8, 0, note="G-4", instrument=0, volume=10)
+    s_nes.set_cell(0, 12, 0, note="off")
+    s_nes.add_subsong("Sub2")
+    s_nes.current_subsong = 1
+    s_nes.subsong.virtual_tempo_num = 120
+    s_nes.subsong.virtual_tempo_den = 150
+    s_nes.set_cell(0, 0, 0, note="A-4", instrument=0, volume=14)
+    s_nes.current_subsong = 0
+
+    s_fm = FurnaceSong(title="Oracle FM", chips=[FurnaceChip(0x83, 6)], n_rows=8, tick_hz=60.0, speeds=(6,))
+    s_fm.instruments = [
+        FurnaceInstrument(
+            name="LeadFM",
+            type=1,
+            fm=FMFeature(alg=4, fb=5, operators=[FMOperator(tl=16, ar=31, dr=8, sl=4, rr=6)] * 4),
+        )
+    ]
+    s_fm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=127)
+    s_fm.set_cell(0, 4, 0, note="D-4", instrument=0, volume=100)
+
+    s_gb = FurnaceSong(title="Oracle GB", chips=[FurnaceChip(0x04, 4)], n_rows=8, tick_hz=60.0, speeds=(6,))
+    s_gb.instruments = [FurnaceInstrument(name="GBLead", type=2, gb=GBFeature(env_vol=15, env_len=2))]
+    s_gb.set_cell(0, 0, 0, note="G-4", instrument=0, volume=15)
+
+    return [("nes", s_nes), ("fm", s_fm), ("gb", s_gb)]
+
+
+def _build_synthetic_dn_case() -> FTMSong:
+    ftm = FTMSong(variant="dn", n_rows=16, speed=6, tempo=150)
+    ftm.grooves = {0: [5, 3]}
+    ftm.samples = [FTMDPCMSample(index=0, name="Kick", raw_payload=b"\xaa\x55" * 16)]
+    ins = FTMInstrument(index=0, name="Lead")
+    ins.dpcm_keymap[36] = (1, 15, 0)
+    ftm.instruments = [ins]
+    ftm.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("O", 0)])
+    ftm.set_cell(0, 4, 0, note="E-4", instrument=0, effects=[Effect("L", 2)])
+    ftm.set_cell(0, 0, 3, note="7-#", instrument=0)
+    ftm.set_cell(0, 4, 3, note="6-#1", instrument=0)
+    ftm.set_cell(0, 0, 4, note="C-3", instrument=0)
+    return ftm
+
+
+def _build_oracle_midi_songs() -> list[tuple[str, Song]]:
+    songs: list[tuple[str, Song]] = []
+
+    fur = FurnaceSong(n_rows=8, speeds=(6,))
+    fur.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15, effects=[Effect("E5", 0x90)])
+    fur.set_cell(0, 4, 0, note="E-4", instrument=0, volume=12)
+    songs.append(("fur", fur))
+
+    ftm = FTMSong(n_rows=8, speed=6, tempo=150)
+    ftm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
+    ftm.set_cell(0, 4, 3, note="7-#", instrument=0)
+    songs.append(("ftm", ftm))
+
+    ahx = AHXSong(n_rows=8)
+    ahx.subsong.orders[0, 0] = 1
+    ahx.subsong.orders[0, 1] = 2
+    ahx.set_cell(0, 0, 0, note="C-4", instrument=0)
+    ahx.set_cell(0, 4, 1, note="G-4", instrument=0)
+    songs.append(("ahx", ahx))
+
+    hvl = HVLSong(n_channels=4, n_rows=8)
+    hvl.subsong.orders[0, 0] = 1
+    hvl.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("hvl", hvl))
+
+    dmf = DMFSong(n_rows=8, tick_time_1=6, tick_time_2=6)
+    dmf.set_cell(0, 0, 0, note="A-4", instrument=0, volume=15)
+    songs.append(("dmf", dmf))
+
+    vt2 = VT2Song(n_rows=8, speed=6)
+    vt2.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
+    songs.append(("vt2", vt2))
+
+    gt = GoatTrackerSong(n_channels=3, n_rows=8)
+    gt.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("sng", gt))
+
+    btm = BambooTrackerSong(n_rows=8)
+    btm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
+    songs.append(("btm", btm))
+
+    rad = RADSong(speed=6)
+    rad.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("rad", rad))
+
+    a2m = A2MSong(n_channels=9, n_rows=8, tempo=50, speed=6)
+    a2m.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("a2m", a2m))
+
+    for fixture_name in _ORACLE_MIDI_FIXTURES:
+        songs.append((fixture_name, load_song(FIXTURES_DIR / fixture_name)))
+
+    return songs
+
+
+def test_oracle_builders_and_fixture_paths_valid() -> None:
+    """Always-on smoke check ensuring every oracle builder and fixture path stays valid without external tools."""
+    for _, fur_mod in _build_synthetic_fur_cases():
+        assert len(fur_mod.to_bytes()) > 32
+    assert len(_build_synthetic_dn_case().to_bytes()) > 32
+    for fname in (*_ORACLE_CROSS_FIXTURES, *_ORACLE_MIDI_FIXTURES, "furnace_v55_legacy_patr.fur"):
+        assert (FIXTURES_DIR / fname).is_file(), f"Missing oracle fixture: {fname}"
+    for label, song_obj in _build_oracle_midi_songs():
+        mid = song_obj.to_midi(max_loops=1)
+        assert mid.startswith(b"MThd"), f"{label}: invalid SMF header"
+
+
 # ---------------------------------------------------------------------------
 # 1. Furnace CLI oracle: .fur round-trip compatibility & bit-exact WAV parity
 # ---------------------------------------------------------------------------
@@ -107,45 +248,14 @@ def test_oracle_furnace_fur_roundtrip_and_edit_wav_parity() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        # Synthetic Furnace modules covering NES, FM (YM2612), GB, grooves, virtual tempo, multi-subsong
-        s_nes = FurnaceSong(title="Oracle NES", chips=[FurnaceChip(0x06, 5)], n_rows=16, tick_hz=60.0, speeds=(6,))
-        s_nes.grooves = [[5, 3]]
-        s_nes.instruments = [FurnaceInstrument(name="Pulse", type=0)]
-        s_nes.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15, effects=[Effect("09", 0)])
-        s_nes.set_cell(0, 4, 0, note="E-4", instrument=0, volume=12)
-        s_nes.set_cell(0, 8, 0, note="G-4", instrument=0, volume=10)
-        s_nes.set_cell(0, 12, 0, note="off")
-        s_nes.add_subsong("Sub2")
-        s_nes.current_subsong = 1
-        s_nes.subsong.virtual_tempo_num = 120
-        s_nes.subsong.virtual_tempo_den = 150
-        s_nes.set_cell(0, 0, 0, note="A-4", instrument=0, volume=14)
-        s_nes.current_subsong = 0
-
-        s_fm = FurnaceSong(title="Oracle FM", chips=[FurnaceChip(0x83, 6)], n_rows=8, tick_hz=60.0, speeds=(6,))
-        s_fm.instruments = [
-            FurnaceInstrument(
-                name="LeadFM",
-                type=1,
-                fm=FMFeature(alg=4, fb=5, operators=[FMOperator(tl=16, ar=31, dr=8, sl=4, rr=6)] * 4),
-            )
-        ]
-        s_fm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=127)
-        s_fm.set_cell(0, 4, 0, note="D-4", instrument=0, volume=100)
-
-        s_gb = FurnaceSong(title="Oracle GB", chips=[FurnaceChip(0x04, 4)], n_rows=8, tick_hz=60.0, speeds=(6,))
-        s_gb.instruments = [FurnaceInstrument(name="GBLead", type=2, gb=GBFeature(env_vol=15, env_len=2))]
-        s_gb.set_cell(0, 0, 0, note="G-4", instrument=0, volume=15)
-
         test_cases: list[tuple[str, Path]] = []
-        for tag, mod in (("nes", s_nes), ("fm", s_fm), ("gb", s_gb)):
+        for tag, mod in _build_synthetic_fur_cases():
             p = tmp_dir / f"orig_{tag}.fur"
             mod.save(p)
             test_cases.append((tag, p))
 
-        # Include stable-version golden fixtures
-        for fname in ("furnace_v55_legacy_patr.fur", "furnace_v157_ins2_adir.fur"):
-            test_cases.append((fname, FIXTURES_DIR / fname))
+        # Legacy v55 golden fixture (preserves format_version=55 for bit-exact WAV parity)
+        test_cases.append(("furnace_v55_legacy_patr.fur", FIXTURES_DIR / "furnace_v55_legacy_patr.fur"))
 
         for label, orig_path in test_cases:
             song = load_song(orig_path)
@@ -165,6 +275,12 @@ def test_oracle_furnace_fur_roundtrip_and_edit_wav_parity() -> None:
             edited_path = tmp_dir / f"edit_{label}.fur"
             edited.save(edited_path)
             _render_furnace_wav(edited_path, tmp_dir / f"{label}_edit.wav")
+
+        # Synthetic null-slot ADIR fixture (original has assetDirPtr[0]=0 which Furnace rejects):
+        # pulseroll's saved copy repairs null ADIR slots with valid empty ADIR blocks and renders cleanly!
+        repaired_path = tmp_dir / "repaired_v157_adir.fur"
+        load_song(FIXTURES_DIR / "furnace_v157_ins2_adir.fur").save(repaired_path)
+        _render_furnace_wav(repaired_path, tmp_dir / "repaired_v157_adir.wav")
 
 
 # ---------------------------------------------------------------------------
@@ -236,31 +352,10 @@ def test_oracle_furnace_ftm_dnm_and_dmf_roundtrip_wav_parity() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
-        # Synthetic Dn-FamiTracker song with Oxx groove, L/T effects, NES noise notes (0-#..F-# and high oct), DPCM
-        ftm = FTMSong(variant="dn", n_rows=16, speed=6, tempo=150)
-        ftm.grooves = {0: [5, 3]}
-        ftm.samples = [FTMDPCMSample(index=0, name="Kick", raw_payload=b"\xaa\x55" * 16)]
-        ins = FTMInstrument(index=0, name="Lead")
-        ins.dpcm_keymap[36] = (1, 15, 0)
-        ftm.instruments = [ins]
-        ftm.set_cell(0, 0, 0, note="C-4", instrument=0, effects=[Effect("O", 0)])
-        ftm.set_cell(0, 4, 0, note="E-4", instrument=0, effects=[Effect("L", 2)])
-        ftm.set_cell(0, 0, 3, note="7-#", instrument=0)
-        ftm.set_cell(0, 4, 3, note="6-#1", instrument=0)
-        ftm.set_cell(0, 0, 4, note="C-3", instrument=0)
         dnm_path = tmp_dir / "oracle_dn.dnm"
-        ftm.save(dnm_path)
+        _build_synthetic_dn_case().save(dnm_path)
 
-        cross_cases: list[Path] = [
-            dnm_path,
-            FIXTURES_DIR / "ftm_0440_classic.ftm",
-            FIXTURES_DIR / "ftm_0cc_grooves_echo.0cc",
-            FIXTURES_DIR / "ftm_dn_v0501.dnm",
-            FIXTURES_DIR / "dmf_v17_gb_legacy.dmf",
-            FIXTURES_DIR / "dmf_v18_c64_legacy.dmf",
-            FIXTURES_DIR / "dmf_v24_genesis.dmf",
-            FIXTURES_DIR / "dmf_v27_nes_current.dmf",
-        ]
+        cross_cases: list[Path] = [dnm_path, *(FIXTURES_DIR / name for name in _ORACLE_CROSS_FIXTURES)]
 
         for orig_path in cross_cases:
             song = load_song(orig_path)
@@ -281,68 +376,7 @@ def test_oracle_furnace_ftm_dnm_and_dmf_roundtrip_wav_parity() -> None:
 def test_oracle_mido_smf_validity_all_10_formats() -> None:
     mido = pytest.importorskip("mido")
 
-    songs: list[tuple[str, object]] = []
-
-    fur = FurnaceSong(n_rows=8, speeds=(6,))
-    fur.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15, effects=[Effect("E5", 0x90)])
-    fur.set_cell(0, 4, 0, note="E-4", instrument=0, volume=12)
-    songs.append(("fur", fur))
-
-    ftm = FTMSong(n_rows=8, speed=6, tempo=150)
-    ftm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
-    ftm.set_cell(0, 4, 3, note="7-#", instrument=0)
-    songs.append(("ftm", ftm))
-
-    ahx = AHXSong(n_rows=8, speed=6)
-    ahx.set_cell(0, 0, 0, note="C-4", instrument=0)
-    ahx.set_cell(0, 4, 1, note="G-4", instrument=0)
-    songs.append(("ahx", ahx))
-
-    hvl = HVLSong(n_channels=4, n_rows=8, speed=6)
-    hvl.set_cell(0, 0, 0, note="C-4", instrument=0)
-    songs.append(("hvl", hvl))
-
-    dmf = DMFSong(n_rows=8, tick_time_1=6, tick_time_2=6)
-    dmf.set_cell(0, 0, 0, note="A-4", instrument=0, volume=15)
-    songs.append(("dmf", dmf))
-
-    vt2 = VT2Song(n_rows=8, speed=6)
-    vt2.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
-    songs.append(("vt2", vt2))
-
-    gt = GoatTrackerSong(n_channels=3, n_rows=8)
-    gt.set_cell(0, 0, 0, note="C-4", instrument=0)
-    songs.append(("sng", gt))
-
-    btm = BambooTrackerSong(n_rows=8)
-    btm.set_cell(0, 0, 0, note="C-4", instrument=0, volume=15)
-    songs.append(("btm", btm))
-
-    rad = RADSong(n_rows=8, speed=6)
-    rad.set_cell(0, 0, 0, note="C-4", instrument=0)
-    songs.append(("rad", rad))
-
-    a2m = A2MSong(n_channels=9, n_rows=8, tempo=50, speed=6)
-    a2m.set_cell(0, 0, 0, note="C-4", instrument=0)
-    songs.append(("a2m", a2m))
-
-    # Also test real golden fixtures across formats
-    for fixture_name in (
-        "furnace_v157_ins2_adir.fur",
-        "ftm_0440_classic.ftm",
-        "ahx_v0_thx0.ahx",
-        "hvl_v0_basic.hvl",
-        "dmf_v27_nes_current.dmf",
-        "vt2_standard_ay.vt2",
-        "sng_v11_gts5_3ch.sng",
-        "btm_v161_current.btm",
-        "rad_v21_opl3_riffs.rad",
-        "a2m_v3_lzss_legacy.a2m",
-    ):
-        songs.append((fixture_name, load_song(FIXTURES_DIR / fixture_name)))
-
-    for label, song_obj in songs:
-        assert hasattr(song_obj, "to_midi") and hasattr(song_obj, "iter_note_events")
+    for label, song_obj in _build_oracle_midi_songs():
         mid_bytes: bytes = song_obj.to_midi(max_loops=1)
         mf = mido.MidiFile(file=io.BytesIO(mid_bytes))
         assert mf.type == 1, f"{label}: expected SMF Type 1, got {mf.type}"

@@ -332,18 +332,102 @@ class FurnaceSong(Song):
                     unpaired_or_mismatch = True
         if len(all_vals) <= 1:
             return False
+        if len(sub.speeds) >= 3:
+            # For 3+ speed slots, even paired 09xx+0Fxx only mutates slots 0 and 1, leaving slot 2+ asymmetric.
+            return True
         if not any_09 and len(sub.speeds) == 1:
             return False
         return unpaired_or_mismatch
 
-    def _timing_setup(self, subsong_idx: int) -> TimingSetup:
+    def _can_init_two_slot_from(self, subsong_idx: int, start_order: int) -> bool:
+        """Return True when a 1-speed non-groove song merges into 2-slot mode before any diverging unpaired 09/0F."""
+        sub = self.subsongs[subsong_idx]
+        if len(sub.speeds) != 1 or self.grooves:
+            return False
+        n_orders = sub.n_orders
+        n_rows = sub.n_rows
+        if n_orders <= 0 or n_rows <= 0:
+            return False
+        init_speed = sub.speeds[0]
+        order = start_order if 0 <= start_order < n_orders else 0
+        restart = sub.restart_order if 0 <= sub.restart_order < n_orders else 0
+        row = 0
+        visited: set[tuple[int, int]] = set()
+        sim_seen_09 = False
+        steps = 0
+        while steps < 250_000:
+            pos = (order, row)
+            if pos in visited:
+                return True
+            visited.add(pos)
+            steps += 1
+            fxs = self._collect_row_effects(sub, order, row, skip_codes=frozenset({".."}))
+            if fxs:
+                v09: int | None = None
+                v0f: int | None = None
+                jump_target: int | None = None
+                break_target: int | None = None
+                halt = False
+                for fx in fxs:
+                    code = fx.code
+                    val = 0 if fx.param is None else fx.param
+                    if code == "09" and val >= 1:
+                        v09 = val
+                    elif code == "0F" and val >= 1:
+                        v0f = val
+                    elif code == "0B":
+                        jump_target = val
+                    elif code == "0D":
+                        break_target = val
+                    elif code == "FF":
+                        halt = True
+                if v09 is not None and v0f is not None:
+                    # Paired 09xx+0Fyy sets both slots unconditionally regardless of initial 1-slot vs 2-slot state.
+                    return True
+                if v09 is not None:
+                    if v09 != init_speed:
+                        return False
+                    sim_seen_09 = True
+                elif v0f is not None:
+                    if v0f != init_speed:
+                        return False
+                    if sim_seen_09:
+                        return True
+                if halt:
+                    return True
+                if jump_target is not None:
+                    order = jump_target if 0 <= jump_target < n_orders else restart
+                    row = break_target if (break_target is not None and 0 <= break_target < n_rows) else 0
+                    continue
+                if break_target is not None:
+                    order = order + 1 if order + 1 < n_orders else restart
+                    row = break_target if 0 <= break_target < n_rows else 0
+                    continue
+            row += 1
+            if row >= n_rows:
+                row = 0
+                order = order + 1 if order + 1 < n_orders else restart
+        return False
+
+    def _timing_setup_with_start(self, subsong_idx: int, start_order: int | None) -> TimingSetup:
+        return self._timing_setup(subsong_idx, start_order_override=start_order)
+
+    def _timing_setup(self, subsong_idx: int, *, start_order_override: int | None = None) -> TimingSetup:
         sub = self.subsongs[subsong_idx]
         vt_num = sub.virtual_tempo_num if isinstance(sub, FurnaceSubsong) else 150
         vt_den = sub.virtual_tempo_den if isinstance(sub, FurnaceSubsong) else 150
         has_grooves = bool(self.grooves)
         grooves_tuple = tuple(tuple(g) for g in self.grooves)
+        eff_start = sub.start_order if start_order_override is None else start_order_override
         slot_parity = self._has_asymmetric_slot_speeds(subsong_idx, has_grooves=has_grooves)
-        state = {"speed_count": len(sub.speeds), "seen_09": False}
+        promote_init = (
+            slot_parity
+            and not has_grooves
+            and len(sub.speeds) == 1
+            and self._can_init_two_slot_from(subsong_idx, eff_start)
+        )
+        init_speeds = (sub.speeds[0], sub.speeds[0]) if promote_init else tuple(sub.speeds)
+        state = {"speed_count": len(init_speeds), "seen_09": promote_init}
 
         def _rows_for(order_idx: int) -> int:
             return sub.n_rows
@@ -376,20 +460,21 @@ class FurnaceSong(Song):
                             state["speed_count"] = len(grooves_tuple[val])
             return events
 
+        need_state_key = slot_parity and not promote_init and (not has_grooves) and len(init_speeds) < 2
         return TimingSetup(
             n_orders=sub.n_orders,
             n_rows_for_order=_rows_for,
             row_events=_row_events,
             tick_hz=sub.tick_hz,
-            speeds=tuple(sub.speeds),
+            speeds=init_speeds,
             grooves=grooves_tuple,
             virtual_tempo=(max(1, vt_num), max(1, vt_den)),
-            start_order=sub.start_order,
+            start_order=eff_start,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
             state_key=(
-                (lambda: (int(state["speed_count"]) >= 2) or ((not has_grooves) and bool(state["seen_09"])))
-                if slot_parity
+                (lambda: (int(state["speed_count"]) >= 2) or bool(state["seen_09"]))
+                if need_state_key
                 else None
             ),
             slot_parity_sensitive=slot_parity,
