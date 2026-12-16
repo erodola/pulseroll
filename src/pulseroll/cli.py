@@ -486,6 +486,9 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
         sub_idx, _ = song._resolve_subsong(args.subsong)
         song.select_subsong(sub_idx)
         used_set.update(song.get_used_instruments(scope=scope, order="sorted", subsong=sub_idx))
+    elif song.FORMAT_NAME == "lsdj" and getattr(song, "container_format", None) == "sav":
+        # Each LSDJ .sav project owns an independent 64-slot instrument bank; report working RAM (subsong 0).
+        used_set.update(song.get_used_instruments(scope=scope, order="sorted", subsong=song.current_subsong))
     else:
         for idx in range(song.n_subsongs):
             used_set.update(song.get_used_instruments(scope=scope, order="sorted", subsong=idx))

@@ -141,7 +141,24 @@ _NON_LSDJ_MAGICS: tuple[bytes, ...] = (
     b"OggS",
     b"fLaC",
     b"ID3",
+    b"SQLite format 3\x00",
+    b"PK\x03\x04",
+    b"\x1f\x8b",
+    b"BZh",
+    b"\xfd7zXZ\x00",
+    b"<?xml",
+    b"<!DOCTYPE",
+    b"<html",
+    b"<svg",
 )
+
+
+def _is_plain_text_prefix(data: bytes) -> bool:
+    """Return True if ``data`` looks like plain ASCII/UTF-8 text (JSON, XML, source, CSV)."""
+    if not data or 0 in data or 0xFF in data:
+        return False
+    text_bytes = sum(1 for b in data if b in (9, 10, 13) or 0x20 <= b <= 0x7E)
+    return text_bytes * 100 >= len(data) * 95
 
 
 def _might_be_lsdj_head(head: bytes, filename: str = "") -> bool:
@@ -165,15 +182,17 @@ def _might_be_lsdj_head(head: bytes, filename: str = "") -> bool:
             except (FormatError, TruncatedDataError):
                 pass
     # .sav candidate (anonymous stream):
-    # - 0x0FF0..0x1000 holds 16 PU1 bookmark slots (either >=1 unset 0xFF or 16 distinct non-0xFF rows, never all-zero)
-    # - 0x0000..0x0FEF holds 4080 phrase notes (at least 75% <= 0x7F, rejecting compressed/random binaries like PNG/ZIP)
+    # - Reject plain text / JSON / XML / source streams immediately at 4 KiB
+    # - 0x0FF0..0x1000 holds 16 PU1 bookmark slots: valid .sav banks contain >= 1 unset 0xFF slot,
+    #   all-zero zeroed bookmarks, or 16 distinct row indices paired with NUL empty phrase steps.
     if n >= 4096:
+        if _is_plain_text_prefix(head[:4096]):
+            return False
         bm = head[0x0FF0:0x1000]
-        bm_ok = (0xFF in bm) or (bm != b"\x00" * 16 and len(set(bm)) == 16)
-        if bm_ok:
-            low_count = sum(1 for b in head[:0x0FF0] if b <= 0x7F)
-            if low_count >= 3060:
-                return True
+        if (0xFF in bm) or (bm == b"\x00" * 16):
+            return True
+        if len(set(bm)) == 16 and head[:0x0FF0].count(0) >= 16:
+            return True
     return False
 
 

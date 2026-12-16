@@ -16,6 +16,8 @@ Public symbols exported by :mod:`pulseroll`.
    rad
    a2m
    lsdj
+   uge
+   arkos
 
 Loading & Probing
 -----------------

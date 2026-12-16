@@ -91,14 +91,14 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 
 - **Clock & speeds**: Each `SNG2` / legacy `SONG` subsong defines an explicit `tick_hz` (Hz), a 1–16 entry speed pattern (`1..65535` ticks per row in v240+), and optional virtual tempo `(virtual_tempo_num, virtual_tempo_den)` scaling tick duration by `(den / num) / tick_hz`.
 - **Effects**:
-  - `09xx`: Selects groove `xx` when the module defines grooves; otherwise updates speed slot 0 (or scalar speed).
-  - `0Fxx`: Updates speed slot 1 (alternating with `09xx`) or scalar speed.
+  - `09xx`: Selects groove `xx` when the module defines grooves; otherwise updates speed slot `0` (on `v139+` 1-slot modules, writes the sole speed slot without expanding to 2 slots).
+  - `0Fxx`: Updates speed slot `1` on 2-slot modules (including pre-`v139` files whose wire format always stores `[speed1, speed2]`), or speed slot `0` on `v139+` 1-slot and 3+-slot modules.
   - `F0xx`: Sets tick rate to `xx / 2.5` Hz (classic ProTracker BPM mapping).
   - `C0xx`–`C3xx`: Sets exact tick rate `((hi << 8) | xx)` Hz (`1..1023` Hz).
   - `FDxx` / `FExx`: Updates virtual tempo numerator / denominator.
   - `0Bxx`: Jumps to order `xx`.
   - `0Dxx`: Breaks to row `xx` of the next order.
-  - `FFxx`: Halts song playback.
+  - `FFxx`: Halts song playback after playing the current row's full tick duration (`arg=0`).
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 
@@ -202,3 +202,25 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - `Hxy` (`10..FE`): Loops immediately back to row `y` of the current phrase `x` times.
   - `HFF`: Halts playback on the current channel (`termination_reason="halt"` when all active channels halt).
   - `Dxx` / `Kxx` / `Lxx`: Sub-row note delay (`Dxx` ticks), note kill (`Kxx` ticks), and pitch slide / legato (`Lxx`) honored by `iter_note_events()` and `to_midi()`.
+
+### hUGETracker (`.uge`)
+
+- **Clock & hardware timer tempo**:
+  - When `timer_enabled=False`, playback runs at the Game Boy DMG VBlank rate (`59.727500569606` Hz).
+  - When `timer_enabled=True`, playback runs at `4096.0 / ((0xFF - timer_divider) + 1)` Hz (matching hUGETracker's DMG TAC 4096 Hz timer formula).
+  - Initial row speed is `ticks_per_row` (`1..255`).
+- **Effects**:
+  - `Fxx` (`xx >= 1`): Updates row speed (`ticks_per_row`) immediately.
+  - `B00`: Breaks to row `0` of the next order.
+  - `Bxx` (`xx >= 1`): Jumps to 0-based order `xx - 1` (1-based in hUGEDriver).
+  - `Dxx` (`xx >= 1`): Pattern break to 0-based row `xx - 1` of the next order.
+  - `7xx` / `Exx` / `3xx`: Sub-row note delay (`7xx`), note cut (`Exx`), and tone portamento (`3xx`) honored by `iter_note_events()` and `to_midi()`.
+
+### Arkos Tracker 2/3 (`.aks`)
+
+- **Clock & replay frequency**:
+  - Each `ArkosSubsong` defines an explicit `replay_frequency_hz` (typically `50.0` Hz for PAL CPC/Atari ST/Spectrum or `60.0` Hz for NTSC) and `initial_speed` (`1..255` ticks per row).
+- **Linker positions & speed tracks**:
+  - Playback traverses linker positions `0..end_position` inclusive, where each position specifies its own pattern `height` (`1..256` rows) and per-channel signed semitone transpositions (`OrderMatrix.get_transpose()`), wrapping to `loop_start_position` at `end_position`.
+  - Every pattern references a sparse `speed_tracks` index; any row with a non-zero speed-track value updates the active row speed immediately (enabling arbitrary swing/groove tempos).
+  - Track effects `Gxxx` (`pitchGlide`) and `L0xx` (`legato`) are honored as tone-portamento/legato transitions in `iter_note_events()` and `to_midi()`, while `V00x` (`volume`) scales MIDI Note-On velocity.

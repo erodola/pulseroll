@@ -445,7 +445,11 @@ class VT2Song(Song):
         return self._second_chip
 
     def _supports_single_pass_export(self) -> bool:
-        return self._second_chip is None
+        return (
+            self._second_chip is None
+            and type(self).iter_note_events is VT2Song.iter_note_events
+            and type(self)._combine_loop_outcome is VT2Song._combine_loop_outcome
+        )
 
     def _instrument_slot(self, list_idx: int, inst: Any) -> int:
         return (inst.index - 1) if isinstance(inst, VT2Sample) else list_idx

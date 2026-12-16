@@ -4,6 +4,29 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-16
+
+Modern retro & multi-PSG expansion adding full native **hUGETracker (`.uge`)** v0–v6 Game Boy / GB Studio support (`#118`) and **Arkos Tracker 2/3 (`.aks`)** multi-PSG AY-3-8912 / YM2149F support (`#120`), bringing `pulseroll` to **13 supported chip-tracker formats**, alongside `v1.4.1` follow-up polish (`#188`).
+
+### Added
+- **hUGETracker (`.uge`) format support (`#118`)**:
+  - Added `UGESong` supporting all historical format revisions `v0`–`v6` with automatic legacy migration (v0–v2 15-instrument banks and 33-byte waveforms, v3–v5 45-instrument banks, v4–v5 6-byte noise macros to v6 subpatterns, v0–v1 missing routines) and canonical `v6` serialization with bit-for-bit save stability.
+  - Preserved all 4 Game Boy DMG channels (`Duty 1`, `Duty 2`, `Wave`, `Noise`), 3 × 15 channel-typed `UGEInstrument` banks with v6 64-row `UGESubpatternRow` tables, 16 × 32-nibble 4-bit `UGEWave` wavetables, 16 custom assembly/GBDK routine strings, and DMG VBlank (`59.73 Hz`) vs hardware timer-divider (`4096 / ((0xFF - divider) + 1) Hz`) playback clocks.
+  - Wired Game Boy effects `0xy`–`Fxy` (`B00` next-order break, 1-based `Bxx` order jump, 1-based `Dxx` row break, `Fxx` speed, `7xx` note delay, `Exx` note cut, `3xx` tone portamento, `Cxx` duty/noise/NR32 wave volume) across timing simulation, `get_loop_info()`, `iter_note_events()`, `to_midi()`, `to_dict()`/`to_json()`, `diff()`, and all 6 CLI subcommands.
+- **Arkos Tracker 2/3 (`.aks`) multi-PSG format support (`#120`)**:
+  - Added `ArkosSong` and `ArkosSubsong` supporting both Arkos Tracker 2 legacy (`formatVersion 1.x`, `<aks:song>`) and Arkos Tracker 3 modern (`formatVersion 3.0`, `<song>`) XML schemas in either plain UTF-8 XML or ZIP-compressed `.aks` containers, writing canonical AT3 `3.0` XML (or deterministic ZIP via `compressed=True`) with strict anti-XXE / DTD / ENTITY rejection.
+  - Supported arbitrary multi-PSG configurations (`ArkosPSGConfig`, `3 * N` channels with AY-3-8912 / YM2149F clock/reference/mixing metadata), multi-subsong management (`add_subsong()`, `remove_subsong()`), variable per-position heights (`1..256`), per-channel linker transpositions (`OrderMatrix` native transposes), sparse `speed_tracks` and `event_tracks`, PSG and base64 8-bit PCM digi `ArkosInstrument` / `ArkosSampleData` (with `SampleBuffer` bridge), and song-global `ArkosArpeggio` and `ArkosPitchTable` expressions.
+  - Encoded all 17 Arkos Tracker effects losslessly up to full 12-bit (`0x000..0xFFF`) logical values via 2-character codes (`arkos_effect()` / `decode_arkos_effect()`), honoring `speed_tracks` swing/tempo changes, `pitchGlide`/`legato` transitions, `volume` MIDI velocity, and linker transposes across timing, timeline, MIDI, JSON, diff, and CLI inspection.
+
+### Fixed
+- **v1.4.1 follow-up polish (`#188`)**:
+  - Fixed `liblsdj` C oracle ctypes signature in `tests/test_oracle.py` (passing `NULL` allocator as 3rd argument and setting `uint16` tempo return type).
+  - Scoped default `pulseroll instruments <multi-project.sav>` usage reporting (without `--subsong`) to `song.current_subsong` (working RAM) instead of unioning independent archived banks.
+  - Cleared dangling `LSDJSong._active_project` references in `remove_subsong(0)`, fixed 3-character ASCII alignment for high KIT/NOISE octaves, and folded extreme high-octave melodic/WAVE kick notes (`> MIDI 127`) down by octaves into `116..127`.
+  - Hardened `_might_be_lsdj_head()` against plain ASCII/JSON/SQLite/ZIP/XML false positives at 4 KiB while still accepting `.sav` streams with zeroed bookmarks or high KIT/NOISE notes.
+  - Strengthened `VT2Song._supports_single_pass_export()` subclass guard to check `iter_note_events` and `_combine_loop_outcome` overrides.
+  - Updated `README.md` and `docs/timing.md` for Furnace `v232` `INFO`, `v139+` 1-slot vs pre-`v139` 2-slot `09xx`/`0Fxx`, `FFxx` row duration, and `LIBLSDJ` oracle invocation.
+
 ## [1.4.1] - 2026-12-16
 
 Post-`v1.4.0` LSDJ binary parity, MIDI/musical fidelity, asynchronous timing, flashcart ergonomics, CLI/JSON multi-project `.sav` export, and non-LSDJ follow-up fixes (`#177`–`#184`).

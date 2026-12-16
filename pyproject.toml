@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulseroll"
-version = "1.4.1"
+version = "1.5.0"
 description = "Zero-dependency Python library for reading, inspecting, editing, timing, and writing structured chip-synth and hardware-register tracker modules."
 readme = "README.md"
 license = "MIT"
@@ -16,7 +16,8 @@ keywords = [
     "tracker", "chiptune", "module", "music", "furnace", "famitracker",
     "deflemask", "vortex-tracker", "goattracker", "bambootracker",
     "rad", "a2m", "adlib", "adlib-tracker", "opl2", "opl3", "ym2608", "opna", "pc98", "sid", "c64",
-    "ahx", "hivelytracker", "lsdj", "game-boy", "dmg", "chip-synth", "audio",
+    "ahx", "hivelytracker", "lsdj", "hugetracker", "uge", "arkos-tracker", "aks",
+    "ay-3-8912", "ym2149", "game-boy", "dmg", "chip-synth", "audio",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

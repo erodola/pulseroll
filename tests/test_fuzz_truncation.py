@@ -19,6 +19,9 @@ from pulseroll import (
     A2MSong,
     AHXInstrument,
     AHXSong,
+    ArkosInstrument,
+    ArkosInstrumentCell,
+    ArkosSong,
     BTMADPCMSample,
     BTMInstrument,
     BambooTrackerSong,
@@ -53,6 +56,7 @@ from pulseroll import (
     RADRiff,
     RADSong,
     Track,
+    UGESong,
     VT2Ornament,
     VT2Sample,
     VT2SampleLine,
@@ -154,6 +158,15 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
     lsdj_sng.set_chain_step(0, 0, 0)
     lsdj_sng.set_cell(0, 0, 0, note="C-4", instrument=0, effects=["T80"])
 
+    uge_sng = UGESong(title="FuzzUGE")
+    uge_sng.set_cell(0, 0, 0, note="C-4", instrument=0, effects=["F06"])
+
+    aks_sng = ArkosSong(title="FuzzAKS")
+    aks_sng.instruments.append(
+        ArkosInstrument(name="Lead", cells=[ArkosInstrumentCell(volume=15, link="softwareOnly")])
+    )
+    aks_sng.set_cell(0, 0, 0, note="C-4", instrument=1, effects=["V00F"])
+
     payloads: list[tuple[str, bytes]] = [
         ("fur_compressed", fur.to_bytes()),
         ("fur_uncompressed", fur_uncomp.to_bytes()),
@@ -168,6 +181,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         ("rad", rad.to_bytes()),
         ("a2m", a2m.to_bytes()),
         ("lsdj_lsdsng", lsdj_sng.to_bytes()),
+        ("uge", uge_sng.to_bytes()),
+        ("aks_xml", aks_sng.to_bytes(compressed=False)),
+        ("aks_zip", aks_sng.to_bytes(compressed=True)),
     ]
     # Also seed fuzzing with legacy & modern golden binary fixtures!
     for fname in (
@@ -200,6 +216,9 @@ def _sample_payloads() -> list[tuple[str, bytes]]:
         "a2m_v14_opl3_macros.a2m",
         "lsdj_v22_demo.lsdsng",
         "lsdj_bank_multi.sav",
+        "uge_v6_demo.uge",
+        "aks_at3_dual_psg.aks",
+        "aks_at2_legacy.aks",
     ):
         p = FIXTURES_DIR / fname
         if p.is_file():
