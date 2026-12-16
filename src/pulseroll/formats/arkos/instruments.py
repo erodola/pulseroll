@@ -18,6 +18,7 @@ __all__ = [
     "ARKOS_MIXING_OUTPUTS",
     "ARKOS_PSG_TYPES",
     "ArkosArpeggio",
+    "ArkosAutoSpread",
     "ArkosInstrument",
     "ArkosInstrumentCell",
     "ArkosPSGConfig",
@@ -34,7 +35,8 @@ ARKOS_DEFAULT_REPLAY_HZ: float = 50.0
 ARKOS_DEFAULT_DIGIDRUM_NOTE: int = 48
 
 ARKOS_PSG_TYPES: tuple[str, ...] = ("ay", "ym")
-ARKOS_MIXING_OUTPUTS: tuple[str, ...] = ("ABC", "ACB", "BAC", "BCA", "CAB", "CBA")
+ARKOS_MIXING_OUTPUTS: tuple[str, ...] = ("ABC", "ACB", "BAC", "BCA", "CAB", "CBA", "left", "center", "right")
+_MIXING_OUTPUT_CANON: dict[str, str] = {m.lower(): m for m in ARKOS_MIXING_OUTPUTS}
 ARKOS_CHANNEL_LINKS: tuple[str, ...] = (
     "noSoftwareNoHardware",
     "softwareOnly",
@@ -79,10 +81,11 @@ class ArkosPSGConfig:
             max_value=1_000_000,
             name="sample_player_frequency_hz",
         )
-        mix = _check_str(self.mixing_output, name="mixing_output").upper()
-        if mix not in ARKOS_MIXING_OUTPUTS:
+        raw_mix = _check_str(self.mixing_output, name="mixing_output").strip()
+        canon_mix = _MIXING_OUTPUT_CANON.get(raw_mix.lower())
+        if canon_mix is None:
             raise ValueError(f"mixing_output must be one of {ARKOS_MIXING_OUTPUTS}, got {self.mixing_output!r}.")
-        self.mixing_output = mix
+        self.mixing_output = canon_mix
 
     @classmethod
     def cpc(cls) -> ArkosPSGConfig:
@@ -98,6 +101,22 @@ class ArkosPSGConfig:
     def spectrum(cls) -> ArkosPSGConfig:
         """Return a ZX Spectrum AY-3-8912 (1.7734 MHz) PSG configuration."""
         return cls(psg_type="ay", frequency_hz=1_773_400)
+
+
+@dataclass(slots=True)
+class ArkosAutoSpread:
+    """Arkos Tracker 3 envelope section auto-spread loop configuration."""
+
+    psg_section: str = ""
+    loop_start_index: int = 0
+    end_index: int = 0
+    is_looping: bool = False
+
+    def __post_init__(self) -> None:
+        self.psg_section = _check_str(self.psg_section, name="psg_section")
+        self.loop_start_index = validate_int(self.loop_start_index, min_value=0, name="loop_start_index")
+        self.end_index = validate_int(self.end_index, min_value=0, name="end_index")
+        self.is_looping = validate_bool(self.is_looping, name="is_looping")
 
 
 @dataclass(slots=True)
@@ -118,6 +137,7 @@ class ArkosInstrumentCell:
     secondary_arpeggio_octave: int = 0
     secondary_pitch: int = 0
     is_retrig: bool = False
+    extra_fields: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.volume = validate_int(self.volume, min_value=0, max_value=15, name="volume")
@@ -163,11 +183,15 @@ class ArkosInstrumentCell:
             self.secondary_pitch, min_value=-65535, max_value=65535, name="secondary_pitch"
         )
         self.is_retrig = validate_bool(self.is_retrig, name="is_retrig")
+        self.extra_fields = {
+            _check_str(k, name="extra_fields key"): _check_str(v, name="extra_fields value")
+            for k, v in self.extra_fields.items()
+        }
 
 
 @dataclass(slots=True)
 class ArkosSampleData:
-    """Unsigned 8-bit PCM digi-drum / sample payload attached to a ``"digi"`` instrument."""
+    """Unsigned 8-bit PCM digi-drum / sample payload attached to a ``"digi"``/``"sample"`` instrument."""
 
     frequency_hz: int = 44_100
     amplification_ratio: float = 1.0
@@ -210,7 +234,7 @@ class ArkosInstrument:
     """Arkos Tracker PSG or digi-sample instrument (slot 0 is the empty/RST sentinel)."""
 
     name: str = ""
-    instrument_type: Literal["psg", "digi"] | str = "psg"
+    instrument_type: Literal["psg", "digi", "sample"] | str = "psg"
     color_argb: int = 0xFFC0C0C0
     speed: int = 0
     is_retrig: bool = False
@@ -220,6 +244,7 @@ class ArkosInstrument:
     is_sfx_exported: bool = True
     cells: list[ArkosInstrumentCell] = field(default_factory=list)
     sample: ArkosSampleData | None = None
+    auto_spreads: list[ArkosAutoSpread] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.name = _check_str(self.name, name="name")
@@ -227,7 +252,7 @@ class ArkosInstrument:
         if itype == "sample":
             itype = "digi"
         if itype not in ("psg", "digi"):
-            raise ValueError(f"instrument_type must be 'psg' or 'digi', got {self.instrument_type!r}.")
+            raise ValueError(f"instrument_type must be 'psg', 'digi', or 'sample', got {self.instrument_type!r}.")
         self.instrument_type = itype
         self.color_argb = validate_int(self.color_argb, min_value=0, max_value=0xFFFFFFFF, name="color_argb")
         self.speed = validate_int(self.speed, min_value=0, max_value=255, name="speed")
@@ -345,7 +370,7 @@ class ArkosPattern:
     color_argb: int = 0xFF808080
 
     def __post_init__(self) -> None:
-        self.track_indexes = [validate_int(t, min_value=0, name="track_index") for t in self.track_indexes]
+        self.track_indexes = [validate_int(t, min_value=0, max_value=0xFFFF, name="track_index") for t in self.track_indexes]
         self.speed_track_index = validate_int(self.speed_track_index, min_value=0, name="speed_track_index")
         self.event_track_index = validate_int(self.event_track_index, min_value=0, name="event_track_index")
         self.color_argb = validate_int(self.color_argb, min_value=0, max_value=0xFFFFFFFF, name="color_argb")
@@ -394,8 +419,17 @@ class ArkosSubsong(Subsong):
         patterns: list[ArkosPattern] | None = None,
         speed_tracks: dict[int, ArkosSpecialTrack] | None = None,
         event_tracks: dict[int, ArkosSpecialTrack] | None = None,
+        track_metadata: dict[int, dict[str, str]] | None = None,
     ) -> None:
-        psg_list = list(psgs) if psgs else [ArkosPSGConfig.atari_st()]
+        if psgs is None:
+            psg_list = [ArkosPSGConfig.atari_st()]
+        else:
+            if not isinstance(psgs, list) or not psgs:
+                raise TypeError("psgs must be a non-empty list of ArkosPSGConfig instances.")
+            for i, p in enumerate(psgs):
+                if not isinstance(p, ArkosPSGConfig):
+                    raise TypeError(f"Expected ArkosPSGConfig at psgs[{i}], got {type(p).__name__}.")
+            psg_list = list(psgs)
         n_channels = 3 * len(psg_list)
         spd = validate_int(initial_speed, min_value=1, max_value=255, name="initial_speed")
         hz = validate_float(replay_frequency_hz, min_value=1.0, max_value=1000.0, name="replay_frequency_hz")
@@ -425,6 +459,9 @@ class ArkosSubsong(Subsong):
         self.patterns: list[ArkosPattern] = list(patterns) if patterns is not None else []
         self.speed_tracks: dict[int, ArkosSpecialTrack] = dict(speed_tracks) if speed_tracks is not None else {}
         self.event_tracks: dict[int, ArkosSpecialTrack] = dict(event_tracks) if event_tracks is not None else {}
+        self.track_metadata: dict[int, dict[str, str]] = (
+            {k: dict(v) for k, v in track_metadata.items()} if track_metadata is not None else {}
+        )
 
     @property
     def initial_speed(self) -> int:

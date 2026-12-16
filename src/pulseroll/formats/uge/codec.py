@@ -51,6 +51,48 @@ __all__ = [
 _MAX_UGE_PATTERNS = 65_536
 _MAX_UGE_ORDERS = 65_536
 _MAX_UGE_ROUTINE_BYTES = 4 * 1024 * 1024
+_INST_SIZE_V0_V3 = 304
+_INST_SIZE_V4_V5 = 310
+_INST_SIZE_V6 = 1385
+
+# Exact hUGETracker constants.pas:174-245 note-code (0..71) -> DMG tone frequency register table
+_NOTES_TO_FREQS: tuple[int, ...] = (
+    44, 156, 262, 363, 457, 547, 631, 710, 786, 854, 923, 986,
+    1046, 1102, 1155, 1205, 1253, 1297, 1339, 1379, 1417, 1452, 1486, 1517,
+    1546, 1575, 1602, 1627, 1650, 1673, 1694, 1714, 1732, 1750, 1767, 1783,
+    1798, 1812, 1825, 1837, 1849, 1860, 1871, 1881, 1890, 1899, 1907, 1915,
+    1923, 1930, 1936, 1943, 1949, 1954, 1959, 1964, 1969, 1974, 1978, 1982,
+    1985, 1988, 1992, 1995, 1998, 2001, 2004, 2006, 2009, 2011, 2013, 2015,
+)
+
+# Exact hUGETracker constants.pas:549-612 CH4 polynomial frequency -> v4+ noise note code (0..63)
+_CH4_FREQ_TO_NOTE_CODE: dict[int, int] = {
+    524288: 63, 262144: 62, 131072: 61, 87381: 60, 65536: 59, 52428: 58, 43690: 57, 37449: 56,
+    32768: 55, 26214: 54, 21845: 53, 18724: 52, 16384: 51, 13107: 50, 10922: 49, 9362: 48,
+    8192: 47, 6553: 46, 5461: 45, 4681: 44, 4096: 43, 3276: 42, 2730: 41, 2340: 40,
+    2048: 39, 1638: 38, 1365: 37, 1170: 36, 1024: 35, 819: 34, 682: 33, 585: 32,
+    512: 31, 409: 30, 341: 29, 292: 28, 256: 27, 204: 26, 170: 25, 146: 24,
+    128: 23, 102: 22, 85: 21, 73: 20, 64: 19, 51: 18, 42: 17, 36: 16,
+    32: 15, 25: 14, 21: 13, 18: 12, 16: 11, 12: 10, 10: 9, 9: 8,
+    8: 7, 6: 6, 5: 5, 4: 4, 3: 2, 2: 1,
+}
+
+
+def _convert_v1_v3_ch4_note_code(note_code: int) -> int:
+    """Convert a legacy v0–v3 CH4 note code (0..71) to v4+ polynomial noise note code (0..63).
+
+    Matches official ``SuperDisk/hUGETracker`` ``song.pas:684-705`` and
+    ``instruments.pas:135-138`` (``ShiftClockFrequency = 0xF - (freq >> 7)``,
+    ``DividingRatio = 0 -> RealR = 0.5``).
+    """
+    if not (0 <= note_code < len(_NOTES_TO_FREQS)):
+        return note_code
+    freq = _NOTES_TO_FREQS[note_code]
+    shift = 0xF - (freq >> 7)
+    if shift < 0:
+        shift = 0
+    ch4_freq = int((524288.0 / 0.5) / (2 ** (shift + 1)))
+    return _CH4_FREQ_TO_NOTE_CODE.get(ch4_freq, note_code)
 
 _SUBCELL_STRUCT = struct.Struct("<iiiiB")
 _CELL_V1_STRUCT = struct.Struct("<iiiB")
@@ -176,6 +218,8 @@ def _read_instrument(r: BinaryReader, version: int, inst_idx: int) -> UGEInstrum
     length = r.read_u32le()
     if length > 255:
         raise FormatError(f"Invalid UGE instrument length {length} at slot {inst_idx}.")
+    if itype != "wave" and length > 63:
+        length = min(63, length)
     length_enabled_b = r.read_u8()
     if length_enabled_b > 1:
         raise FormatError(f"Invalid UGE length_enabled byte {length_enabled_b} at slot {inst_idx}.")
@@ -330,12 +374,14 @@ def parse_uge_bytes(data: bytes) -> UGEParsedData:
         if timer_divider > 255:
             raise FormatError(f"Invalid UGE timer_divider {timer_divider} (expected 0..255).")
 
-    # Migrate legacy v4/v5 noise macros into v6 subpatterns (matching song.pas UpgradeSong)
+    # Migrate legacy v4/v5 noise macros into v6 subpatterns (matching song.pas UpgradeSong).
+    # Clear legacy noise_macro after migration so song.diff(roundtripped_v6) stays empty.
     if 4 <= version < 6:
         for n_inst in noise_bank:
             en, sub_rows = _noise_macro_to_subpattern(n_inst.noise_macro, ticks_per_row)
             n_inst.subpattern_enabled = en
             n_inst.subpattern = sub_rows
+            n_inst.noise_macro = (0, 0, 0, 0, 0, 0)
 
     # Patterns
     pat_count = r.read_u32le()
@@ -412,6 +458,50 @@ def parse_uge_bytes(data: bytes) -> UGEParsedData:
                     f"Inconsistent UGE order lengths across channels: {[len(o) for o in ch_orders]}."
                 )
         order_rows = [[ch_orders[ch][o] for ch in range(UGE_CHANNEL_COUNT)] for o in range(n_orders)]
+
+    # Migrate legacy v0..v3 CH4 (Noise) pattern notes to v4+ polynomial note codes
+    # (matching official SuperDisk/hUGETracker song.pas:667-730 UpgradeSong).
+    # If a pattern is shared between CH4 and a melodic channel (CH0..CH2), clone it to a
+    # fresh ID for CH4 so melodic channels are not altered.
+    if version < 4 and order_rows:
+        ch4_pat_ids = {row[3] for row in order_rows}
+        melodic_pat_ids = {row[ch] for row in order_rows for ch in range(3)}
+        next_pat_id = max(patterns.keys(), default=-1) + 1
+        shared_remap: dict[int, int] = {}
+        for pat_id in sorted(ch4_pat_ids):
+            tr = patterns.get(pat_id)
+            if tr is None:
+                continue
+            converted_cells: dict[int, Cell] = {}
+            changed = False
+            for r_idx, cell in tr.iter_nonempty():
+                if cell.note and cell.instrument is not None:
+                    old_code = note_to_semitone(cell.note) - UGE_MIN_SEMITONE
+                    new_code = _convert_v1_v3_ch4_note_code(old_code)
+                    if new_code != old_code:
+                        changed = True
+                        converted_cells[r_idx] = Cell(
+                            note=semitone_to_note(UGE_MIN_SEMITONE + new_code),
+                            instrument=cell.instrument,
+                            volume=cell.volume,
+                            effects=cell.effects,
+                        )
+                        continue
+                converted_cells[r_idx] = cell
+            if changed:
+                if pat_id in melodic_pat_ids:
+                    while next_pat_id in patterns:
+                        next_pat_id += 1
+                    patterns[next_pat_id] = Track._from_cells(UGE_PATTERN_ROWS, converted_cells)
+                    pattern_key_order.append(next_pat_id)
+                    shared_remap[pat_id] = next_pat_id
+                    next_pat_id += 1
+                else:
+                    patterns[pat_id] = Track._from_cells(UGE_PATTERN_ROWS, converted_cells)
+        if shared_remap:
+            for row in order_rows:
+                if row[3] in shared_remap:
+                    row[3] = shared_remap[row[3]]
 
     max_tid = max(
         255,
@@ -605,20 +695,137 @@ def serialize_uge_bytes(song: UGESong) -> bytes:
     return w.to_bytes()
 
 
-def is_valid_uge(data: bytes) -> bool:
-    """Return ``True`` if ``data`` is a structurally valid hUGETracker ``.uge`` v0–v6 module."""
-    if len(data) < 4 + 3 * 256 + 15 * 304:
+def _inst_size_for_version(version: int) -> int:
+    if version < 4:
+        return _INST_SIZE_V0_V3
+    if version < 6:
+        return _INST_SIZE_V4_V5
+    return _INST_SIZE_V6
+
+
+def _validate_uge_fast(data: bytes) -> bool:
+    """Fast structural validator for ``is_valid_uge()`` without allocating Track/Cell objects."""
+    n = len(data)
+    if n < 4 + 3 * 256:
         return False
     version = struct.unpack_from("<I", data, 0)[0]
     if version > UGE_MAX_VERSION:
         return False
-    if not (_is_plausible_short_string(data[4:260]) and _is_plausible_short_string(data[260:516])):
+    if not (
+        _is_plausible_short_string(data[4:260])
+        and _is_plausible_short_string(data[260:516])
+        and _is_plausible_short_string(data[516:772])
+    ):
         return False
-    try:
-        parse_uge_bytes(data)
-        return True
-    except (FormatError, TruncatedDataError):
+
+    inst_count = UGE_INSTRUMENTS_PER_BANK if version < 3 else UGE_TOTAL_INSTRUMENTS
+    inst_size = _inst_size_for_version(version)
+    wave_stride = 33 if version < 3 else UGE_WAVE_LENGTH
+    pos = 772
+    if pos + inst_count * inst_size + UGE_WAVE_COUNT * wave_stride + 4 > n:
         return False
+
+    for _ in range(inst_count):
+        itype = struct.unpack_from("<I", data, pos)[0]
+        if itype > 2:
+            return False
+        if not _is_plausible_short_string(data[pos + 4 : pos + 260]):
+            return False
+        length_v = struct.unpack_from("<I", data, pos + 260)[0]
+        len_en = data[pos + 264]
+        vol_dir = struct.unpack_from("<I", data, pos + 266)[0]
+        sweep_time = struct.unpack_from("<I", data, pos + 271)[0]
+        sweep_dir = struct.unpack_from("<I", data, pos + 275)[0]
+        sweep_shift = struct.unpack_from("<I", data, pos + 279)[0]
+        duty = data[pos + 283]
+        out_lvl = struct.unpack_from("<I", data, pos + 284)[0]
+        wf = struct.unpack_from("<I", data, pos + 288)[0]
+        if (
+            length_v > 255
+            or len_en > 1
+            or vol_dir > 1
+            or sweep_time > 7
+            or sweep_dir > 1
+            or sweep_shift > 7
+            or duty > 3
+            or out_lvl > 3
+            or wf >= UGE_WAVE_COUNT
+        ):
+            return False
+        if version >= 6:
+            cstep_raw = struct.unpack_from("<I", data, pos + 292)[0]
+            sub_en = data[pos + 296]
+            if cstep_raw > 1 or sub_en > 1:
+                return False
+        else:
+            cstep_raw = struct.unpack_from("<I", data, pos + 296)[0]
+            if cstep_raw > 1:
+                return False
+        pos += inst_size
+
+    pos += UGE_WAVE_COUNT * wave_stride
+    if pos + 4 > n:
+        return False
+    ticks_per_row = struct.unpack_from("<I", data, pos)[0]
+    if ticks_per_row < 1 or ticks_per_row > 255:
+        return False
+    pos += 4
+
+    if version >= 6:
+        if pos + 5 > n:
+            return False
+        if data[pos] > 1:
+            return False
+        timer_div = struct.unpack_from("<I", data, pos + 1)[0]
+        if timer_div > 255:
+            return False
+        pos += 5
+
+    if pos + 4 > n:
+        return False
+    pat_count = struct.unpack_from("<I", data, pos)[0]
+    pos += 4
+    if pat_count > _MAX_UGE_PATTERNS:
+        return False
+    pat_bytes_each = (4 if version >= 5 else 0) + UGE_PATTERN_ROWS * (
+        _CELL_V6_STRUCT.size if version >= 6 else _CELL_V1_STRUCT.size
+    )
+    if pat_count * pat_bytes_each > 64 * 1024 * 1024 or pos + pat_count * pat_bytes_each > n:
+        return False
+    pos += pat_count * pat_bytes_each
+
+    expected_orders: int | None = None
+    for _ in range(UGE_CHANNEL_COUNT):
+        if pos + 4 > n:
+            return False
+        raw_cnt = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if raw_cnt == 0 or raw_cnt > _MAX_UGE_ORDERS:
+            return False
+        if pos + raw_cnt * 4 > n:
+            return False
+        if expected_orders is None:
+            expected_orders = raw_cnt
+        elif raw_cnt != expected_orders:
+            return False
+        pos += raw_cnt * 4
+
+    if version >= 2:
+        for _ in range(UGE_ROUTINE_COUNT):
+            if pos + 4 > n:
+                return False
+            rlen = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            if rlen > _MAX_UGE_ROUTINE_BYTES or pos + rlen > n:
+                return False
+            pos += rlen
+
+    return True
+
+
+def is_valid_uge(data: bytes) -> bool:
+    """Return ``True`` if ``data`` is a structurally valid hUGETracker ``.uge`` v0–v6 module."""
+    return _validate_uge_fast(data)
 
 
 def is_damaged_uge(data: bytes) -> bool:
@@ -637,10 +844,13 @@ def is_damaged_uge(data: bytes) -> bool:
         and _is_plausible_short_string(data[516:772])
     ):
         return False
-    # Check first duty instrument header at offset 772 (duty bank always has itype == 0)
     off = 772
     itype = struct.unpack_from("<I", data, off)[0]
-    if itype != 0:
+    # v0..v2 store a single mixed 15-slot bank (itype 0..2); v3+ store Duty bank first (itype == 0)
+    if version < 3:
+        if itype > 2:
+            return False
+    elif itype != 0:
         return False
     if not _is_plausible_short_string(data[off + 4 : off + 260]):
         return False
@@ -648,7 +858,6 @@ def is_damaged_uge(data: bytes) -> bool:
     len_en = data[off + 264]
     init_vol = data[off + 265]
     vol_dir = struct.unpack_from("<I", data, off + 266)[0]
-    vol_sweep = data[off + 270]
     sweep_time = struct.unpack_from("<I", data, off + 271)[0]
     sweep_dir = struct.unpack_from("<I", data, off + 275)[0]
     sweep_shift = struct.unpack_from("<I", data, off + 279)[0]
@@ -658,9 +867,7 @@ def is_damaged_uge(data: bytes) -> bool:
     if not (
         length_v <= 255
         and len_en <= 1
-        and init_vol <= 15
         and vol_dir <= 1
-        and vol_sweep <= 7
         and sweep_time <= 7
         and sweep_dir <= 1
         and sweep_shift <= 7
@@ -671,11 +878,14 @@ def is_damaged_uge(data: bytes) -> bool:
         return False
     if version == 0 and data[4] == 0 and data[260] == 0 and data[off + 4] == 0 and init_vol == 0:
         return False
-    # If enough bytes exist, also verify second duty instrument starts with itype == 0
-    inst_size = 304 if version < 4 else (310 if version < 6 else 1394)
+    # Exact instrument struct sizes: v0..v3=304, v4..v5=310, v6=1385 (SizeOf(TInstrumentV3))
+    inst_size = _inst_size_for_version(version)
     if len(data) >= off + inst_size + 4:
         itype2 = struct.unpack_from("<I", data, off + inst_size)[0]
-        if itype2 != 0:
+        if version < 3:
+            if itype2 > 2:
+                return False
+        elif itype2 != 0:
             return False
     return True
 

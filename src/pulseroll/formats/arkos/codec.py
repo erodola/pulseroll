@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime
 import io
 import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import TYPE_CHECKING
+from xml.parsers import expat
 
 from ... import _containers
 from ..._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
@@ -29,7 +31,9 @@ from .instruments import (
     ARKOS_DEFAULT_DIGIDRUM_NOTE,
     ARKOS_DEFAULT_PSG_FREQUENCY_HZ,
     ARKOS_DEFAULT_REPLAY_HZ,
+    ARKOS_MIXING_OUTPUTS,
     ArkosArpeggio,
+    ArkosAutoSpread,
     ArkosInstrument,
     ArkosInstrumentCell,
     ArkosPattern,
@@ -64,12 +68,16 @@ _MAX_EXPRESSIONS = 1024
 _MAX_POSITIONS = 4096
 _MAX_PATTERNS = 4096
 _MAX_TRACKS = 65536
+_MAX_TRACK_IDX = 0xFFFF
 _MAX_TRACK_HEIGHT = 256
 _MAX_SAMPLE_BYTES = 16 * 1024 * 1024
 
 _UNSAFE_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _AKS_NS_MARKER = b"ArkosTrackerSong"
 _AKS_ROOT_RE = re.compile(rb"<\s*(?:aks:)?song(?:\s|>)", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?")
+
+_MIXING_OUTPUT_CANON: dict[str, str] = {m.lower(): m for m in ARKOS_MIXING_OUTPUTS}
 
 _LEGACY_LINK_MAP: dict[str, str] = {
     "noSoftwareNoHardware": "noSoftwareNoHardware",
@@ -86,6 +94,30 @@ _LEGACY_LINK_MAP: dict[str, str] = {
     "hardToSoft": "hardwareToSoftware",
 }
 
+_KNOWN_CELL_TAGS: frozenset[str] = frozenset({
+    "volume",
+    "noise",
+    "primaryPeriod",
+    "softwarePeriod",
+    "primaryArpeggioNoteInOctave",
+    "primaryArpeggioOctave",
+    "softwareArpeggio",
+    "primaryPitch",
+    "softwarePitch",
+    "link",
+    "ratio",
+    "hardwareEnvelope",
+    "hardwareCurve",
+    "secondaryPeriod",
+    "hardwarePeriod",
+    "secondaryArpeggioNoteInOctave",
+    "secondaryArpeggioOctave",
+    "hardwareArpeggio",
+    "secondaryPitch",
+    "hardwarePitch",
+    "isRetrig",
+})
+
 
 def _strip_ns(tag: str) -> str:
     if "}" in tag:
@@ -97,10 +129,34 @@ def _split_signed_arpeggio(value: int) -> tuple[int, int]:
     """Split a legacy signed semitone offset into ``(note_in_octave, octave)`` matching AT2/AT3."""
     if value >= 0:
         return value % 12, value // 12
-    # Truncate toward zero like C++/Rust integer division
     q = -((-value) // 12)
     r = -((-value) % 12)
     return r, q
+
+
+def _normalize_date_to_ms(raw: str) -> str:
+    """Convert an AT2 ``YYYY-MM-DD`` date string to unsigned epoch milliseconds, or return digits as-is."""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    m = _ISO_DATE_RE.match(s)
+    if m is not None:
+        try:
+            year = int(m.group(1))
+            month = int(m.group(2))
+            day = int(m.group(3))
+            hour = int(m.group(4)) if m.group(4) else 0
+            minute = int(m.group(5)) if m.group(5) else 0
+            second = int(m.group(6)) if m.group(6) else 0
+            dt = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+            ms = int(dt.timestamp() * 1000)
+            if ms >= 0:
+                return str(ms)
+        except (ValueError, OverflowError, OSError):
+            return ""
+    return ""
 
 
 def _unwrap_if_zip(data: bytes, max_decompressed_bytes: int) -> tuple[bytes, bool]:
@@ -119,14 +175,32 @@ def _unwrap_if_zip(data: bytes, max_decompressed_bytes: int) -> tuple[bytes, boo
     return data, False
 
 
+def _decode_head_ascii_probe(data: bytes) -> bytes:
+    """Return a UTF-8/ASCII-normalized view of the XML head (supporting UTF-16 BOM/null-interleaved XML)."""
+    chunk = data[:8192]
+    if chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return chunk.decode("utf-16", errors="ignore").encode("utf-8", errors="ignore")
+        except (UnicodeDecodeError, LookupError):
+            return b""
+    # Handle BOM-less UTF-16LE/BE XML starting with "<?xml" or "<song"
+    if len(chunk) >= 4 and (chunk[:4] in (b"<\x00?\x00", b"\x00<\x00?", b"<\x00s\x00", b"\x00<\x00s")):
+        enc = "utf-16-le" if chunk[0] == ord("<") else "utf-16-be"
+        try:
+            return chunk.decode(enc, errors="ignore").encode("utf-8", errors="ignore")
+        except (UnicodeDecodeError, LookupError):
+            return b""
+    if chunk.startswith(b"\xef\xbb\xbf"):
+        chunk = chunk[3:]
+    return chunk
+
+
 def _strip_bom_ws(data: bytes) -> bytes:
-    if data.startswith(b"\xef\xbb\xbf"):
-        data = data[3:]
-    return data.lstrip(b" \t\r\n")
+    return _decode_head_ascii_probe(data).lstrip(b" \t\r\n")
 
 
 def _looks_like_aks_xml(data: bytes) -> bool:
-    head = _strip_bom_ws(data[:4096])
+    head = _strip_bom_ws(data)
     if not head.startswith(b"<"):
         return False
     if _AKS_ROOT_RE.search(head) is None:
@@ -138,16 +212,40 @@ def _looks_like_aks_xml(data: bytes) -> bool:
     )
 
 
-def _reject_unsafe_xml(data: bytes) -> None:
-    if _UNSAFE_XML_RE.search(data) is not None:
+def _safe_parse_xml(xml_bytes: bytes) -> ET.Element:
+    """Parse ``xml_bytes`` with Expat while forbidding DTD/ENTITY declarations in any encoding."""
+    builder = ET.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+
+    def _forbid_dtd(*_args: object) -> None:
         raise FormatError("Arkos Tracker XML must not contain DOCTYPE or ENTITY declarations.")
+
+    parser.StartDoctypeDeclHandler = _forbid_dtd
+    parser.EntityDeclHandler = _forbid_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_dtd
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    parser.StartElementHandler = builder.start
+    parser.EndElementHandler = builder.end
+    parser.CharacterDataHandler = builder.data
+
+    try:
+        parser.Parse(xml_bytes, True)
+        root = builder.close()
+    except FormatError:
+        raise
+    except (expat.ExpatError, ET.ParseError, UnicodeDecodeError, LookupError, ValueError, OverflowError) as exc:
+        raise FormatError(f"Malformed Arkos Tracker XML: {exc}") from exc
+    if root is None:
+        raise FormatError("Arkos Tracker XML is empty.")
+    return root
 
 
 def is_valid_aks(data: bytes) -> bool:
     """Return True if ``data`` is a structurally plausible Arkos Tracker 2/3 XML payload."""
     if not data or len(data) < 32:
         return False
-    head = _strip_bom_ws(data[:4096])
+    head = _strip_bom_ws(data)
     if not head.startswith(b"<"):
         return False
     if _UNSAFE_XML_RE.search(head) is not None:
@@ -159,7 +257,7 @@ def is_damaged_aks(data: bytes) -> bool:
     """Return True if ``data`` carries Arkos Tracker XML markers even if truncated or malformed."""
     if not data:
         return False
-    head = _strip_bom_ws(data[:4096])
+    head = _strip_bom_ws(data)
     if not head.startswith(b"<"):
         return False
     if _AKS_NS_MARKER in head:
@@ -177,13 +275,21 @@ def _parse_int(text: str | None, default: int = 0) -> int:
     s = text.strip()
     if not s:
         return default
+    if len(s) > 64:
+        raise FormatError(f"Integer value too long ({len(s)} chars) in Arkos Tracker XML.")
     try:
         return int(s, 10)
-    except ValueError:
+    except (ValueError, OverflowError):
         try:
-            return int(float(s))
-        except ValueError as exc:
+            fval = float(s)
+        except (ValueError, OverflowError) as exc:
             raise FormatError(f"Invalid integer value {text!r} in Arkos Tracker XML.") from exc
+        if not math.isfinite(fval):
+            raise FormatError(f"Non-finite integer value {text!r} in Arkos Tracker XML.")
+        try:
+            return int(fval)
+        except (ValueError, OverflowError) as exc:
+            raise FormatError(f"Overflow converting integer value {text!r} in Arkos Tracker XML.") from exc
 
 
 def _parse_float(text: str | None, default: float = 0.0) -> float:
@@ -192,9 +298,11 @@ def _parse_float(text: str | None, default: float = 0.0) -> float:
     s = text.strip()
     if not s:
         return default
+    if len(s) > 64:
+        raise FormatError(f"Floating-point value too long ({len(s)} chars) in Arkos Tracker XML.")
     try:
         val = float(s)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise FormatError(f"Invalid floating-point value {text!r} in Arkos Tracker XML.") from exc
     if not math.isfinite(val):
         raise FormatError(f"Non-finite floating-point value {text!r} in Arkos Tracker XML.")
@@ -220,31 +328,42 @@ def _parse_xml_root(raw: bytes, max_decompressed_bytes: int) -> tuple[ET.Element
         )
     if not xml_bytes.strip():
         raise FormatError("Arkos Tracker file is empty.")
-    _reject_unsafe_xml(xml_bytes)
-    try:
-        root = ET.fromstring(xml_bytes)
-    except (ET.ParseError, UnicodeDecodeError, ValueError) as exc:
-        raise FormatError(f"Malformed Arkos Tracker XML: {exc}") from exc
+    root = _safe_parse_xml(xml_bytes)
     if _strip_ns(root.tag) != "song":
         raise FormatError(f"Expected Arkos Tracker <song> root element, got <{_strip_ns(root.tag)}>.")
     return root, was_zip
 
 
-def _parse_instrument_cell(el: ET.Element) -> ArkosInstrumentCell:
+def _parse_instrument_cell(el: ET.Element, *, is_legacy: bool = False) -> ArkosInstrumentCell:
     volume = 0
     noise = 0
-    primary_period = 0
-    primary_arp_note = 0
-    primary_arp_oct = 0
-    primary_pitch = 0
     link = "noSoftwareNoHardware"
     ratio = 4
     hw_env = 8
-    secondary_period = 0
-    secondary_arp_note = 0
-    secondary_arp_oct = 0
-    secondary_pitch = 0
     is_retrig = False
+
+    # Track modern primary/secondary AND legacy software/hardware fields independently
+    # so AT2 hardOnly / hardToSoft swaps are independent of XML child element order.
+    prim_period = 0
+    prim_arp_note = 0
+    prim_arp_oct = 0
+    prim_pitch = 0
+    sec_period = 0
+    sec_arp_note = 0
+    sec_arp_oct = 0
+    sec_pitch = 0
+
+    saw_legacy_fields = False
+    sw_period = 0
+    sw_arp_note = 0
+    sw_arp_oct = 0
+    sw_pitch = 0
+    hw_period = 0
+    hw_arp_note = 0
+    hw_arp_oct = 0
+    hw_pitch = 0
+
+    extra_fields: dict[str, str] = {}
 
     for child in el:
         tag = _strip_ns(child.tag)
@@ -253,54 +372,106 @@ def _parse_instrument_cell(el: ET.Element) -> ArkosInstrumentCell:
             volume = max(0, min(15, _parse_int(txt, 0)))
         elif tag == "noise":
             noise = max(0, min(31, _parse_int(txt, 0)))
-        elif tag in ("primaryPeriod", "softwarePeriod"):
-            primary_period = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "primaryPeriod":
+            prim_period = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "softwarePeriod":
+            saw_legacy_fields = True
+            sw_period = max(-65535, min(65535, _parse_int(txt, 0)))
         elif tag == "primaryArpeggioNoteInOctave":
-            primary_arp_note = max(-12, min(12, _parse_int(txt, 0)))
+            prim_arp_note = max(-12, min(12, _parse_int(txt, 0)))
         elif tag == "primaryArpeggioOctave":
-            primary_arp_oct = max(-16, min(16, _parse_int(txt, 0)))
+            prim_arp_oct = max(-16, min(16, _parse_int(txt, 0)))
         elif tag == "softwareArpeggio":
+            saw_legacy_fields = True
             n, o = _split_signed_arpeggio(_parse_int(txt, 0))
-            primary_arp_note = max(-12, min(12, n))
-            primary_arp_oct = max(-16, min(16, o))
-        elif tag in ("primaryPitch", "softwarePitch"):
-            primary_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
+            sw_arp_note = max(-12, min(12, n))
+            sw_arp_oct = max(-16, min(16, o))
+        elif tag == "primaryPitch":
+            prim_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "softwarePitch":
+            saw_legacy_fields = True
+            sw_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
         elif tag == "link":
             link = _LEGACY_LINK_MAP.get((txt or "").strip(), "noSoftwareNoHardware")
         elif tag == "ratio":
             ratio = max(0, min(15, _parse_int(txt, 4)))
         elif tag in ("hardwareEnvelope", "hardwareCurve"):
             hw_env = max(0, min(15, _parse_int(txt, 8)))
-        elif tag in ("secondaryPeriod", "hardwarePeriod"):
-            secondary_period = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "secondaryPeriod":
+            sec_period = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "hardwarePeriod":
+            saw_legacy_fields = True
+            hw_period = max(-65535, min(65535, _parse_int(txt, 0)))
         elif tag == "secondaryArpeggioNoteInOctave":
-            secondary_arp_note = max(-12, min(12, _parse_int(txt, 0)))
+            sec_arp_note = max(-12, min(12, _parse_int(txt, 0)))
         elif tag == "secondaryArpeggioOctave":
-            secondary_arp_oct = max(-16, min(16, _parse_int(txt, 0)))
+            sec_arp_oct = max(-16, min(16, _parse_int(txt, 0)))
         elif tag == "hardwareArpeggio":
+            saw_legacy_fields = True
             n, o = _split_signed_arpeggio(_parse_int(txt, 0))
-            secondary_arp_note = max(-12, min(12, n))
-            secondary_arp_oct = max(-16, min(16, o))
-        elif tag in ("secondaryPitch", "hardwarePitch"):
-            secondary_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
+            hw_arp_note = max(-12, min(12, n))
+            hw_arp_oct = max(-16, min(16, o))
+        elif tag == "secondaryPitch":
+            sec_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
+        elif tag == "hardwarePitch":
+            saw_legacy_fields = True
+            hw_pitch = max(-65535, min(65535, _parse_int(txt, 0)))
         elif tag == "isRetrig":
             is_retrig = _parse_bool(txt, False)
+        elif tag not in _KNOWN_CELL_TAGS and len(child) == 0:
+            # Preserve AT3 SID / extension scalar tags cleanly
+            extra_fields[tag] = txt or ""
+
+    if is_legacy or saw_legacy_fields:
+        # Official At2SongImporter.cpp:163-184 & PsgInstrumentCellLink.h:114-127:
+        # hardOnly and hardToSoft map hardware -> primary, software -> secondary.
+        if link in ("hardwareOnly", "hardwareToSoftware"):
+            prim_period, prim_arp_note, prim_arp_oct, prim_pitch = hw_period, hw_arp_note, hw_arp_oct, hw_pitch
+            sec_period, sec_arp_note, sec_arp_oct, sec_pitch = sw_period, sw_arp_note, sw_arp_oct, sw_pitch
+        else:
+            prim_period, prim_arp_note, prim_arp_oct, prim_pitch = sw_period, sw_arp_note, sw_arp_oct, sw_pitch
+            sec_period, sec_arp_note, sec_arp_oct, sec_pitch = hw_period, hw_arp_note, hw_arp_oct, hw_pitch
 
     return ArkosInstrumentCell(
         volume=volume,
         noise=noise,
-        primary_period=primary_period,
-        primary_arpeggio_note_in_octave=primary_arp_note,
-        primary_arpeggio_octave=primary_arp_oct,
-        primary_pitch=primary_pitch,
+        primary_period=prim_period,
+        primary_arpeggio_note_in_octave=prim_arp_note,
+        primary_arpeggio_octave=prim_arp_oct,
+        primary_pitch=prim_pitch,
         link=link,
         ratio=ratio,
         hardware_envelope=hw_env,
-        secondary_period=secondary_period,
-        secondary_arpeggio_note_in_octave=secondary_arp_note,
-        secondary_arpeggio_octave=secondary_arp_oct,
-        secondary_pitch=secondary_pitch,
+        secondary_period=sec_period,
+        secondary_arpeggio_note_in_octave=sec_arp_note,
+        secondary_arpeggio_octave=sec_arp_oct,
+        secondary_pitch=sec_pitch,
         is_retrig=is_retrig,
+        extra_fields=extra_fields,
+    )
+
+
+def _parse_auto_spread(el: ET.Element) -> ArkosAutoSpread:
+    psg_section = ""
+    loop_start = 0
+    end_idx = 0
+    is_looping = False
+    for child in el:
+        tag = _strip_ns(child.tag)
+        txt = child.text
+        if tag == "psgSection":
+            psg_section = (txt or "").strip()
+        elif tag == "loopStartIndex":
+            loop_start = max(0, _parse_int(txt, 0))
+        elif tag == "endIndex":
+            end_idx = max(0, _parse_int(txt, 0))
+        elif tag == "isLooping":
+            is_looping = _parse_bool(txt, False)
+    return ArkosAutoSpread(
+        psg_section=psg_section,
+        loop_start_index=loop_start,
+        end_index=end_idx,
+        is_looping=is_looping,
     )
 
 
@@ -316,8 +487,8 @@ def _parse_instrument(el: ET.Element, *, is_legacy: bool) -> tuple[int | None, A
     is_looping = False
     is_sfx_exported = True
     cells: list[ArkosInstrumentCell] = []
+    auto_spreads: list[ArkosAutoSpread] = []
 
-    # Optional digi/sample fields
     sample_freq = 44_100
     sample_amp = 1.0
     sample_orig_file = ""
@@ -355,21 +526,20 @@ def _parse_instrument(el: ET.Element, *, is_legacy: bool) -> tuple[int | None, A
         elif tag == "cells":
             for cell_el in child:
                 if _strip_ns(cell_el.tag) in ("cell", "fmInstrumentCell"):
-                    cells.append(_parse_instrument_cell(cell_el))
+                    cells.append(_parse_instrument_cell(cell_el, is_legacy=is_legacy))
         elif tag == "fmInstrumentCell":
-            cells.append(_parse_instrument_cell(child))
-        elif tag == "frequencyHz":
+            cells.append(_parse_instrument_cell(child, is_legacy=True))
+        elif tag in ("frequencyHz", "frequency"):
             sample_freq = max(1, min(1_000_000, _parse_int(txt, 44_100)))
-        elif tag == "amplificationRatio":
+        elif tag in ("amplificationRatio", "volumeRatio"):
             sample_amp = max(0.0, min(1000.0, _parse_float(txt, 1.0)))
         elif tag == "originalFilename":
             sample_orig_file = txt or ""
-        elif tag == "digiNote":
+        elif tag in ("digiNote", "digidrumNote"):
             sample_digi_note = max(0, min(127, _parse_int(txt, ARKOS_DEFAULT_DIGIDRUM_NOTE)))
-        elif tag in ("sampleUnsigned8BitsBase64", "data"):
+        elif tag in ("sampleUnsigned8BitsBase64", "sampleData8bitsUnsignedBase64", "data"):
             b64 = "".join((txt or "").split())
             if b64:
-                # Base64 expands 3 bytes to 4 chars
                 if (len(b64) * 3) // 4 > _MAX_SAMPLE_BYTES:
                     raise FormatError(
                         f"Arkos digi instrument sample exceeds maximum allowed size ({_MAX_SAMPLE_BYTES} bytes)."
@@ -384,18 +554,19 @@ def _parse_instrument(el: ET.Element, *, is_legacy: bool) -> tuple[int | None, A
                     )
                 has_sample_data = True
         elif tag == "autoSpread":
-            # UI-only AT3 envelope auto-spread metadata; ignore cleanly
-            continue
+            auto_spreads.append(_parse_auto_spread(child))
 
     sample_obj: ArkosSampleData | None = None
     if itype == "digi" or has_sample_data:
         itype = "digi"
+        resolved_end = end_idx if end_idx > 0 or not sample_pcm else max(0, len(sample_pcm) - 1)
+        end_idx = resolved_end
         sample_obj = ArkosSampleData(
             frequency_hz=sample_freq,
             amplification_ratio=sample_amp,
             original_filename=sample_orig_file,
             loop_start_index=loop_start,
-            end_index=end_idx if end_idx > 0 or not sample_pcm else max(0, len(sample_pcm) - 1),
+            end_index=resolved_end,
             is_looping=is_looping,
             digidrum_note=sample_digi_note,
             pcm_u8=sample_pcm,
@@ -415,6 +586,7 @@ def _parse_instrument(el: ET.Element, *, is_legacy: bool) -> tuple[int | None, A
         is_sfx_exported=is_sfx_exported,
         cells=cells,
         sample=sample_obj,
+        auto_spreads=auto_spreads,
     )
     return number, inst
 
@@ -534,8 +706,8 @@ def _parse_psg(el: ET.Element, *, is_legacy: bool) -> ArkosPSGConfig:
         elif tag in ("samplePlayerFrequencyHz", "samplePlayerFrequency"):
             sample_hz = max(1, min(1_000_000, _parse_int(txt, 11_025)))
         elif tag == "mixingOutput":
-            m = (txt or "ABC").strip().upper()
-            if m in ("ABC", "ACB", "BAC", "BCA", "CAB", "CBA"):
+            m = _MIXING_OUTPUT_CANON.get((txt or "ABC").strip().lower())
+            if m is not None:
                 mix = m
     if psg_type is None:
         if is_legacy and freq_hz in (1_000_000, 1_773_400, 1_750_000):
@@ -551,7 +723,11 @@ def _parse_psg(el: ET.Element, *, is_legacy: bool) -> ArkosPSGConfig:
     )
 
 
-def _parse_special_track(el: ET.Element) -> ArkosSpecialTrack:
+def _parse_special_track(
+    el: ET.Element,
+    *,
+    value_remap: dict[int, int] | None = None,
+) -> ArkosSpecialTrack:
     idx = 0
     cells: dict[int, int] = {}
     for child in el:
@@ -568,6 +744,8 @@ def _parse_special_track(el: ET.Element) -> ArkosSpecialTrack:
                 elif ct == "value":
                     val = _parse_int(c.text, 0)
             if 0 <= row < _MAX_TRACK_HEIGHT:
+                if value_remap is not None and val > 0 and val in value_remap:
+                    val = value_remap[val]
                 cells[row] = max(0, min(255, val))
     return ArkosSpecialTrack(index=idx, cells=cells)
 
@@ -596,6 +774,8 @@ def _parse_effect(
         elif tag == "hexValue":
             hex_s = txt[1:] if txt.startswith("#") else txt
             if hex_s:
+                if len(hex_s) > 16:
+                    raise FormatError(f"Invalid hex effect value {txt!r} in Arkos Tracker XML.")
                 try:
                     raw_hex = int(hex_s, 16)
                 except ValueError as exc:
@@ -629,14 +809,21 @@ def _parse_track(
     legacy_inst_map: dict[int, int],
     legacy_arp_map: dict[int, int],
     legacy_pitch_map: dict[int, int],
-) -> tuple[int, dict[int, Cell]]:
+) -> tuple[int, dict[int, Cell], dict[str, str]]:
     track_idx = 0
     cell_map: dict[int, Cell] = {}
+    meta: dict[str, str] = {}
 
     for child in el:
         tag = _strip_ns(child.tag)
         if tag in ("index", "number"):
-            track_idx = max(0, _parse_int(child.text, 0))
+            track_idx = _parse_int(child.text, 0)
+            if track_idx < 0 or track_idx > _MAX_TRACK_IDX:
+                raise FormatError(f"Arkos track index {track_idx} out of valid range 0..{_MAX_TRACK_IDX}.")
+        elif tag in ("title", "isReadOnly", "argbColor") and len(child) == 0:
+            val_s = child.text or ""
+            if val_s:
+                meta[tag] = val_s
         elif tag == "cell":
             row_idx = 0
             note_val: int | None = None
@@ -663,11 +850,15 @@ def _parse_track(
             if not (0 <= row_idx < _MAX_TRACK_HEIGHT):
                 continue
 
+            effects: tuple[Effect, ...] = ()
+            if fx_slots:
+                effects = tuple(fx_slots[k] for k in sorted(fx_slots))
+
             note_str = ""
             out_inst: int | None = None
             if inst_val is not None and inst_val == 0:
                 # Arkos Tracker uses instrument 0 (with a placeholder note) for RST / note-off
-                note_str = "OFF"
+                note_str = "off"
                 out_inst = None
             else:
                 if note_val is not None and 0 <= note_val <= 127:
@@ -677,15 +868,64 @@ def _parse_track(
                         out_inst = legacy_inst_map[inst_val]
                     else:
                         out_inst = inst_val
-
-            effects: tuple[Effect, ...] = ()
-            if fx_slots:
-                effects = tuple(fx_slots[k] for k in sorted(fx_slots))
+                # Official AT2->AT3 importer (SubsongReader.cpp:94-96): strip instrument
+                # when pitchGlide accompanies note + instrument so glide does not retrigger.
+                if is_legacy and note_str and out_inst is not None and any(fx.code.startswith("G") for fx in effects):
+                    out_inst = None
 
             if note_str or out_inst is not None or effects:
                 cell_map[row_idx] = Cell(note=note_str, instrument=out_inst, effects=effects)
 
-    return track_idx, cell_map
+    return track_idx, cell_map, meta
+
+
+def _parse_track_index_block(el: ET.Element) -> list[int]:
+    """Parse one ``<trackIndexes>`` / ``<speedTrackIndex>`` / ``<eventTrackIndex>`` block.
+
+    Supports both official AT3 (single ``<trackIndex>`` + optional ``<linkedTrackIndex>``
+    where ``<linkedTrackIndex>`` wins) and legacy flat multi-``<trackIndex>`` lists.
+    """
+    primary_list: list[int] = []
+    linked: int | None = None
+    for child in el:
+        tag = _strip_ns(child.tag)
+        if tag in ("trackIndex", "speedTrackNumber", "eventTrackNumber"):
+            val = _parse_int(child.text, 0)
+            if val < 0 or val > _MAX_TRACK_IDX:
+                raise FormatError(f"Arkos track index {val} out of valid range 0..{_MAX_TRACK_IDX}.")
+            primary_list.append(val)
+        elif tag == "linkedTrackIndex":
+            val = _parse_int(child.text, 0)
+            if val < 0 or val > _MAX_TRACK_IDX:
+                raise FormatError(f"Arkos linkedTrackIndex {val} out of valid range 0..{_MAX_TRACK_IDX}.")
+            linked = val
+    if linked is not None:
+        return [linked]
+    return primary_list
+
+
+def _parse_transpositions_block(el: ET.Element) -> tuple[dict[int, int], list[int]]:
+    """Parse AT3 ``<transpositions>`` block supporting both ``<channel>/<value>`` and flat integer formats."""
+    by_ch: dict[int, int] = {}
+    flat: list[int] = []
+    for tr_el in el:
+        if _strip_ns(tr_el.tag) != "transposition":
+            continue
+        ch_val: int | None = None
+        tr_val: int | None = None
+        for sub in tr_el:
+            st = _strip_ns(sub.tag)
+            if st == "channel":
+                ch_val = _parse_int(sub.text, 0)
+            elif st == "value":
+                tr_val = _parse_int(sub.text, 0)
+        if ch_val is not None or tr_val is not None:
+            ch = max(0, ch_val if ch_val is not None else 0)
+            val = max(-128, min(127, tr_val if tr_val is not None else 0))
+            by_ch[ch] = val
+        else:
+            flat.append(max(-128, min(127, _parse_int(tr_el.text, 0))))
+    return by_ch, flat
 
 
 def _parse_subsong(
@@ -705,9 +945,10 @@ def _parse_subsong(
     hl1 = 4
     hl2 = 4
     psgs: list[ArkosPSGConfig] = []
-    positions: list[ArkosPosition] = []
+    raw_positions: list[tuple[int, int, str, int, dict[int, int], list[int]]] = []
     patterns: list[ArkosPattern] = []
     raw_tracks: dict[int, dict[int, Cell]] = {}
+    track_metadata: dict[int, dict[str, str]] = {}
     speed_tracks: dict[int, ArkosSpecialTrack] = {}
     event_tracks: dict[int, ArkosSpecialTrack] = {}
 
@@ -727,9 +968,9 @@ def _parse_subsong(
         elif tag == "digiChannel":
             digi_ch = max(0, _parse_int(txt, 0))
         elif tag == "highlightSpacing":
-            hl1 = max(1, min(256, _parse_int(txt, 4)))
+            hl1 = max(1, min(255, _parse_int(txt, 4)))
         elif tag == "secondaryHighlight":
-            hl2 = max(1, min(256, _parse_int(txt, 4)))
+            hl2 = max(1, min(255, _parse_int(txt, 4)))
         elif tag == "psgs":
             for psg_el in child:
                 if _strip_ns(psg_el.tag) == "psg":
@@ -744,13 +985,14 @@ def _parse_subsong(
             for pos_el in child:
                 if _strip_ns(pos_el.tag) != "position":
                     continue
-                if len(positions) >= _MAX_POSITIONS:
+                if len(raw_positions) >= _MAX_POSITIONS:
                     raise FormatError(f"Arkos subsong exceeds maximum position count ({_MAX_POSITIONS}).")
                 pat_idx = 0
                 height = 64
                 marker_name = ""
                 marker_color = 0xFF808080
-                transps: list[int] = []
+                transps_by_ch: dict[int, int] = {}
+                transps_flat: list[int] = []
                 for pc in pos_el:
                     pt = _strip_ns(pc.tag)
                     if pt == "patternIndex":
@@ -762,18 +1004,8 @@ def _parse_subsong(
                     elif pt == "markerColor":
                         marker_color = _parse_int(pc.text, 0xFF808080) & 0xFFFFFFFF
                     elif pt == "transpositions":
-                        for tr_el in pc:
-                            if _strip_ns(tr_el.tag) == "transposition":
-                                transps.append(max(-128, min(127, _parse_int(tr_el.text, 0))))
-                positions.append(
-                    ArkosPosition(
-                        pattern_index=pat_idx,
-                        height=height,
-                        marker_name=marker_name,
-                        marker_color=marker_color,
-                        transpositions=transps,
-                    )
-                )
+                        transps_by_ch, transps_flat = _parse_transpositions_block(pc)
+                raw_positions.append((pat_idx, height, marker_name, marker_color, transps_by_ch, transps_flat))
         elif tag == "patterns":
             for pat_el in child:
                 if _strip_ns(pat_el.tag) != "pattern":
@@ -790,16 +1022,18 @@ def _parse_subsong(
                 for pc in pat_el:
                     pt = _strip_ns(pc.tag)
                     if pt == "trackIndexes":
-                        for ti_el in pc:
-                            if _strip_ns(ti_el.tag) == "trackIndex":
-                                track_indexes.append(max(0, _parse_int(ti_el.text, 0)))
+                        track_indexes.extend(_parse_track_index_block(pc))
                     elif pt == "patternCell":
                         tnum = 0
                         trsp = 0
                         for pcc in pc:
                             pct = _strip_ns(pcc.tag)
                             if pct in ("trackNumber", "trackIndex"):
-                                tnum = max(0, _parse_int(pcc.text, 0))
+                                tnum = _parse_int(pcc.text, 0)
+                                if tnum < 0 or tnum > _MAX_TRACK_IDX:
+                                    raise FormatError(
+                                        f"Arkos patternCell trackNumber {tnum} out of valid range 0..{_MAX_TRACK_IDX}."
+                                    )
                             elif pct == "transposition":
                                 trsp = max(-128, min(127, _parse_int(pcc.text, 0)))
                         track_indexes.append(tnum)
@@ -807,13 +1041,13 @@ def _parse_subsong(
                     elif pt == "height":
                         height = max(1, min(_MAX_TRACK_HEIGHT, _parse_int(pc.text, 64)))
                     elif pt == "speedTrackIndex":
-                        for sc in pc:
-                            if _strip_ns(sc.tag) in ("trackIndex", "speedTrackNumber"):
-                                speed_idx = max(0, _parse_int(sc.text, 0))
+                        vals = _parse_track_index_block(pc)
+                        if vals:
+                            speed_idx = vals[0]
                     elif pt == "eventTrackIndex":
-                        for ec in pc:
-                            if _strip_ns(ec.tag) in ("trackIndex", "eventTrackNumber"):
-                                event_idx = max(0, _parse_int(ec.text, 0))
+                        vals = _parse_track_index_block(pc)
+                        if vals:
+                            event_idx = vals[0]
                     elif pt == "speedTrackNumber":
                         speed_idx = max(0, _parse_int(pc.text, 0))
                     elif pt == "eventTrackNumber":
@@ -831,24 +1065,16 @@ def _parse_subsong(
                     )
                 )
                 if is_legacy:
-                    if len(positions) >= _MAX_POSITIONS:
+                    if len(raw_positions) >= _MAX_POSITIONS:
                         raise FormatError(f"Arkos subsong exceeds maximum position count ({_MAX_POSITIONS}).")
-                    positions.append(
-                        ArkosPosition(
-                            pattern_index=pat_idx,
-                            height=height,
-                            marker_name="",
-                            marker_color=color_argb,
-                            transpositions=transpositions,
-                        )
-                    )
+                    raw_positions.append((pat_idx, height, "", color_argb, {}, transpositions))
         elif tag == "tracks":
             for tr_el in child:
                 if _strip_ns(tr_el.tag) != "track":
                     continue
                 if len(raw_tracks) >= _MAX_TRACKS:
                     raise FormatError(f"Arkos subsong exceeds maximum track count ({_MAX_TRACKS}).")
-                t_idx, cell_map = _parse_track(
+                t_idx, cell_map, t_meta = _parse_track(
                     tr_el,
                     is_legacy=is_legacy,
                     legacy_inst_map=legacy_inst_map,
@@ -856,6 +1082,8 @@ def _parse_subsong(
                     legacy_pitch_map=legacy_pitch_map,
                 )
                 raw_tracks[t_idx] = cell_map
+                if t_meta:
+                    track_metadata[t_idx] = t_meta
         elif tag == "speedTracks":
             for st_el in child:
                 if _strip_ns(st_el.tag) == "speedTrack":
@@ -865,7 +1093,10 @@ def _parse_subsong(
         elif tag == "eventTracks":
             for et_el in child:
                 if _strip_ns(et_el.tag) == "eventTrack":
-                    et = _parse_special_track(et_el)
+                    et = _parse_special_track(
+                        et_el,
+                        value_remap=legacy_inst_map if is_legacy else None,
+                    )
                     if et.cells:
                         event_tracks[et.index] = et
 
@@ -876,10 +1107,28 @@ def _parse_subsong(
 
     if not patterns:
         patterns = [ArkosPattern(track_indexes=[0] * n_channels)]
-    if not positions:
-        positions = [ArkosPosition(pattern_index=0, height=64, transpositions=[0] * n_channels)]
 
-    # Normalize pattern track widths and position transposition widths
+    positions: list[ArkosPosition] = []
+    if not raw_positions:
+        positions = [ArkosPosition(pattern_index=0, height=64, transpositions=[0] * n_channels)]
+    else:
+        for pat_idx, height, marker_name, marker_color, transps_by_ch, transps_flat in raw_positions:
+            if transps_by_ch:
+                tr_list = [transps_by_ch.get(ch, 0) for ch in range(n_channels)]
+            else:
+                tr_list = list(transps_flat[:n_channels])
+                if len(tr_list) < n_channels:
+                    tr_list.extend([0] * (n_channels - len(tr_list)))
+            positions.append(
+                ArkosPosition(
+                    pattern_index=pat_idx,
+                    height=height,
+                    marker_name=marker_name,
+                    marker_color=marker_color,
+                    transpositions=tr_list,
+                )
+            )
+
     for pat in patterns:
         if len(pat.track_indexes) < n_channels:
             pat.track_indexes.extend([0] * (n_channels - len(pat.track_indexes)))
@@ -897,10 +1146,6 @@ def _parse_subsong(
                 f"Arkos position references out-of-range pattern index {pos.pattern_index} "
                 f"(subsong has {len(patterns)} patterns)."
             )
-        if len(pos.transpositions) < n_channels:
-            pos.transpositions.extend([0] * (n_channels - len(pos.transpositions)))
-        elif len(pos.transpositions) > n_channels:
-            pos.transpositions = pos.transpositions[:n_channels]
         orig_pat = patterns[pos.pattern_index]
         pkey = (
             tuple(orig_pat.track_indexes),
@@ -927,6 +1172,9 @@ def _parse_subsong(
     end_pos = min(end_pos, n_positions - 1) if n_positions > 0 else 0
     loop_start = min(loop_start, end_pos) if n_positions > 0 else 0
 
+    referenced_tids = {tidx for row in order_rows for tidx in row}
+    pruned_track_meta = {k: v for k, v in track_metadata.items() if k in referenced_tids}
+
     sub = ArkosSubsong(
         name=title,
         psgs=psgs,
@@ -942,6 +1190,7 @@ def _parse_subsong(
         patterns=patterns,
         speed_tracks=speed_tracks,
         event_tracks=event_tracks,
+        track_metadata=pruned_track_meta,
     )
     sub.orders = OrderMatrix(
         n_channels,
@@ -950,7 +1199,6 @@ def _parse_subsong(
         supports_transposes=True,
     )
 
-    # Compute the maximum height each (channel, track_idx) is played at
     track_heights: dict[tuple[int, int], int] = {}
     for pos_idx, row in enumerate(order_rows):
         h = positions[pos_idx].height
@@ -999,9 +1247,9 @@ def load_aks_into(
         elif tag == "comment":
             comment = child.text or ""
         elif tag in ("creationDate", "creationDateMs"):
-            creation_date = (child.text or "").strip()
+            creation_date = _normalize_date_to_ms(child.text or "")
         elif tag in ("modificationDate", "modificationDateMs"):
-            modification_date = (child.text or "").strip()
+            modification_date = _normalize_date_to_ms(child.text or "")
 
     is_legacy = format_version.startswith("1") or any(
         _strip_ns(c.tag) in ("fmInstruments", "pitchs") for c in root
@@ -1015,25 +1263,47 @@ def load_aks_into(
     legacy_pitch_map: dict[int, int] = {}
 
     if is_legacy:
+        # AT2 <fmInstruments> and <sampleInstruments> share one unified 1-based <number> space.
+        legacy_raw_insts: list[tuple[int | None, int, ArkosInstrument]] = []
+        seq = 0
+        for child in root:
+            tag = _strip_ns(child.tag)
+            if tag in ("instruments", "fmInstruments", "sampleInstruments"):
+                for inst_el in child:
+                    itag = _strip_ns(inst_el.tag)
+                    if itag not in ("instrument", "fmInstrument", "sampleInstrument"):
+                        continue
+                    if len(legacy_raw_insts) >= _MAX_INSTRUMENTS - 1:
+                        raise FormatError(f"Arkos song exceeds maximum instrument count ({_MAX_INSTRUMENTS}).")
+                    num, inst = _parse_instrument(inst_el, is_legacy=True)
+                    legacy_raw_insts.append((num, seq, inst))
+                    seq += 1
+        # Sort by 1-based <number> so interleaved PSG and sample instruments keep their exact slot order
+        legacy_raw_insts.sort(key=lambda item: (item[0] if (item[0] is not None and item[0] > 0) else 1_000_000 + item[1], item[1]))
         instruments.append(ArkosInstrument.empty())
+        for num, _seq, inst in legacy_raw_insts:
+            slot = len(instruments)
+            if num is not None and num > 0:
+                legacy_inst_map[num] = slot
+            instruments.append(inst)
+
         arpeggios.append(ArkosArpeggio.empty())
         pitch_tables.append(ArkosPitchTable.empty())
+    else:
+        for child in root:
+            tag = _strip_ns(child.tag)
+            if tag == "instruments":
+                for inst_el in child:
+                    if _strip_ns(inst_el.tag) != "instrument":
+                        continue
+                    if len(instruments) >= _MAX_INSTRUMENTS:
+                        raise FormatError(f"Arkos song exceeds maximum instrument count ({_MAX_INSTRUMENTS}).")
+                    _, inst = _parse_instrument(inst_el, is_legacy=False)
+                    instruments.append(inst)
 
     for child in root:
         tag = _strip_ns(child.tag)
-        if tag in ("instruments", "fmInstruments", "sampleInstruments"):
-            for inst_el in child:
-                itag = _strip_ns(inst_el.tag)
-                if itag not in ("instrument", "fmInstrument", "sampleInstrument"):
-                    continue
-                if len(instruments) >= _MAX_INSTRUMENTS:
-                    raise FormatError(f"Arkos song exceeds maximum instrument count ({_MAX_INSTRUMENTS}).")
-                num, inst = _parse_instrument(inst_el, is_legacy=is_legacy)
-                slot = len(instruments)
-                if is_legacy and num is not None and num > 0:
-                    legacy_inst_map[num] = slot
-                instruments.append(inst)
-        elif tag == "arpeggios":
+        if tag == "arpeggios":
             for arp_el in child:
                 if _strip_ns(arp_el.tag) not in ("expression", "arpeggio"):
                     continue
@@ -1099,10 +1369,15 @@ def load_aks_into(
     song._refresh_system_label()
 
 
-def probe_aks(path: str, data: bytes) -> ProbeResult:
+def probe_aks(
+    path: str,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> ProbeResult:
     """Inspect an Arkos Tracker 2/3 ``.aks`` payload without constructing full track objects."""
     try:
-        root, was_zip = _parse_xml_root(data, DEFAULT_MAX_DECOMPRESSED_BYTES)
+        root, was_zip = _parse_xml_root(data, max_decompressed_bytes)
     except FormatError as exc:
         return ProbeResult(
             path=path,
@@ -1238,12 +1513,10 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
         _sub_text(p_el, "samplePlayerFrequencyHz", psg.sample_player_frequency_hz)
         _sub_text(p_el, "mixingOutput", psg.mixing_output)
 
-    # Build unified subsong track index pool (deterministic, collision-free across channels)
     n_channels = sub.n_channels
-    # Map (ch, local_track_idx) -> global_track_idx
     track_id_map: dict[tuple[int, int], int] = {}
     global_tracks: dict[int, Track] = {}
-    # Assign original track_idx when unambiguous; allocate fresh IDs on cross-channel content collision
+    global_track_meta: dict[int, dict[str, str]] = {}
     used_ids: set[int] = set()
 
     def _track_sig(
@@ -1266,7 +1539,6 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
                 seen_ref.add((ch, tidx))
                 referenced.append((ch, tidx))
 
-    # First pass: try preserving native track indices
     collisions: list[tuple[int, int, Track]] = []
     for ch, tidx in referenced:
         tr = sub.tracks[ch].get(tidx)
@@ -1278,6 +1550,8 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
             track_id_map[(ch, tidx)] = tidx
             global_tracks[tidx] = tr
             sig_by_id[tidx] = sig
+            if tidx in sub.track_metadata:
+                global_track_meta[tidx] = sub.track_metadata[tidx]
         elif sig_by_id[tidx] == sig:
             track_id_map[(ch, tidx)] = tidx
         else:
@@ -1290,9 +1564,10 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
         used_ids.add(next_id)
         track_id_map[(ch, tidx)] = next_id
         global_tracks[next_id] = tr
+        if tidx in sub.track_metadata:
+            global_track_meta[next_id] = sub.track_metadata[tidx]
         next_id += 1
 
-    # Deduplicate patterns cleanly while preserving speed/event track links and color
     pat_list: list[ArkosPattern] = []
     pat_key_map: dict[tuple[tuple[int, ...], int, int, int], int] = {}
     out_positions: list[ArkosPosition] = []
@@ -1360,16 +1635,20 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
         _sub_text(p_el, "height", pos.height)
         _sub_text(p_el, "markerName", pos.marker_name)
         _sub_text(p_el, "markerColor", pos.marker_color)
-        if any(t != 0 for t in pos.transpositions):
-            tr_el = ET.SubElement(p_el, "transpositions")
-            for t in pos.transpositions:
-                _sub_text(tr_el, "transposition", t)
+        # Official AT3 PositionSerializer.cpp:32-43: <transpositions><transposition><channel>..</channel><value>..</value></transposition></transpositions>
+        tr_el = ET.SubElement(p_el, "transpositions")
+        for ch_idx, t in enumerate(pos.transpositions):
+            if t != 0:
+                item_el = ET.SubElement(tr_el, "transposition")
+                _sub_text(item_el, "channel", ch_idx)
+                _sub_text(item_el, "value", t)
 
     patterns_el = ET.SubElement(sub_el, "patterns")
     for pat in pat_list:
         pat_el = ET.SubElement(patterns_el, "pattern")
-        ti_el = ET.SubElement(pat_el, "trackIndexes")
+        # Official AT3 PatternSerializer.cpp:21-25: ONE <trackIndexes> element per channel
         for tidx in pat.track_indexes:
+            ti_el = ET.SubElement(pat_el, "trackIndexes")
             _sub_text(ti_el, "trackIndex", tidx)
         st_el = ET.SubElement(pat_el, "speedTrackIndex")
         _sub_text(st_el, "trackIndex", pat.speed_track_index)
@@ -1382,10 +1661,15 @@ def _serialize_subsong(parent: ET.Element, sub: ArkosSubsong) -> None:
         tr = global_tracks[tidx]
         tr_el = ET.SubElement(tracks_el, "track")
         _sub_text(tr_el, "index", tidx)
+        t_meta = global_track_meta.get(tidx)
+        if t_meta:
+            for mkey in ("title", "isReadOnly", "argbColor"):
+                if mkey in t_meta:
+                    _sub_text(tr_el, mkey, t_meta[mkey])
         for row_idx, cell in tr.iter_nonempty():
             c_el = ET.SubElement(tr_el, "cell")
             _sub_text(c_el, "index", row_idx)
-            if cell.note == "OFF":
+            if cell.note == "off":
                 _sub_text(c_el, "note", 48)
                 _sub_text(c_el, "instrument", 0)
             else:
@@ -1444,18 +1728,22 @@ def dump_aks_bytes(song: ArkosSong, *, compressed: bool = False) -> bytes:
     _sub_text(root, "author", song.author)
     _sub_text(root, "composer", song.composer)
     _sub_text(root, "comment", song.comment)
-    if song.creation_date:
-        _sub_text(root, "creationDateMs", song.creation_date)
-    if song.modification_date:
-        _sub_text(root, "modificationDateMs", song.modification_date)
+    c_ms = _normalize_date_to_ms(song.creation_date)
+    if c_ms:
+        _sub_text(root, "creationDateMs", c_ms)
+    m_ms = _normalize_date_to_ms(song.modification_date)
+    if m_ms:
+        _sub_text(root, "modificationDateMs", m_ms)
 
     insts_el = ET.SubElement(root, "instruments")
     for inst in song.instruments:
         i_el = ET.SubElement(insts_el, "instrument")
         _sub_text(i_el, "name", inst.name)
         _sub_text(i_el, "colorArgb", inst.color_argb)
-        _sub_text(i_el, "type", inst.instrument_type)
-        if inst.instrument_type == "digi" and inst.sample is not None:
+        # Official AT3 InstrumentNodes.cpp:13 only accepts "psg" or "sample"
+        xml_type = "sample" if inst.instrument_type in ("digi", "sample") else "psg"
+        _sub_text(i_el, "type", xml_type)
+        if xml_type == "sample" and inst.sample is not None:
             smp = inst.sample
             _sub_text(i_el, "frequencyHz", smp.frequency_hz)
             _sub_text(i_el, "amplificationRatio", _fmt_float(smp.amplification_ratio))
@@ -1473,6 +1761,12 @@ def dump_aks_bytes(song: ArkosSong, *, compressed: bool = False) -> bytes:
             _sub_text(i_el, "endIndex", inst.end_index)
             _sub_text(i_el, "isLooping", _bool_str(inst.is_looping))
             _sub_text(i_el, "isSfxExported", _bool_str(inst.is_sfx_exported))
+            for asp in inst.auto_spreads:
+                as_el = ET.SubElement(i_el, "autoSpread")
+                _sub_text(as_el, "psgSection", asp.psg_section)
+                _sub_text(as_el, "loopStartIndex", asp.loop_start_index)
+                _sub_text(as_el, "endIndex", asp.end_index)
+                _sub_text(as_el, "isLooping", _bool_str(asp.is_looping))
             cells_el = ET.SubElement(i_el, "cells")
             for cell in inst.cells:
                 c_el = ET.SubElement(cells_el, "cell")
@@ -1490,6 +1784,8 @@ def dump_aks_bytes(song: ArkosSong, *, compressed: bool = False) -> bytes:
                 _sub_text(c_el, "secondaryArpeggioOctave", cell.secondary_arpeggio_octave)
                 _sub_text(c_el, "secondaryPitch", cell.secondary_pitch)
                 _sub_text(c_el, "isRetrig", _bool_str(cell.is_retrig))
+                for ek, ev in sorted(cell.extra_fields.items()):
+                    _sub_text(c_el, ek, ev)
 
     arps_el = ET.SubElement(root, "arpeggios")
     for arp in song._arpeggios:

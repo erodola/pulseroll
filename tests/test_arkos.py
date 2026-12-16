@@ -123,11 +123,11 @@ def test_arkos_at2_legacy_fixture_parsing_and_migration() -> None:
     assert c0.instrument == 1
     assert decode_arkos_effect(c0.effects[0]) == ("volume", 13)  # type: ignore[arg-type]
     assert decode_arkos_effect(c0.effects[1]) == ("arpeggioTable", 1)  # type: ignore[arg-type]
-    # RST cell (instrument=0 in XML -> note="OFF")
+    # RST cell (instrument=0 in XML -> canonical lowercase note="off")
     c_off = song.get_cell(0, 8, 0)
-    assert c_off.note == "OFF"
+    assert c_off.note == "off"
     assert c_off.instrument is None
-    # Channel 1 transpose = +3 -> C-3 (MIDI 48) played as D#3 (MIDI 51)
+    # Channel 1 transpose = +3 -> C-3 (MIDI 36) played as D#3 (MIDI 39)
     assert song.subsongs[0].orders.get_transpose(0, 1) == 3
     c1 = song.get_cell(0, 0, 1)
     assert decode_arkos_effect(c1.effects[0]) == ("pitchUp", 0x120)  # type: ignore[arg-type]
@@ -135,11 +135,18 @@ def test_arkos_at2_legacy_fixture_parsing_and_migration() -> None:
     # Speed track set speed 5 at row 0 -> 16 rows * 5 ticks / 50 Hz = 1.6s
     assert song.get_duration() == pytest.approx(16 * 5 / 50.0, rel=1e-6)
 
-    # Timeline applies channel-1 +3 transpose
+    # Timeline applies channel-1 +3 transpose and direct AT3 MIDI pitch (C-4=48, A-5=69)
     evs_ch1 = [e for e in song.iter_note_events() if e.channel == 1]
     assert len(evs_ch1) == 1
     assert evs_ch1[0].note == "D#3"
-    assert evs_ch1[0].midi_note == 51
+    assert evs_ch1[0].midi_note == 39
+
+    # Channel 0 C-4 (row 0) is cleanly terminated at row 8 by RST ("off") with end_reason="key_off"
+    evs_ch0 = [e for e in song.iter_note_events() if e.channel == 0]
+    assert len(evs_ch0) == 1
+    assert evs_ch0[0].note == "C-4"
+    assert evs_ch0[0].midi_note == 48
+    assert evs_ch0[0].end_reason == "key_off"
 
     # Round-trip canonical AT3 3.0 XML stability
     b1 = song.to_bytes()
@@ -198,7 +205,7 @@ def test_arkos_multi_psg_timing_variable_heights_transposes_and_subsongs() -> No
     assert loop_info.loop_target == (0, 0)
 
     evs = list(song.iter_note_events())
-    assert [e.midi_note for e in evs] == [60, 72]
+    assert [e.midi_note for e in evs] == [48, 60]
 
     # Delete order 1 and verify sync
     song.delete_order(1)

@@ -21,6 +21,7 @@ from pulseroll import (
     AHXInstrument,
     AHXSong,
     ArkosArpeggio,
+    ArkosAutoSpread,
     ArkosInstrument,
     ArkosInstrumentCell,
     ArkosPSGConfig,
@@ -441,6 +442,8 @@ def main() -> None:
     assert isinstance(aks.patterns[0], ArkosPattern)
     _smp = ArkosSampleData(pcm_u8=b"\x80\x80")
     assert _smp.to_sample_buffer().depth == 8
+    _spread = ArkosAutoSpread(psg_section="primaryPitch", loop_start_index=0, end_index=1, is_looping=True)
+    assert _spread.psg_section == "primaryPitch"
 
 
 if __name__ == "__main__":

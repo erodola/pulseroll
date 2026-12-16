@@ -5,17 +5,17 @@ from __future__ import annotations
 import copy
 import os
 from collections.abc import Sequence
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
-from ..._validation import note_to_semitone, parse_note, validate_int
+from ..._validation import note_to_semitone, parse_note, semitone_to_note, validate_int
 from ...effects import Effect
-from ...song import Song
+from ...song import UNSET, Song
 from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import EventKind, TimingEvent, TimingSetup
 from ...types import Cell, OrderMatrix, Subsong, Track
 from ...views import CellView
 from .codec import AKS_CANONICAL_VERSION, dump_aks_bytes, load_aks_into
-from .effects import ARKOS_MAX_EFFECT_COLUMNS, decode_arkos_effect
+from .effects import ARKOS_MAX_EFFECT_COLUMNS, decode_arkos_effect, decode_arkos_effect_info
 from .instruments import (
     ARKOS_DEFAULT_REPLAY_HZ,
     ArkosArpeggio,
@@ -47,12 +47,16 @@ class ArkosSong(Song):
     """
 
     FORMAT_NAME = "arkos"
-    DEFAULT_EXTENSION = ".aks"
+    FILE_EXTENSIONS = (".aks",)
     EFFECT_CODE_WIDTH = 2
-    SUPPORTS_VOLUME_COLUMN = False
-    SUPPORTS_PANNING_COLUMN = False
-    MAX_INSTRUMENT_INDEX = 1023
+    MIN_VOLUME = None
+    MAX_VOLUME = None
+    MAX_INSTRUMENTS = 1024
+    MAX_SEMITONE = 127
+    ALLOWED_SPECIAL_NOTES = frozenset({"off"})
     MAX_EFFECT_COLUMNS = ARKOS_MAX_EFFECT_COLUMNS
+    _CELL_CONTROLS_NEED_BARE_NOTES = True
+    _EFFECT_DECODER = staticmethod(decode_arkos_effect_info)
     _DIFF_PROPERTIES: tuple[str, ...] = ("composer", "comment", "arpeggios", "pitch_tables")
 
     def __init__(
@@ -67,7 +71,15 @@ class ArkosSong(Song):
         replay_frequency_hz: float = ARKOS_DEFAULT_REPLAY_HZ,
         n_rows: int = 64,
     ) -> None:
-        psg_list = list(psgs) if psgs else [ArkosPSGConfig.atari_st()]
+        if psgs is None:
+            psg_list = [ArkosPSGConfig.atari_st()]
+        else:
+            if not isinstance(psgs, list) or not psgs:
+                raise TypeError("psgs must be a non-empty list of ArkosPSGConfig instances.")
+            for i, p in enumerate(psgs):
+                if not isinstance(p, ArkosPSGConfig):
+                    raise TypeError(f"Expected ArkosPSGConfig at psgs[{i}], got {type(p).__name__}.")
+            psg_list = list(psgs)
         n_channels = 3 * len(psg_list)
         init_pat = ArkosPattern(track_indexes=list(range(n_channels)))
         init_pos = ArkosPosition(pattern_index=0, height=n_rows, transpositions=[0] * n_channels)
@@ -207,28 +219,28 @@ class ArkosSong(Song):
         return sub.patterns
 
     # ------------------------------------------------------------------
-    # Validation hooks
+    # Validation hooks & edit-time parity
     # ------------------------------------------------------------------
 
     def _validate_note_value(self, note: object) -> str:
         if not isinstance(note, str):
             raise TypeError(f"note must be a string, got {type(note).__name__}.")
-        if note == "" or note == "OFF":
+        if note == "" or note == "off":
             return note
         if parse_note(note) is None:
-            raise ValueError(f"Invalid Arkos note {note!r}.")
+            raise ValueError(f"Invalid Arkos note {note!r} (use pitch C-0..G-10 or 'off').")
         semi = note_to_semitone(note)
         if not (0 <= semi <= 127):
-            raise ValueError(f"Arkos note {note!r} out of valid range C-0..G-A (0..127), got {semi}.")
+            raise ValueError(f"Arkos note {note!r} out of valid range C-0..G-10 (0..127), got {semi}.")
         return note
 
     def _validate_instrument_value(self, instrument: object) -> int | None:
         if instrument is None:
             return None
-        val = validate_int(instrument, min_value=0, max_value=self.MAX_INSTRUMENT_INDEX, name="instrument")
+        val = validate_int(instrument, min_value=0, max_value=self.MAX_INSTRUMENTS - 1, name="instrument")
         if val == 0:
             raise ValueError(
-                "Arkos instrument slot 0 is reserved for RST (note-off); use note='OFF' or instrument >= 1."
+                "Arkos instrument slot 0 is reserved for RST (note-off); use note='off' or instrument >= 1."
             )
         return val
 
@@ -239,8 +251,72 @@ class ArkosSong(Song):
         decode_arkos_effect(fx)
         return fx
 
+    def set_cell(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        *,
+        note: str | Any = UNSET,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effects: Sequence[Effect | str | None] | Any = UNSET,
+        subsong: int | None = None,
+    ) -> None:
+        """Edit cell fields with edit-time/save-time parity for Arkos RST (``'off'``) cells."""
+        existing = self.get_cell(order_idx, row, channel, subsong=subsong)
+        final_note = existing.note if note is UNSET else self._validate_note_value(note)
+        final_inst = existing.instrument if instrument is UNSET else self._validate_instrument_value(instrument)
+        if final_note == "off" and final_inst is not None:
+            raise ValueError(
+                "Arkos RST ('off') cannot carry a non-None instrument; instrument 0 is implicit on save."
+            )
+        super().set_cell(
+            order_idx,
+            row,
+            channel,
+            note=note,
+            instrument=instrument,
+            volume=volume,
+            effects=effects,
+            subsong=subsong,
+        )
+
+    def set_note(
+        self,
+        order_idx: int,
+        row: int,
+        channel: int,
+        note: str = "",
+        *,
+        instrument: int | None | Any = UNSET,
+        volume: int | None | Any = UNSET,
+        effect: Effect | str | None | Any = UNSET,
+        column: int = 0,
+        subsong: int | None = None,
+    ) -> None:
+        """Set a note with edit-time parity for Arkos RST (``'off'``) cells."""
+        val_note = self._validate_note_value(note)
+        if val_note == "off":
+            if instrument is not UNSET and instrument is not None:
+                raise ValueError(
+                    "Arkos RST ('off') cannot carry a non-None instrument; instrument 0 is implicit on save."
+                )
+            instrument = None
+        super().set_note(
+            order_idx,
+            row,
+            channel,
+            val_note,
+            instrument=instrument,
+            volume=volume,
+            effect=effect,
+            column=column,
+            subsong=subsong,
+        )
+
     # ------------------------------------------------------------------
-    # Order & Subsong management
+    # Order, Track, Instrument & Subsong management
     # ------------------------------------------------------------------
 
     def _effective_n_orders(self, sub: Subsong) -> int:
@@ -258,17 +334,21 @@ class ArkosSong(Song):
         height: int | None = None,
         transposes: Sequence[int] | None = None,
     ) -> None:
-        """Insert an order position, keeping Arkos linker positions and ``end_position`` in sync."""
+        """Insert an order position, keeping Arkos linker positions, track heights, and ``end_position`` in sync."""
         _, sub = self._resolve_subsong(subsong)
         assert isinstance(sub, ArkosSubsong)
         n_before = len(sub.orders)
         idx = validate_int(order_idx, min_value=0, max_value=n_before, name="order_idx")
+        pos_h = validate_int(height, min_value=1, max_value=256, name="height") if height is not None else sub.n_rows
         row_vals = list(row) if row is not None else [0] * sub.n_channels
         tr_vals = list(transposes) if transposes is not None else [0] * sub.n_channels
         sub.orders.insert_order(idx, row_vals, transposes=tr_vals)
+        if pos_h > sub.n_rows:
+            sub.n_rows = pos_h
         for ch, tidx in enumerate(row_vals):
-            self._ensure_track(sub, ch, tidx)
-        pos_h = validate_int(height, min_value=1, max_value=256, name="height") if height is not None else sub.n_rows
+            tr = self._ensure_track(sub, ch, tidx)
+            if tr.n_rows < pos_h:
+                sub.tracks[ch][tidx] = Track._from_cells(pos_h, dict(tr.iter_nonempty()))
         new_pat = ArkosPattern(track_indexes=list(sub.orders[idx]))
         pat_idx = len(sub.patterns)
         sub.patterns.append(new_pat)
@@ -305,6 +385,126 @@ class ArkosSong(Song):
             sub.loop_start_position = min(sub.loop_start_position, sub.end_position)
         sub.restart_order = sub.loop_start_position
 
+    def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
+        """Remove unreferenced tracks and synchronize Arkos ``patterns`` and ``positions``.
+
+        Arkos Tracker serializes all channel tracks of a subsong into a single
+        shared ``<tracks>`` pool, so compacted track IDs are assigned sequentially
+        and uniquely across channels to prevent cross-channel ID collisions.
+        """
+        _, sub = self._resolve_subsong(subsong)
+        assert isinstance(sub, ArkosSubsong)
+        mapping: dict[tuple[int | None, int], int] = {}
+        old_meta = dict(sub.track_metadata)
+        new_meta: dict[int, dict[str, str]] = {}
+        next_id = 0
+        for ch in range(sub.n_channels):
+            bank = sub.tracks[ch]
+            used_ch = sorted(set(sub.orders.channel_order(ch)))
+            new_bank: dict[int, Track] = {}
+            ch_remap: dict[int, int] = {}
+            for old_t in used_ch:
+                new_t = next_id
+                next_id += 1
+                ch_remap[old_t] = new_t
+                mapping[(ch, old_t)] = new_t
+                new_bank[new_t] = bank[old_t] if old_t in bank else Track(sub.n_rows)
+                if old_t in old_meta and new_t not in new_meta:
+                    new_meta[new_t] = old_meta[old_t]
+            sub.tracks[ch] = new_bank
+            for o in range(sub.n_orders):
+                sub.orders.set(o, ch, ch_remap[sub.orders.get(o, ch)])
+        sub.track_metadata = new_meta
+
+        # Rebuild canonical patterns matching the remapped OrderMatrix so diff(rt) stays empty
+        new_patterns: list[ArkosPattern] = []
+        pat_key_map: dict[tuple[tuple[int, ...], int, int, int], int] = {}
+        for pos_idx in range(len(sub.orders)):
+            order_row = tuple(sub.orders[pos_idx])
+            if pos_idx < len(sub.positions) and sub.positions[pos_idx].pattern_index < len(sub.patterns):
+                old_pat = sub.patterns[sub.positions[pos_idx].pattern_index]
+                speed_idx = old_pat.speed_track_index
+                event_idx = old_pat.event_track_index
+                pat_color = old_pat.color_argb
+            else:
+                speed_idx, event_idx, pat_color = 0, 0, 0xFF808080
+            pkey = (order_row, speed_idx, event_idx, pat_color)
+            if pkey not in pat_key_map:
+                pat_key_map[pkey] = len(new_patterns)
+                new_patterns.append(
+                    ArkosPattern(
+                        track_indexes=list(order_row),
+                        speed_track_index=speed_idx,
+                        event_track_index=event_idx,
+                        color_argb=pat_color,
+                    )
+                )
+            if pos_idx < len(sub.positions):
+                sub.positions[pos_idx].pattern_index = pat_key_map[pkey]
+        sub.patterns = new_patterns
+        return mapping
+
+    def get_used_instruments(
+        self,
+        *,
+        scope: Literal["order", "reachable", "all"] = "order",
+        order: Literal["sorted", "first_use"] = "sorted",
+        subsong: int | None = None,
+    ) -> list[int]:
+        """Return 1-based Arkos instrument indices referenced in tracks and ``event_tracks``."""
+        used = super().get_used_instruments(scope=scope, order=order, subsong=subsong)
+        seen_set = set(used)
+        _, sub = self._resolve_subsong(subsong)
+        if isinstance(sub, ArkosSubsong):
+            if scope == "all":
+                for et in sub.event_tracks.values():
+                    for _r, val in sorted(et.cells.items()):
+                        if val > 0 and val not in seen_set:
+                            seen_set.add(val)
+                            used.append(val)
+            else:
+                # order or reachable: inspect event tracks attached to active positions
+                n_ord = self._effective_n_orders(sub)
+                for pos_idx in range(n_ord):
+                    if pos_idx < len(sub.positions):
+                        pat_idx = sub.positions[pos_idx].pattern_index
+                        if 0 <= pat_idx < len(sub.patterns):
+                            et_idx = sub.patterns[pat_idx].event_track_index
+                            et_opt = sub.event_tracks.get(et_idx)
+                            if et_opt is not None:
+                                h = sub.positions[pos_idx].height
+                                for r, val in sorted(et_opt.cells.items()):
+                                    if r < h and val > 0 and val not in seen_set:
+                                        seen_set.add(val)
+                                        used.append(val)
+        if order == "sorted":
+            used.sort()
+        return used
+
+    def remove_unused_instruments(self) -> dict[int, int]:
+        """Remove unreferenced instruments while ALWAYS preserving slot ``0`` (``Empty`` / RST sentinel)."""
+        used: set[int] = {0}
+        for idx in range(len(self.subsongs)):
+            used.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+        old_count = len(self.instruments)
+        if old_count == 0:
+            self.instruments = [ArkosInstrument.empty()]
+            return {0: 0}
+        kept_indices = [0] + [i for i in range(1, old_count) if i in used]
+        remap = {old: new for new, old in enumerate(kept_indices)}
+        self.instruments = [self.instruments[i] for i in kept_indices]
+        self._remap_track_instruments(lambda ins: remap.get(ins) if ins < old_count else ins)
+        # Also remap 1-based digidrum instrument indices in event_tracks across all subsongs
+        for sub in self.subsongs:
+            if isinstance(sub, ArkosSubsong):
+                for et in sub.event_tracks.values():
+                    et.cells = {
+                        r: (remap[v] if v in remap else v)
+                        for r, v in et.cells.items()
+                        if v == 0 or v >= old_count or v in remap
+                    }
+        return remap
+
     def add_subsong(
         self,
         name: str = "Subsong",
@@ -315,7 +515,15 @@ class ArkosSong(Song):
         n_rows: int = 64,
     ) -> int:
         """Append a new :class:`ArkosSubsong` and return its 0-based index."""
-        psg_list = list(psgs) if psgs else [ArkosPSGConfig.atari_st()]
+        if psgs is None:
+            psg_list = [ArkosPSGConfig.atari_st()]
+        else:
+            if not isinstance(psgs, list) or not psgs:
+                raise TypeError("psgs must be a non-empty list of ArkosPSGConfig instances.")
+            for i, p in enumerate(psgs):
+                if not isinstance(p, ArkosPSGConfig):
+                    raise TypeError(f"Expected ArkosPSGConfig at psgs[{i}], got {type(p).__name__}.")
+            psg_list = list(psgs)
         n_ch = 3 * len(psg_list)
         pat = ArkosPattern(track_indexes=list(range(n_ch)))
         pos = ArkosPosition(pattern_index=0, height=n_rows, transpositions=[0] * n_ch)
@@ -415,8 +623,31 @@ class ArkosSong(Song):
         return out
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
-        porta = any(fx is not None and fx.code.upper().startswith(("G", "L")) for fx in cell.effects)
+        # Official AT3 (ChannelPlayer.cpp:266-275, Effect.cpp:61): a melodic note without an
+        # instrument is legato, as are explicit pitchGlide ('G') or legato ('L') effects.
+        has_melodic = bool(cell.note) and cell.note != "off"
+        porta = (has_melodic and cell.instrument is None) or any(
+            fx is not None and fx.code.upper().startswith(("G", "L")) for fx in cell.effects
+        )
         return _CellNoteControls(tone_portamento=porta)
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        """Resolve Arkos pitch directly to MIDI (``C-4 = 48``, ``A-5 = 69 = 440 Hz``)."""
+        del subsong_idx, channel, instrument
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        return eff_note, abs_semi if 0 <= abs_semi <= 127 else None
 
     def _extract_midi_velocity(
         self,
@@ -427,8 +658,15 @@ class ArkosSong(Song):
     ) -> int:
         del subsong_idx, channel
         for fx in reversed(ev.effects):
-            if fx is not None and fx.code.upper() == "V0" and fx.param is not None:
+            if fx is None or fx.param is None:
+                continue
+            code = fx.code.upper()
+            if code == "V0":
                 vol = min(15, fx.param & 0x0F)
+                return max(1, round(vol * 127 / 15)) if vol > 0 else 1
+            if code == "R0":
+                # Official AT3 ChannelPlayer.cpp:389-395: reset carries inverted volume (15 - param)
+                vol = max(0, 15 - (fx.param & 0x0F))
                 return max(1, round(vol * 127 / 15)) if vol > 0 else 1
         if ev.instrument is not None and 0 < ev.instrument < len(self.instruments):
             inst = self.instruments[ev.instrument]
@@ -440,31 +678,8 @@ class ArkosSong(Song):
                 return max(1, round(vol * 127 / 15)) if vol > 0 else 1
         return default_velocity
 
-    def _extra_subsong_dict(self, subsong_idx: int, serializer: Any) -> dict[str, Any]:
-        sub = self.subsongs[subsong_idx]
-        if not isinstance(sub, ArkosSubsong):
-            return {}
-        return {
-            "psgs": serializer.serialize_value(sub.psgs, field_name="psgs"),
-            "loop_start_position": sub.loop_start_position,
-            "end_position": sub.end_position,
-            "digi_channel": sub.digi_channel,
-            "highlight_spacing": sub.highlight_spacing,
-            "secondary_highlight": sub.secondary_highlight,
-            "positions": serializer.serialize_value(sub.positions, field_name="positions"),
-            "patterns": serializer.serialize_value(sub.patterns, field_name="patterns"),
-            "speed_tracks": {
-                str(k): serializer.serialize_value(v, field_name="speed_track")
-                for k, v in sorted(sub.speed_tracks.items())
-            },
-            "event_tracks": {
-                str(k): serializer.serialize_value(v, field_name="event_track")
-                for k, v in sorted(sub.event_tracks.items())
-            },
-        }
-
     # ------------------------------------------------------------------
-    # I/O, copy, diff
+    # I/O & copy
     # ------------------------------------------------------------------
 
     def load(

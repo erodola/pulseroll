@@ -149,8 +149,16 @@ class UGESubpatternRow:
     def __post_init__(self) -> None:
         self.note = validate_optional_int(self.note, min_value=0, max_value=71, name="note")
         self.jump = validate_int(self.jump, min_value=0, max_value=64, name="jump")
-        if self.effect is not None and not isinstance(self.effect, Effect):
-            raise TypeError(f"Expected Effect or None for effect, got {type(self.effect).__name__}.")
+        if self.effect is not None:
+            if not isinstance(self.effect, Effect):
+                raise TypeError(f"Expected Effect or None for effect, got {type(self.effect).__name__}.")
+            code = self.effect.code.upper()
+            if len(code) != 1 or code not in "0123456789ABCDEF":
+                raise ValueError(
+                    f"Unsupported UGE subpattern effect code {self.effect.code!r}; expected single hex digit 0..F."
+                )
+            if self.effect.code != code:
+                self.effect = Effect(code, self.effect.param)
 
     def copy(self) -> UGESubpatternRow:
         return UGESubpatternRow(note=self.note, jump=self.jump, effect=self.effect, _unused=self._unused)
@@ -204,7 +212,8 @@ class UGEInstrument:
             raise ValueError(
                 f"instrument_type must be one of {UGE_INSTRUMENT_TYPES}, got {self.instrument_type!r}."
             )
-        self.length = validate_int(self.length, min_value=0, max_value=255, name="length")
+        max_len = 255 if self.instrument_type == "wave" else 63
+        self.length = validate_int(self.length, min_value=0, max_value=max_len, name="length")
         self.length_enabled = validate_bool(self.length_enabled, name="length_enabled")
         self.initial_volume = validate_int(self.initial_volume, min_value=0, max_value=15, name="initial_volume")
         if self.vol_sweep_direction not in UGE_SWEEP_DIRECTIONS:

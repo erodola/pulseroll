@@ -18,6 +18,7 @@ from .effects import (
     ARKOS_MAX_EFFECT_COLUMNS,
     arkos_effect,
     decode_arkos_effect,
+    decode_arkos_effect_info,
     decode_legacy_hex_value,
     effect_digit_count,
 )
@@ -29,6 +30,7 @@ from .instruments import (
     ARKOS_MIXING_OUTPUTS,
     ARKOS_PSG_TYPES,
     ArkosArpeggio,
+    ArkosAutoSpread,
     ArkosInstrument,
     ArkosInstrumentCell,
     ArkosPattern,
@@ -54,6 +56,7 @@ __all__ = [
     "ARKOS_MIXING_OUTPUTS",
     "ARKOS_PSG_TYPES",
     "ArkosArpeggio",
+    "ArkosAutoSpread",
     "ArkosInstrument",
     "ArkosInstrumentCell",
     "ArkosPSGConfig",
@@ -66,6 +69,7 @@ __all__ = [
     "ArkosSubsong",
     "arkos_effect",
     "decode_arkos_effect",
+    "decode_arkos_effect_info",
     "decode_legacy_hex_value",
     "dump_aks_bytes",
     "effect_digit_count",
@@ -78,13 +82,9 @@ __all__ = [
 
 
 def _might_be_aks_head(head: bytes, filename: str = "") -> bool:
-    """Fast 4 KiB head filter for plain-XML Arkos Tracker files."""
+    """Fast 4 KiB head filter for plain-XML Arkos Tracker files (UTF-8 and UTF-16)."""
     del filename
     if not head:
-        return False
-    stripped = head[3:] if head.startswith(b"\xef\xbb\xbf") else head
-    stripped = stripped.lstrip(b" \t\r\n")
-    if not stripped.startswith(b"<"):
         return False
     return is_damaged_aks(head)
 
@@ -99,6 +99,7 @@ def register() -> None:
             check_valid=is_valid_aks,
             check_damaged=is_damaged_aks,
             probe=probe_aks,
+            probe_bounded=lambda path, data, cap: probe_aks(path, data, max_decompressed_bytes=cap),
             factory=ArkosSong,
             might_match_head=_might_be_aks_head,
         )
