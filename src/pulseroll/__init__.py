@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.3.3"
+__version__ = "1.4.0"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -146,6 +146,21 @@ if TYPE_CHECKING:
         GoatOrderStep,
         GoatTableEntry,
         GoatTrackerSong,
+    )
+    from .formats.lsdj import (
+        DEFAULT_LSDJ_FORMAT_VERSION,
+        DEFAULT_LSDJ_TEMPO,
+        LSDJ_CHANNEL_NAMES,
+        LSDJBankInfo,
+        LSDJChain,
+        LSDJChainStep,
+        LSDJInstrument,
+        LSDJProjectSlot,
+        LSDJSong,
+        LSDJSynth,
+        LSDJTable,
+        LSDJTableStep,
+        LSDJWave,
     )
     from .formats.opl import IBKBank, SBIInstrument
     from .formats.rad import (
@@ -341,6 +356,21 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "GoatTableEntry",
         "GoatTrackerSong",
     ),
+    ".formats.lsdj": (
+        "DEFAULT_LSDJ_FORMAT_VERSION",
+        "DEFAULT_LSDJ_TEMPO",
+        "LSDJ_CHANNEL_NAMES",
+        "LSDJBankInfo",
+        "LSDJChain",
+        "LSDJChainStep",
+        "LSDJInstrument",
+        "LSDJProjectSlot",
+        "LSDJSong",
+        "LSDJSynth",
+        "LSDJTable",
+        "LSDJTableStep",
+        "LSDJWave",
+    ),
     ".formats.opl": ("IBKBank", "SBIInstrument"),
     ".formats.rad": ("RADInstrument", "RADOPLOperator", "RADRiff", "RADSong"),
     ".formats.vt2": (
@@ -431,6 +461,8 @@ __all__ = [
     "CellView",
     "DEFAULT_GT_NTSC_HZ",
     "DEFAULT_GT_PAL_HZ",
+    "DEFAULT_LSDJ_FORMAT_VERSION",
+    "DEFAULT_LSDJ_TEMPO",
     "DEFAULT_VT2_CHIP_FREQ",
     "DEFAULT_VT2_INT_FREQ",
     "DICT_SCHEMA_VERSION",
@@ -506,6 +538,17 @@ __all__ = [
     "INST_VRC6",
     "INST_VRC7",
     "InstrumentProbeResult",
+    "LSDJBankInfo",
+    "LSDJChain",
+    "LSDJChainStep",
+    "LSDJInstrument",
+    "LSDJProjectSlot",
+    "LSDJSong",
+    "LSDJSynth",
+    "LSDJTable",
+    "LSDJTableStep",
+    "LSDJWave",
+    "LSDJ_CHANNEL_NAMES",
     "LegatoMode",
     "LoopInfo",
     "LoopRules",

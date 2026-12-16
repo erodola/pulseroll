@@ -15,6 +15,7 @@
 | BambooTracker | `BambooTrackerSong` | `.btm` | 16 (Standard) / 19 (FM3 Exp.) | 1–4 per channel | Yes | Supported (`v0.7.0`) |
 | Reality AdLib Tracker | `RADSong` | `.rad` | 9 (OPL2/OPL3) | 1 per channel | No | Supported (`v0.8.0`) |
 | AdLib Tracker II | `A2MSong` | `.a2m` | 1–20 (OPL2/OPL3, 4-op, perc.) | 2 per channel | No | Supported (`v0.9.0`) |
+| Little Sound DJ | `LSDJSong` | `.lsdsng`, `.sav` | 4 (Game Boy DMG) | 1 per channel | Yes (`.sav` banks) | Supported (`v1.4.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `TUNING`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -49,6 +50,10 @@
 - Binary DOS OPL2/OPL3 tracker format supporting all 14 historical format revisions (`v1`–`v14`) with pure-Python, strictly bounded decompression codecs (Sixpack `v1`/`v5`, LZW `v2`/`v6`, LZSS `v3`/`v7`, uncompressed `v4`/`v8`, aPLib v0.26b `v9`–`v11`, and LZH `v12`–`v14`), verified/recomputed header CRC32 checksums, automatic legacy effect migration (`v1`–`v4` and `v5`–`v8`), and canonical `v14` LZH serialization.
 - Supports 1–20 OPL2/OPL3 channels (including 4-op paired channels via `flag_4op` and 5-voice percussion mode), 1–256 rows per pattern, dual effect columns per cell, fixed-note flags (`fixed_note_cells`), order-list jump markers (`order_jumps`), 255 `A2MInstrument` definitions (`A2MFMOPLData`, `A2MFMRegTable`, `A2MFMRegEntry`, `disabled_fmreg_cols`), and shared 255-slot `A2MArpeggioTable` / `A2MVibratoTable` macro tables.
 
+### Little Sound DJ (`.lsdsng`, `.sav`)
+- Binary Nintendo Game Boy DMG tracker format supporting both single compressed `.lsdsng` project files and full 128 KiB `.sav` SRAM flashcart banks (active uncompressed working memory as `subsongs[0]` plus up to 32 archived compressed projects as `subsongs[1:]`) across LSDJ format versions `v0`–`v22+` (including v4 vibrato/PLV, v5 synth resonance, v6–v10/v16 wave params, v8+ `B` command shift, and v11+ ADSR envelopes).
+- Preserves LSDJ's native Song (256 × 4) → Chain (`LSDJChain`, 128 × 16 phrase+transpose) → Phrase (255 × 16 shared pool) hierarchy alongside projected `OrderMatrix` access, 64 format-native `LSDJInstrument` definitions (Pulse, Wave, Kit, Noise), 16 `LSDJSynth` softsynths, 256 lazy 4-bit `LSDJWave` wavetables, 32 16-step `LSDJTable` macro tables, 32 16-step grooves, SRAM `bank_info()` diagnostics (191-block capacity), `.sav` project extraction/insertion (`get_project()`, `import_project()`, `remove_project()`, `to_lsdsng_bytes()`, `to_sav_bytes()`), and portable standalone instrument/table/wavetable patch export/import.
+
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
 - Typed feature dataclasses for `FM` (OPN2/OPM/OPL/OPLL/OPZ), `MA`/`O1`–`O4` macros, `64` (C64/SID), `GB` (Game Boy), `SM` (Amiga/sample map), `LD` (OPL drums), `SN` (SNES), `N1` (Namco 163), `FD` (FDS/Virtual Boy), `WS` (wavetable synth), and `NE` (NES DPCM map), plus lossless `RawFeatureBlock` pass-through for all other chip features.
@@ -56,7 +61,7 @@
 
 ## Compressed Single-Module Containers
 
-All 10 module formats can be probed and loaded transparently when wrapped in `.gz`, `.bz2`,
+All 11 module formats can be probed and loaded transparently when wrapped in `.gz`, `.bz2`,
 `.xz`, `.lzma`, or single-module `.zip` containers (skipping non-module metadata files such
 as `.txt`, `.nfo`, `file_id.diz`, and `__MACOSX`, rejecting multi-module `.zip` archives with
 `UnsupportedFormatError`, and enforcing bounded `max_decompressed_bytes` decompression limits).
@@ -75,5 +80,5 @@ as `.txt`, `.nfo`, `file_id.diz`, and `__MACOSX`, rejecting multi-module `.zip` 
 | `.ibk` | Sound Blaster 128-patch OPL2 bank (`IBK\x1a`, 3204 bytes) | `IBKBank` | Iterable, indexable 128-slot bank of 2-op `SBIInstrument` patches |
 
 Canonical `detect_format()` / `ProbeResult.detected_format` identifiers are: `"fur"`, `"ftm"`,
-`"ahx"`, `"hvl"`, `"dmf"`, `"vt2"`, `"goattracker"`, `"btm"`, `"rad"`, and `"a2m"`.
+`"ahx"`, `"hvl"`, `"dmf"`, `"vt2"`, `"goattracker"`, `"btm"`, `"rad"`, `"a2m"`, and `"lsdj"`.
 For `FTMSong`, valid `variant` values are `"ftm"`, `"0cc"`, and `"dn"`.

@@ -33,6 +33,7 @@ from pulseroll import (
     FurnaceSong,
     GoatTrackerSong,
     HVLSong,
+    LSDJSong,
     RADSong,
     VT2Song,
     load_song,
@@ -132,12 +133,12 @@ def test_golden_furnace_v157_adir_null_slot_preservation() -> None:
     assert song.asset_dirs_raw[1] is not None and song.asset_dirs_raw[1].tag == b"ADIR"
     assert song.asset_dirs_raw[2] is None
 
-    # Default v232 INFO fills null ADIR slots with valid empty ADIR blocks for Furnace 0.6.8.3 compatibility
+    # Default INFO fills null and truncated (<4-byte) ADIR slots with valid 4-byte empty ADIR blocks for Furnace 0.6.8.3
     reloaded = load_song_from_bytes(song.to_bytes())
     assert isinstance(reloaded, FurnaceSong)
     assert len(reloaded.asset_dirs_raw) == 3
     assert reloaded.asset_dirs_raw[0] is not None and reloaded.asset_dirs_raw[0].payload == b"\x00\x00\x00\x00"
-    assert reloaded.asset_dirs_raw[1] is not None and reloaded.asset_dirs_raw[1].payload == song.asset_dirs_raw[1].payload
+    assert reloaded.asset_dirs_raw[1] is not None and reloaded.asset_dirs_raw[1].payload == b"\x00\x00\x00\x00"
     assert reloaded.asset_dirs_raw[2] is not None and reloaded.asset_dirs_raw[2].payload == b"\x00\x00\x00\x00"
 
     # Explicit INF2 (v245) preserves sparse None null slots verbatim
@@ -649,3 +650,33 @@ def test_golden_a2m_v3_v7_and_v14_fixtures() -> None:
     b_v14 = s_v14.to_bytes()
     assert b_v14 == p_v14.read_bytes()
     assert s_v14.diff(load_song_from_bytes(b_v14, filename=p_v14.name)) == []
+
+
+# ---------------------------------------------------------------------------
+# Little Sound DJ (.lsdsng / .sav) golden fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_golden_lsdj_lsdsng_and_sav_fixtures() -> None:
+    p_sng = _fixture("lsdj_v22_demo.lsdsng")
+    pr_sng = probe_file(p_sng)
+    assert pr_sng.supported and pr_sng.detected_format == "lsdj"
+    assert pr_sng.metadata["container"] == "lsdsng" and pr_sng.metadata["format_version"] == 22
+    s_sng = load_song(p_sng)
+    assert isinstance(s_sng, LSDJSong)
+    assert s_sng.container_format == "lsdsng" and s_sng.tempo == 120 and s_sng.n_channels == 4
+    b_sng = s_sng.to_bytes()
+    assert b_sng == p_sng.read_bytes()
+    assert s_sng.diff(load_song_from_bytes(b_sng, filename=p_sng.name)) == []
+
+    p_sav = _fixture("lsdj_bank_multi.sav")
+    pr_sav = probe_file(p_sav)
+    assert pr_sav.supported and pr_sav.detected_format == "lsdj"
+    assert pr_sav.metadata["container"] == "sav" and pr_sav.metadata["project_count"] == 2
+    s_sav = load_song(p_sav)
+    assert isinstance(s_sav, LSDJSong)
+    assert s_sav.container_format == "sav" and len(s_sav.subsongs) == 3
+    assert s_sav.bank_info().used_blocks + s_sav.bank_info().free_blocks == 191
+    b_sav = s_sav.to_bytes()
+    assert b_sav == p_sav.read_bytes()
+    assert s_sav.diff(load_song_from_bytes(b_sav, filename=p_sav.name)) == []

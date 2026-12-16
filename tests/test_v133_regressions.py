@@ -74,12 +74,12 @@ def test_169_furnace_preserves_loaded_info_version_and_bumps_on_new_features() -
     assert isinstance(r245, FurnaceSong)
     assert r245.format_version == STABLE_FUR_VERSION == 232
 
-    # 4. Editing a loaded legacy INFO song to add a newer feature automatically bumps to v232 instead of dropping it
+    # 4. Editing a loaded legacy INFO song to add a newer feature bumps to minimum compatible milestone version
     s55_edited = s55.copy()
     s55_edited.grooves = [[5, 3]]
     r55_ed = load_song_from_bytes(s55_edited.to_bytes())
     assert isinstance(r55_ed, FurnaceSong)
-    assert r55_ed.format_version == STABLE_FUR_VERSION == 232
+    assert r55_ed.format_version == 139
     assert r55_ed.grooves == [[5, 3]]
 
 
@@ -136,7 +136,7 @@ def test_171_timing_steady_state_fursuits_and_three_slot_speeds() -> None:
     assert li_fs.total_seconds == pytest.approx(fs.get_duration())
     assert li_fs.visited_rows == 5 * 64
 
-    # 2. 3+ slot constant speeds: paired 0904+0F04 only updates slots 0 & 1, leaving slot 2 at 6!
+    # 2. 3+ slot constant speeds: in Furnace 0.6.8.3, 09xx and 0Fxx both update slot 0, leaving slots 1..2 at 6!
     s3 = FurnaceSong(n_rows=2, speeds=(6, 6, 6))
     s3.set_cell(0, 0, 0, effects=[Effect("09", 0x04)])
     s3.set_cell(0, 0, 1, effects=[Effect("0F", 0x04)])
@@ -148,9 +148,9 @@ def test_171_timing_steady_state_fursuits_and_three_slot_speeds() -> None:
     li3 = get_loop_info(s3)
     assert li3.loops is True
     assert li3.visited_rows == 6
-    assert li3.total_ticks == 32
+    assert li3.total_ticks == 34
     assert li3.loop_target == (0, 0)
-    assert [e.duration_ticks for e in s3.iter_note_events(max_loops=1)] == [4, 6, 6, 6, 4, 6]
+    assert [e.duration_ticks for e in s3.iter_note_events(max_loops=1)] == [4, 6, 6, 6, 6, 6]
 
 
 # ---------------------------------------------------------------------------

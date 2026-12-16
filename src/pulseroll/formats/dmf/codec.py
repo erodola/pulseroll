@@ -657,18 +657,19 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                     # hardware envelope registers; preserve vol_macro losslessly while
                     # also populating fallback DMFGBParams for v18+ inspection.
                     gb_params = _derive_legacy_gb_params(vol_macro)
-            instruments.append(
-                DMFInstrument(
-                    name=iname,
-                    mode=0,
-                    vol_macro=vol_macro,
-                    arp_macro=arp_macro,
-                    duty_macro=duty_macro,
-                    wave_macro=wave_macro,
-                    c64=c64_params,
-                    gb=gb_params,
-                )
+            inst_obj = DMFInstrument(
+                name=iname,
+                mode=0,
+                vol_macro=vol_macro,
+                arp_macro=arp_macro,
+                duty_macro=duty_macro,
+                wave_macro=wave_macro,
+                c64=c64_params,
+                gb=gb_params,
             )
+            if is_gb and version < 18:
+                inst_obj._legacy_gb_snapshot = gb_params
+            instruments.append(inst_obj)
 
     # Wavetables (v12+)
     wavetables: list[DMFWavetable] = []
@@ -952,14 +953,22 @@ def _select_save_version(song: DMFSong, system_id: int) -> int:
     has_sample_cuts = any(s.cut_start is not None or s.cut_end is not None for s in song.samples)
     if system_id == DMF_SYSTEM_GB and any(inst.vol_macro.values for inst in song.instruments):
         for idx, inst in enumerate(song.instruments):
-            if inst.gb is not None and inst.gb != _derive_legacy_gb_params(inst.vol_macro):
+            if (
+                inst.gb is not None
+                and inst.gb != _derive_legacy_gb_params(inst.vol_macro)
+                and inst.gb != inst._legacy_gb_snapshot
+            ):
                 raise FormatError(
                     f"Cannot serialize a Game Boy DMF module mixing legacy v17 vol_macro instruments "
                     f"with custom v18+ DMFGBParams (instrument {idx}: {inst.name!r})."
                 )
-        if not has_pat_names and not has_sample_cuts and not song.samples and song.subsongs[0].n_rows <= 255:
-            # Preserve legacy Game Boy software volume macros losslessly as DMF v17.
-            return 17
+        if has_pat_names or has_sample_cuts or song.samples or song.subsongs[0].n_rows > 255:
+            raise FormatError(
+                "Cannot serialize a Game Boy DMF module with legacy v17 vol_macro instruments alongside "
+                "v24+ features (pattern_names, samples, or n_rows=256); clear vol_macro to save as v24+."
+            )
+        # Preserve legacy Game Boy software volume macros losslessly as DMF v17.
+        return 17
     version = max(CANONICAL_DMF_VERSION, sys_info.min_save_version)
     if has_pat_names:
         version = max(version, 25)

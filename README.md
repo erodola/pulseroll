@@ -7,9 +7,9 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/pulseroll)](https://pypi.org/project/pulseroll/)
 [![License](https://img.shields.io/pypi/l/pulseroll)](https://pypi.org/project/pulseroll/)
 [![Last Commit](https://img.shields.io/github/last-commit/erodola/pulseroll)](https://github.com/erodola/pulseroll/commits/main)
-[![Formats](https://img.shields.io/badge/formats-10-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
+[![Formats](https://img.shields.io/badge/formats-11-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
 
-**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **10 classic and modern chiptune formats**.
+**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **11 classic and modern chiptune formats**.
 
 Built in the same direct, format-faithful spirit as [nodmod](https://github.com/erodola/nodmod) (its sister library for sample-based tracker formats), `pulseroll` models chip-tracker structures natively without forcing leaky abstractions:
 
@@ -25,7 +25,7 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 
 **Documentation:** <https://erodola.github.io/pulseroll/> · **Changelog:** <https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md>
 
-## 10-Format Capability Matrix
+## 11-Format Capability Matrix
 
 | Format | Class | Extensions | Versions | Target Hardware / Chips | Channels & FX Cols | Assets & Synthesis | Subsongs / Grooves / Transposes | Compression & Preservation |
 |---|---|---|---|---|---|---|---|---|
@@ -39,6 +39,7 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 | **BambooTracker** | `BambooTrackerSong` | `.btm` | v1.0.0–v1.6.1 (writes v1.6.1) | NEC PC-98 YM2608 (OPNA) | 16 (Std) / 19 (FM3 Exp.), 1–4 FX | FM/SSG/ADPCM/Drumkit instruments, shared `INSTPROP`, lazy `BTMADPCMSample` | Subsongs, grooves, custom mixer dB | Binary sections; lossless `BTMRawSection` pass-through |
 | **Reality AdLib Tracker** | `RADSong` | `.rad` | v1.0 (`0x10`) & v2.1 (`0x21`, writes v2.1) | DOS OPL2 / OPL3 (YM3812 / YMF262) | 9 ch, 1 FX | `RADInstrument` (`RADOPLOperator`, MIDI, instrument/global `RADRiff`) | Order-list `order_jumps`, custom BPM & 18.2 Hz slow timer | Sparse binary + RLE descriptions; exact retrigger flags |
 | **AdLib Tracker II** | `A2MSong` | `.a2m` | v1–v14 (writes v14) | DOS OPL2 / OPL3 (2-op, 4-op, 5-voice perc.) | 1–20 ch, 2 FX | `A2MInstrument` (`A2MFMOPLData`, `A2MFMRegTable`), shared arp/vib tables | Order-list `order_jumps`, `flag_4op`, fixed-note flags | Pure-Python Sixpack/LZW/LZSS/aPLib/LZH + CRC32 |
+| **Little Sound DJ** | `LSDJSong` | `.lsdsng`, `.sav` | v0–v22+ (LSDJ 3.x–9.x) | Game Boy DMG (PU1, PU2, WAV, NOI) | 4 ch, 1 FX | `LSDJInstrument` (Pulse/Wave/Kit/Noise), `LSDJSynth`, lazy 4-bit `LSDJWave`, 16-step `LSDJTable` | `.sav` multi-project banks (up to 32 + working RAM), 32 grooves, `LSDJChain` transposes | RLE / special-action 512-byte blocks; 191-block SRAM bank diagnostics |
 
 See the full [Supported Formats](https://erodola.github.io/pulseroll/formats.html) and [Timing Model](https://erodola.github.io/pulseroll/timing.html) guides for format-level details.
 
@@ -65,7 +66,7 @@ from pulseroll import detect_format, load_song, probe_file
 fmt = detect_format("track.fur")
 info = probe_file("track.fur")
 
-# Auto-detect and load any of the 12 supported extensions
+# Auto-detect and load any of the 14 supported extensions
 song = load_song("track.fur")
 view = song.view()
 print(view.format, view.title, view.n_channels, song.get_duration())
@@ -86,7 +87,7 @@ original = song.copy()
 
 # Uniform (order_idx, row, channel) coordinates everywhere.
 # Note: effect widths are format-native — 4 chars ("CCxx") for fur/dmf/vt2/btm,
-# 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m.
+# 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m/lsdj.
 song.set_note(0, 0, 0, "C-4", instrument=0)
 song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
 song.transpose(+2, channels=[0], orders=[0])

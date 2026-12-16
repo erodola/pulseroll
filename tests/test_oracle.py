@@ -44,6 +44,7 @@ from pulseroll import (
     FurnaceSong,
     GoatTrackerSong,
     HVLSong,
+    LSDJSong,
     RADSong,
     Song,
     VT2Song,
@@ -217,6 +218,12 @@ def _build_oracle_midi_songs() -> list[tuple[str, Song]]:
     a2m = A2MSong(n_channels=9, n_rows=8, tempo=50, speed=6)
     a2m.set_cell(0, 0, 0, note="C-4", instrument=0)
     songs.append(("a2m", a2m))
+
+    lsdj = LSDJSong(name="ORACLE", tempo=128)
+    lsdj.set_song_chain(0, 0, 0)
+    lsdj.set_chain_step(0, 0, 0)
+    lsdj.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("lsdj", lsdj))
 
     for fixture_name in _ORACLE_MIDI_FIXTURES:
         songs.append((fixture_name, load_song(FIXTURES_DIR / fixture_name)))

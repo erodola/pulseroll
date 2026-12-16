@@ -358,7 +358,11 @@ def _cmd_timing(args: argparse.Namespace) -> int:
             ],
         }
         if args.discover:
-            discovered = discovered_by_oid.get(oid, [])
+            discovered = [
+                d
+                for d in discovered_by_oid.get(oid, [])
+                if d.subsong == idx or not d.is_declared
+            ]
             entry["discovered_subsongs"] = [
                 {
                     "start_order": d.start_order,
@@ -706,16 +710,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for ``python -m pulseroll`` and the ``pulseroll`` console script."""
     parser = build_parser()
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        code = exc.code
-        return code if isinstance(code, int) else (1 if code else 0)
-
     from .errors import PulserollError
 
-    handler = args._handler
     try:
+        try:
+            args = parser.parse_args(argv)
+        except SystemExit as exc:
+            sys.stdout.flush()
+            code = exc.code
+            return code if isinstance(code, int) else (1 if code else 0)
+
+        handler = args._handler
         rc = int(handler(args))
         sys.stdout.flush()
         return rc

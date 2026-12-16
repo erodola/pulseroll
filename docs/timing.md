@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong` and `A2MSong`) override internal simulation hooks while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
+Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `A2MSong`, and `LSDJSong`) override internal simulation hooks while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
 
 ```python
 from pulseroll import load_song
@@ -188,3 +188,17 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - `Dxx`: Breaks to row `xx` of the next order when `xx < n_rows`, wrapping to row `0` when `xx >= n_rows`.
   - `ZCx` / `ZDx`: Per-channel pattern loop (`x = 0` marks loop start, defaulting to row `0` per pattern when no `ZC0`/`ZD0` precedes it; `x = 1..F` repeats `x` times; simultaneous cross-channel loops respect earlier-channel priority).
   - `&0x` / `&1x`: Pattern delay adding `max(1, x)` ticks (`&0x`, so `&00` adds 1 tick) or `max(1, x * speed)` ticks (`&1x`, so `&10` adds 1 tick) to the current row.
+
+### Little Sound DJ (`.lsdsng`, `.sav`)
+
+- **Clock & BPM**:
+  - Song tempo spans `40..295` BPM (raw byte `< 40` wraps to `byte + 256`, default `128` BPM).
+  - Tick rate follows LSDJ's 24-ticks-per-quarter-note clock (`tick_hz = bpm * 0.4` Hz, corresponding to 4 steps/beat × 6 ticks/step on the default `[6, 6]` groove).
+- **Per-channel chains, grooves, hops, and note controls**:
+  - Each of the 4 DMG channels (`PU1`, `PU2`, `WAV`, `NOI`) sequences its own contiguous chain block independently, applying per-chain-step signed semitone transpositions and wrapping at its own block end.
+  - `Txx`: Sets global tempo (`40..295` BPM, updating `tick_hz = bpm * 0.4` Hz).
+  - `Gxx` (`00..1F`): Selects one of the 32 16-step grooves for the current channel (active steps are leading non-zero tick values; falls back to `[6]`).
+  - `H0y` (`00..0F`): Jumps immediately (0 ticks on the hop row) to row `y` of the channel's next phrase (used e.g. on step `C` for 3/4 waltz phrases).
+  - `Hxy` (`10..FE`): Loops immediately back to row `y` of the current phrase `x` times.
+  - `HFF`: Halts playback on the current channel (`termination_reason="halt"` when all active channels halt).
+  - `Dxx` / `Kxx` / `Lxx`: Sub-row note delay (`Dxx` ticks), note kill (`Kxx` ticks), and pitch slide / legato (`Lxx`) honored by `iter_note_events()` and `to_midi()`.

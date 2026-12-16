@@ -124,6 +124,7 @@ class DMFInstrument:
     wave_macro: DMFMacro = field(default_factory=DMFMacro)
     c64: DMFC64Params | None = None
     gb: DMFGBParams | None = None
+    _legacy_gb_snapshot: DMFGBParams | None = field(default=None, init=False, repr=False, compare=False)
     dmp_system: int | None = None
 
     def __post_init__(self) -> None:
@@ -188,28 +189,32 @@ class DMFInstrument:
         return parse_dmp(raw)
 
 
+@dataclass(frozen=True, slots=True)
+class _DMFWaveDecoder:
+    """Picklable callable decoder for lazy DefleMask wavetable payloads."""
+
+    max_val: int
+    is_i32: bool
+
+    def __call__(self, raw: bytes) -> list[int]:
+        mask = self.max_val
+        if self.is_i32:
+            count = len(raw) // 4
+            if count == 0:
+                return []
+            vals = struct.unpack(f"<{count}i", raw[: count * 4])
+            return [v & mask for v in vals] if mask > 0 else [0] * count
+        return [v & mask for v in raw] if mask > 0 else [0] * len(raw)
+
+
 @functools.lru_cache(maxsize=None)
 def _dmf_wave_i32_decoder(max_val: int) -> Callable[[bytes], list[int]]:
-    mask = max_val
-
-    def _decode(raw: bytes) -> list[int]:
-        count = len(raw) // 4
-        if count == 0:
-            return []
-        vals = struct.unpack(f"<{count}i", raw[: count * 4])
-        return [v & mask for v in vals] if mask > 0 else [0] * count
-
-    return _decode
+    return _DMFWaveDecoder(max_val=max_val, is_i32=True)
 
 
 @functools.lru_cache(maxsize=None)
 def _dmf_wave_u8_decoder(max_val: int) -> Callable[[bytes], list[int]]:
-    mask = max_val
-
-    def _decode(raw: bytes) -> list[int]:
-        return [v & mask for v in raw] if mask > 0 else [0] * len(raw)
-
-    return _decode
+    return _DMFWaveDecoder(max_val=max_val, is_i32=False)
 
 
 def _decode_dmf_wave_fds4_to_6(raw: bytes) -> list[int]:

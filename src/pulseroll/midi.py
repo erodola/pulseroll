@@ -343,7 +343,9 @@ def song_to_midi(
         (modulo 128) when ``True`` (default).
     :param include_pitch_bend: Emit persistent 14-bit MIDI pitch-bend messages for format-native
         fine-pitch / detune effects (``Pxx`` on FTM, ``E5xx`` on Furnace/DMF, ``0Pxx`` on
-        BambooTracker) when ``True`` (default ``False``).
+        BambooTracker) attached to note-trigger rows when ``True`` (default ``False``). Note-less
+        continuation rows do not emit mid-note pitch-bend changes because MIDI export consumes
+        :meth:`~pulseroll.song.Song.iter_note_events`.
     :param include_empty_channels: Emit named empty tracks for silent channels when ``True``
         (default ``False``).
     :param include_second_chip: On dual-chip VT2 TurboSound modules, include Chip 2 channels
