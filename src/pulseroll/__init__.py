@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -24,6 +24,18 @@ if TYPE_CHECKING:
         UnsupportedFormatError,
     )
     from .export import DICT_SCHEMA_VERSION, song_to_dict, song_to_json
+    from .html_report import export_html_report, song_to_html
+    from .lint import (
+        LintDiagnostic,
+        LintLocation,
+        LintReport,
+        LintSeverity,
+        LintTargetInfo,
+        check_driver,
+        lint_song,
+        list_lint_targets,
+        register_lint_target,
+    )
     from .formats.a2m import (
         A2M_CANONICAL_VERSION,
         A2M_CHANNEL_NAMES,
@@ -287,6 +299,18 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".effects": ("Effect", "EffectInfo", "merge_xy", "parse_effect_text", "split_xy"),
     ".errors": ("FormatError", "PulserollError", "TruncatedDataError", "UnsupportedFormatError"),
     ".export": ("DICT_SCHEMA_VERSION", "song_to_dict", "song_to_json"),
+    ".html_report": ("export_html_report", "song_to_html"),
+    ".lint": (
+        "LintDiagnostic",
+        "LintLocation",
+        "LintReport",
+        "LintSeverity",
+        "LintTargetInfo",
+        "check_driver",
+        "lint_song",
+        "list_lint_targets",
+        "register_lint_target",
+    ),
     ".formats.a2m": (
         "A2M_CANONICAL_VERSION",
         "A2M_CHANNEL_NAMES",
@@ -681,6 +705,11 @@ __all__ = [
     "LSDJWave",
     "LSDJ_CHANNEL_NAMES",
     "LegatoMode",
+    "LintDiagnostic",
+    "LintLocation",
+    "LintReport",
+    "LintSeverity",
+    "LintTargetInfo",
     "LoopInfo",
     "LoopRules",
     "N163Feature",
@@ -753,6 +782,7 @@ __all__ = [
     "__version__",
     "arkos_effect",
     "as_pcm",
+    "check_driver",
     "decode_arkos_effect",
     "decode_dpcm_1bit",
     "detect_format",
@@ -761,9 +791,12 @@ __all__ = [
     "detect_instrument_format_from_bytes",
     "discover_subsongs",
     "encode_dpcm_1bit",
+    "export_html_report",
     "find_unreachable_orders",
     "floats_to_pcm",
     "get_loop_info",
+    "lint_song",
+    "list_lint_targets",
     "load_instrument",
     "load_instrument_from_bytes",
     "load_song",
@@ -777,9 +810,11 @@ __all__ = [
     "probe_file",
     "probe_instrument",
     "probe_instrument_bytes",
+    "register_lint_target",
     "save_song_midi",
     "simulate",
     "song_to_dict",
+    "song_to_html",
     "song_to_json",
     "song_to_midi",
     "split_xy",

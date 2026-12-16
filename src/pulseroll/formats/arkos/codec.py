@@ -126,12 +126,15 @@ def _strip_ns(tag: str) -> str:
 
 
 def _split_signed_arpeggio(value: int) -> tuple[int, int]:
-    """Split a legacy signed semitone offset into ``(note_in_octave, octave)`` matching AT2/AT3."""
-    if value >= 0:
-        return value % 12, value // 12
-    q = -((-value) // 12)
-    r = -((-value) % 12)
-    return r, q
+    """Split a legacy signed semitone offset into ``(note_in_octave, octave)`` using Euclidean floor division.
+
+    Official Arkos Tracker 3 (``InstrumentDeserializerAt2.cpp`` / ``NoteUtil.cpp``)
+    requires ``note_in_octave`` in ``[0, 11]`` (for example, ``-4 -> (8, -1)`` and
+    ``-29 -> (7, -3)``), because ``CorrectInstrument::correctPsgInstrument`` clamps
+    negative note-in-octave values to ``0``.
+    """
+    octave, note = divmod(value, 12)
+    return note, octave
 
 
 def _normalize_date_to_ms(raw: str) -> str:

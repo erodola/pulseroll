@@ -61,10 +61,16 @@ Timing Engine & Analysis
 .. automodule:: pulseroll.analysis
    :members:
 
+.. automodule:: pulseroll.lint
+   :members:
+
 Export & Inspection CLI
 -----------------------
 
 .. automodule:: pulseroll.export
+   :members:
+
+.. automodule:: pulseroll.html_report
    :members:
 
 .. automodule:: pulseroll.midi

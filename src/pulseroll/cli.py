@@ -688,6 +688,96 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 1 if diffs else 0
 
 
+def _cmd_lint(args: argparse.Namespace) -> int:
+    from .lint import lint_song, list_lint_targets
+    from .loader import load_song
+
+    if args.list_targets:
+        targets_info = list_lint_targets()
+        if args.json:
+            print(
+                _dump_json(
+                    [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "applicable_formats": list(t.applicable_formats),
+                        }
+                        for t in targets_info
+                    ]
+                )
+            )
+        else:
+            w = max(len(t.name) for t in targets_info)
+            for t in targets_info:
+                fmts = ",".join(t.applicable_formats) if t.applicable_formats else "all"
+                print(f"{t.name:<{w}}  [{fmts}]  {t.description}")
+        return 0
+
+    if not args.path:
+        print("pulseroll: error: path is required unless --list-targets is specified", file=sys.stderr)
+        return 2
+
+    song = load_song(args.path)
+    targets = args.target if args.target else ["general"]
+    report = lint_song(
+        song,
+        target=targets,
+        subsong=args.subsong,
+        include_general=args.include_general,
+        max_diagnostics=args.max_diagnostics,
+    )
+    if args.json:
+        print(report.to_json())
+    else:
+        print(report.format_text())
+
+    if not report.ok:
+        return 1
+    if args.strict and report.has_warnings:
+        return 1
+    return 0
+
+
+def _cmd_html(args: argparse.Namespace) -> int:
+    from .html_report import export_html_report, song_to_html
+    from .loader import load_song
+
+    song = load_song(args.path)
+    lint_targets: list[str] | None = args.lint if args.lint else None
+    if args.output:
+        export_html_report(
+            song,
+            args.output,
+            subsong=args.subsong,
+            title=args.title,
+            max_loops=args.max_loops,
+            max_seconds=args.max_seconds,
+            max_steps=args.max_steps,
+            include_piano_roll=not args.no_piano_roll,
+            include_patterns=not args.no_patterns,
+            include_instruments=not args.no_instruments,
+            include_lint=lint_targets,
+            theme=args.theme,
+        )
+    else:
+        html_doc = song_to_html(
+            song,
+            subsong=args.subsong,
+            title=args.title,
+            max_loops=args.max_loops,
+            max_seconds=args.max_seconds,
+            max_steps=args.max_steps,
+            include_piano_roll=not args.no_piano_roll,
+            include_patterns=not args.no_patterns,
+            include_instruments=not args.no_instruments,
+            include_lint=lint_targets,
+            theme=args.theme,
+        )
+        sys.stdout.write(html_doc)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level :class:`argparse.ArgumentParser` for the ``pulseroll`` CLI."""
     parser = argparse.ArgumentParser(
@@ -779,6 +869,64 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_diff.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     p_diff.set_defaults(_handler=_cmd_diff)
+
+    # lint
+    p_lint = subparsers.add_parser(
+        "lint",
+        help="Check a module against hardware or sound-driver constraints (exit 0 clean, 1 failed, 2 error).",
+    )
+    p_lint.add_argument("path", nargs="?", default=None, help="Module file path.")
+    p_lint.add_argument(
+        "--target",
+        action="append",
+        default=None,
+        help="Lint profile name (repeatable or comma-separated; default: general).",
+    )
+    p_lint.add_argument("--subsong", type=int, default=None, help="0-based subsong index (default: all).")
+    p_lint.add_argument(
+        "--include-general",
+        action="store_true",
+        help="Also run universal structural hygiene checks alongside driver targets.",
+    )
+    p_lint.add_argument("--strict", action="store_true", help="Return exit code 1 on warnings as well as errors.")
+    p_lint.add_argument(
+        "--max-diagnostics",
+        type=int,
+        default=None,
+        help="Cap the number of reported diagnostics.",
+    )
+    p_lint.add_argument("--list-targets", action="store_true", help="List available lint targets and exit.")
+    p_lint.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    p_lint.set_defaults(_handler=_cmd_lint)
+
+    # html
+    p_html = subparsers.add_parser(
+        "html",
+        help="Export a self-contained offline interactive HTML song report.",
+    )
+    p_html.add_argument("path", help="Module file path.")
+    p_html.add_argument("-o", "--output", default=None, help="Output HTML file path (defaults to stdout).")
+    p_html.add_argument("--subsong", type=int, default=None, help="0-based subsong index (default: all).")
+    p_html.add_argument("--title", default=None, help="Override HTML report title.")
+    p_html.add_argument("--max-loops", type=int, default=1, help="Loop count rendered in piano roll (default: 1).")
+    p_html.add_argument("--max-seconds", type=float, default=None, help="Maximum piano-roll timeline duration in seconds.")
+    p_html.add_argument("--max-steps", type=int, default=250_000, help="Maximum simulated rows safety bound.")
+    p_html.add_argument(
+        "--theme",
+        choices=("dark", "light", "auto"),
+        default="dark",
+        help="Initial report color theme (default: dark).",
+    )
+    p_html.add_argument(
+        "--lint",
+        action="append",
+        default=None,
+        help="Embed a lint summary panel for the given target (repeatable).",
+    )
+    p_html.add_argument("--no-piano-roll", action="store_true", help="Omit the SVG piano roll section.")
+    p_html.add_argument("--no-patterns", action="store_true", help="Omit the pattern & order inspector section.")
+    p_html.add_argument("--no-instruments", action="store_true", help="Omit the instruments, wavetables & samples section.")
+    p_html.set_defaults(_handler=_cmd_html)
 
     return parser
 
