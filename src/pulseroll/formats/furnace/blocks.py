@@ -562,6 +562,7 @@ def _encode_patr(
     pat_idx: int,
     track: Track,
     *,
+    n_rows: int,
     effect_cols: int,
     version: int,
 ) -> bytes:
@@ -578,7 +579,7 @@ def _encode_patr(
     w.write_u16le(0)
 
     cells_map = dict(track.iter_nonempty())
-    for row in range(track.n_rows):
+    for row in range(n_rows):
         cell = cells_map.get(row)
         if cell is None:
             w.write_i16le(0)
@@ -1368,9 +1369,14 @@ def _cflg_to_legacy_compat(
                 vals[k] = 0
             else:
                 try:
-                    vals[k] = max(0, min(255, int(v_str)))
+                    parsed_int = int(v_str)
                 except ValueError:
                     has_unknown = True
+                else:
+                    if 0 <= parsed_int <= 255:
+                        vals[k] = parsed_int
+                    else:
+                        has_unknown = True
 
     compat1 = bytearray(20)
     for idx, _min_ver, name, _is_int in _COMPAT1_SPEC:
@@ -1808,15 +1814,106 @@ _LEGACY_SINGLE_CHIP_OVERRIDES: dict[tuple[int, int], int] = {
     (0x9B, 5): 0xA9,   # SegaPCM compat (5ch)
 }
 
+# Exact single-system u8 chip IDs recognized by official stable Furnace 0.6.8.3 (sysDef.cpp).
+# Excludes multi-chip compound legacy IDs (0x02, 0x08, 0x42, 0x43, 0x46) and post-0.6.8.3 chips
+# (0xC9, 0xD0, 0xD2, 0xDA, 0xDB, 0xDC, 0xDD, 0xDF, 0xE1, 0xE4, 0xE7, 0xE9).
+_STABLE_INFO_CHIP_IDS: frozenset[int] = frozenset({
+    0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x47, 0x49,
+    0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+    0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF,
+    0xD1, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDE,
+    0xE0, 0xE2, 0xE3, 0xE5, 0xF0, 0xF1, 0xF5, 0xFC, 0xFD,
+})
+
 
 def _chip_to_legacy_u8(chip: FurnaceChip) -> int | None:
-    """Return the legacy INFO u8 chip ID for ``chip``, or None if INF2 is required."""
+    """Return the stable Furnace 0.6.8.3 INFO u8 chip ID for ``chip``, or None if INF2 is required."""
     override = _LEGACY_SINGLE_CHIP_OVERRIDES.get((chip.chip_id, chip.channels))
     if override is not None:
         return override
-    if 1 <= chip.chip_id <= 0xFF and chip_channel_count(chip.chip_id) == chip.channels:
+    if chip.chip_id in _STABLE_INFO_CHIP_IDS and chip_channel_count(chip.chip_id) == chip.channels:
         return chip.chip_id
     return None
+
+
+def _info_version_incompatibilities(
+    song: FurnaceSong,
+    subsongs: list[FurnaceSubsong],
+    chips: list[FurnaceChip],
+    *,
+    target_ver: int,
+    master_volume: float,
+    compat1: bytes,
+    ext_compat: bytes,
+    more_compat: bytes,
+) -> list[str]:
+    """Return human-readable reasons why ``song`` cannot be represented losslessly at INFO ``target_ver``."""
+    reasons: list[str] = []
+    sub0 = subsongs[0]
+    if target_ver < 59 and _f32(master_volume) != _f32(2.0):
+        reasons.append(f"master_volume={master_volume} != 2.0 requires format_version >= 59")
+    if target_ver < 95:
+        if len(subsongs) > 1:
+            reasons.append(f"multiple subsongs ({len(subsongs)}) require format_version >= 95")
+        if sub0.name or sub0.comment:
+            reasons.append("subsong name/comment requires format_version >= 95")
+    if target_ver < 96 and (sub0.virtual_tempo_num != 150 or sub0.virtual_tempo_den != 150):
+        reasons.append(
+            f"virtual_tempo=({sub0.virtual_tempo_num}, {sub0.virtual_tempo_den}) requires format_version >= 96"
+        )
+    if target_ver < 103 and any(
+        (song.system, song.category, song.title_jp, song.author_jp, song.system_jp, song.category_jp)
+    ):
+        reasons.append("system/category/JP metadata requires format_version >= 103")
+    if target_ver < 115 and not song.auto_system:
+        reasons.append("auto_system=False requires format_version >= 115")
+    if target_ver < 119 and any(_parse_legacy_flags_u32(c.flags) is None for c in chips):
+        reasons.append("text chip flags (FLAG blocks) require format_version >= 119")
+    if target_ver < 127 and any(
+        ins.legacy_raw is None or not ins.legacy_raw.can_passthrough or ins.legacy_raw.payload is None
+        for ins in song.instruments
+    ):
+        reasons.append("INS2 instruments require format_version >= 127")
+    if target_ver < 135:
+        if song.patchbay:
+            reasons.append("patchbay connections require format_version >= 135")
+        if any(_f32(c.front_rear) != 0.0 for c in chips):
+            reasons.append("chip front_rear panning requires format_version >= 135")
+        for ci, c in enumerate(chips):
+            q_vol = _f32(max(-128, min(127, round(c.volume * 64.0))) / 64.0)
+            q_pan = _f32(max(-128, min(127, round(c.panning * 127.0))) / 127.0)
+            if abs(q_vol - _f32(c.volume)) > 1e-6 or abs(q_pan - _f32(c.panning)) > 1e-6:
+                reasons.append(f"chips[{ci}] float volume/panning requires format_version >= 135")
+                break
+    if target_ver < 136 and not song.auto_patchbay:
+        reasons.append("auto_patchbay=False requires format_version >= 136")
+    if target_ver < 139:
+        if song.grooves:
+            reasons.append("grooves require format_version >= 139")
+        if any(len(s.speeds) > 2 for s in subsongs):
+            reasons.append("speed patterns with > 2 entries require format_version >= 139")
+    if target_ver < 156 and any(rb is not None for rb in song.asset_dirs_raw):
+        reasons.append("asset directories (ADIR) require format_version >= 156")
+    if target_ver < 200 and song.compat_flags_raw is not None:
+        # Verify that no explicitly stored compatibility flag would be altered by target_ver's loader rules.
+        reloaded_at_target = _legacy_compat_to_cflg(
+            target_ver,
+            compat1,
+            ext_compat if target_ver >= 70 else None,
+            more_compat if target_ver >= 138 else None,
+        )
+        reloaded_at_stable = _legacy_compat_to_cflg(
+            STABLE_FUR_VERSION,
+            compat1,
+            ext_compat,
+            more_compat,
+        )
+        if reloaded_at_target.payload != reloaded_at_stable.payload:
+            reasons.append(f"compatibility flags cannot be represented losslessly at format_version={target_ver}")
+    return reasons
 
 
 def _parse_legacy_flags_u32(flags: str) -> int | None:
@@ -1964,7 +2061,18 @@ def _serialize_furnace_info(
                     pat_blocks.append((b"PATN", _encode_patn(s_idx, ch, pat_idx, tr)))
                 else:
                     pat_blocks.append(
-                        (b"PATR", _encode_patr(s_idx, ch, pat_idx, tr, effect_cols=fx_c, version=out_version))
+                        (
+                            b"PATR",
+                            _encode_patr(
+                                s_idx,
+                                ch,
+                                pat_idx,
+                                tr,
+                                n_rows=sub.n_rows,
+                                effect_cols=fx_c,
+                                version=out_version,
+                            ),
+                        )
                     )
 
     if len(inst_blocks) > 0xFFFF or len(wave_blocks) > 0xFFFF or len(smp_blocks) > 0xFFFF:
@@ -2476,8 +2584,22 @@ def serialize_furnace(song: FurnaceSong, *, format_version: int | None = None) -
         if needs_inf2 or legacy_chip_ids is None:
             raise FormatError(
                 f"Furnace format_version={req_ver} (INFO) cannot represent INF2-only features in this song "
-                "(e.g. FREQ: notes, 180-note sample maps, >32 chips, custom chip channel counts, "
-                "speeds/grooves > 255, effect_divider != 1, channel colors, ADI2, or unknown CFLG/elements)."
+                "(e.g. FREQ: notes, 180-note sample maps, >32 chips, non-0.6.8.3 or custom chip IDs, "
+                "speeds/grooves > 255, effect_divider != 1, channel colors, ADI2, or unknown/out-of-range CFLG/elements)."
+            )
+        incompat = _info_version_incompatibilities(
+            song,
+            subsongs,
+            chips,
+            target_ver=req_ver,
+            master_volume=master_volume,
+            compat1=compat1,
+            ext_compat=ext_compat,
+            more_compat=more_compat,
+        )
+        if incompat:
+            raise FormatError(
+                f"Furnace format_version={req_ver} cannot represent this song losslessly: {'; '.join(incompat)}."
             )
         return _serialize_furnace_info(
             song,
@@ -2504,25 +2626,23 @@ def serialize_furnace(song: FurnaceSong, *, format_version: int | None = None) -
             master_volume=master_volume,
         )
 
-    # Preserve legacy < 127 version when legacy INST blocks are present and all song features fit,
-    # because Furnace's DivInstrument::readInsDataOld() parses INST byte layouts based on ds.version.
+    # Preserve loaded INFO format_version (37..238) whenever all current song features fit losslessly,
+    # because Furnace 0.6.8.3 gates legacy playback/synthesis behaviors on header.format_version.
+    # Fresh songs (default 232) and songs downgraded from INF2 (>= 241) use STABLE_FUR_VERSION (232).
     out_info_ver = STABLE_FUR_VERSION
-    has_legacy_inst = any(
-        ins.legacy_raw is not None and ins.legacy_raw.can_passthrough and ins.legacy_raw.payload is not None
-        for ins in song.instruments
-    )
-    if has_legacy_inst and 37 <= song.format_version < 127:
-        fv = song.format_version
-        fits_legacy_ver = (
-            not song.grooves
-            and all(len(s.speeds) <= 2 for s in subsongs)
-            and (len(subsongs) == 1 or fv >= 95)
-            and (fv >= 119 or all(_parse_legacy_flags_u32(c.flags) is not None for c in chips))
-            and not song.patchbay
-            and not any(rb is not None for rb in song.asset_dirs_raw)
+    if 37 <= song.format_version <= 238:
+        incompat = _info_version_incompatibilities(
+            song,
+            subsongs,
+            chips,
+            target_ver=song.format_version,
+            master_volume=master_volume,
+            compat1=compat1,
+            ext_compat=ext_compat,
+            more_compat=more_compat,
         )
-        if fits_legacy_ver:
-            out_info_ver = fv
+        if not incompat:
+            out_info_ver = song.format_version
 
     return _serialize_furnace_info(
         song,

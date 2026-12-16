@@ -812,7 +812,8 @@ def load_ftm_into(song: FTMSong, data: bytes, *, filename: str = "") -> None:
 
     # 7. DPCM SAMPLES (lazy _pending!)
     samples: list[FTMDPCMSample] = []
-    if b"DPCM SAMPLES" in by_tag:
+    song._had_dpcm_samples_block = b"DPCM SAMPLES" in by_tag
+    if song._had_dpcm_samples_block:
         _, dpay = by_tag[b"DPCM SAMPLES"][0]
         dr = BinaryReader(dpay)
         scount = dr.read_u8()
@@ -1383,10 +1384,10 @@ def serialize_ftm(song: FTMSong) -> bytes:
                             pat_w.write_u8(0 if fx.param is None else (fx.param & 0xFF))
     _write_block(w, b"PATTERNS", 5, pat_w.to_bytes())
 
-    # 8. DPCM SAMPLES (v1) — omit when empty (matches FamiTracker/Dn-FamiTracker and Furnace ftm.cpp)
+    # 8. DPCM SAMPLES (v1) — emit when non-empty or when the loaded source file contained one
     if len(song.samples) > 64:
         raise FormatError(f"FamiTracker supports at most 64 DPCM samples, got {len(song.samples)}.")
-    if song.samples:
+    if song.samples or song._had_dpcm_samples_block:
         dw = BinaryWriter()
         dw.write_u8(len(song.samples))
         for dpcm_smp in song.samples:

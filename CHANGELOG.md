@@ -4,6 +4,16 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-16
+
+Ground-truth follow-up fixes for `v1.3.2`: 100% bit-exact Furnace `.fur`/`.ftm` WAV parity, live oracle suite fixes, remaining `steady_state_loops=True` timing edge cases, and Furnace `INFO` / DMF v17 writer hardening (`#169`–`#173`).
+
+### Fixed
+- **Furnace (`.fur`) `INFO` version preservation & compatibility guards (`#169`, `#172`, `#173`)**: Preserved loaded `INFO` `format_version` (`37..238`) across default `save()`/`to_bytes()` whenever all song features fit losslessly (fixing bit-exact WAV parity across `v55` and `v127–v231` Furnace modules while keeping `232` for fresh and `INF2`-downgraded songs); padded `_encode_patr()` to `sub.n_rows` when `track.n_rows < sub.n_rows`; restricted `_chip_to_legacy_u8()` to official Furnace `0.6.8.3` single-system chip IDs so compound legacy IDs (`0x02`, `0x08`, `0x42`, `0x43`, `0x46`) and all 12 post-`0.6.8.3` chip IDs upgrade to `INF2`; prevented `_cflg_to_legacy_compat()` from clamping out-of-range integer `CFLG` values; and enforced strict `FormatError` validation on explicit legacy `to_bytes(format_version=...)` calls (including multi-subsong `< v95` and version-gated `INFO` fields).
+- **FamiTracker empty `DPCM SAMPLES` preservation & oracle suite (`#170`)**: Tracked `_had_dpcm_samples_block` on `FTMSong` load so untouched round-trips preserve empty `DPCM SAMPLES` presence (achieving bit-exact WAV parity on both `ftm_0440_classic.ftm` and `.dnm` modules without `DPCM SAMPLES`); fixed constructors, fixture paths, `-noreport -nostatus` CLI flags, and null-slot `ADIR` handling in `tests/test_oracle.py`, plus added an always-on builder/fixture smoke check.
+- **Timing `steady_state_loops=True` edge cases (`#171`)**: Promoted 1-speed non-groove Furnace songs that merge into 2-slot mode via paired `09xx+0Fyy` before any diverging unpaired `09`/`0F` (eliminating the `fursuits_for_the_suspiciously_rich_MSM5232.fur` phantom intro), and marked 3+ slot constant Furnace speeds as `slot_parity_sensitive=True` when `09`/`0F` modifies slots 0–1 (preserving exact `groove_step % N` cycle periods).
+- **DMF v17 mixed Game Boy instrument guard (`#173`)**: Rejected Game Boy DMF modules mixing legacy v17 `vol_macro` instruments with custom v18+ `DMFGBParams` with `FormatError` instead of silently resetting `DMFGBParams` on save.
+
 ## [1.3.2] - 2026-12-16
 
 External ground-truth compatibility, round-trip audio parity, timing accuracy, concurrency, and oracle-testing release (`#158`–`#167`).

@@ -47,7 +47,7 @@ class FTMSong(Song):
     MAX_VOLUME = 15
     GLOBAL_EFFECT_CODES = FTM_GLOBAL_EFFECTS
     MAX_INSTRUMENTS = 64
-    _DIFF_SKIP = frozenset({"file_version"})
+    _DIFF_SKIP = frozenset({"file_version", "_had_dpcm_samples_block"})
     _DIFF_PROPERTIES = ("variant", "machine", "engine_speed")
     _HOLD_INSTRUMENT_VALUE = FTM_INST_HOLD
 
@@ -118,6 +118,7 @@ class FTMSong(Song):
         self.linear_pitch: bool = False
         self.global_semitone: int = 0
         self.global_cent: int = 0
+        self._had_dpcm_samples_block: bool = False
         self.channel_ids: list[int] = ch_ids
         self.instruments: list[FTMInstrument] = []
         self.sequences: list[FTMSequence] = []
