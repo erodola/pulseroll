@@ -4,6 +4,25 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
+Hardware & sound-driver constraint linting (`#123`), self-contained offline interactive HTML song reports (`#124`), and `v1.5.1` follow-up polish (`#199`).
+
+### Added
+- **Hardware & sound-driver constraint linter (`#123`)**:
+  - Added pure-Python `pulseroll.lint` (`lint_song()`, `check_driver()`, `Song.lint()`, `list_lint_targets()`, `register_lint_target()`, `LintReport`, `LintDiagnostic`, `LintLocation`, `LintTargetInfo`, `LintSeverity`) with deterministic sorting, JSON/text formatting, diagnostic caps, and runtime custom target registration.
+  - Shipped **12 built-in constraint profiles** covering universal structural hygiene (`general`), NES drivers & hardware (`famitone2`, `ggsound`, `famistudio`, `nes_hardware`), Game Boy (`hugedriver`, `lsdj_sram`, `dmg_hardware`), Mega Drive / Genesis (`ym2612_psg`), C64 SID (`gt2_standard`, `sid_hardware`), and multi-PSG (`arkos_psg`).
+  - Added `pulseroll lint` CLI subcommand (`--target`, `--include-general`, `--strict`, `--subsong`, `--max-diagnostics`, `--list-targets`, `--json`) returning exit code `0` on pass, `1` on errors (or warnings with `--strict`), and `2` on CLI/load errors for CI and Makefile pipelines.
+- **Self-contained offline interactive HTML song report exporter (`#124`)**:
+  - Added `pulseroll.html_report` (`song_to_html()`, `export_html_report()`, `Song.to_html()`, `Song.save_html()`) generating a single portable, strictly XSS-safe, zero-external-asset `.html` report across all 13 chip-tracker formats.
+  - Includes song overview & exact timing/loop summary cards, interactive subsong switching, inline SVG piano roll timeline (with channel toggles, zoom controls, hover tooltips, loop marker, and automatic row-activity fallback for unpitched songs), annotated pattern & order-list inspector with hover/click `decode_effect()` popovers, searchable instrument/wavetable/sample cards with inline SVG wavetable sparklines, light/dark/auto themes, and optional embedded lint report panels (`include_lint`).
+  - Added `pulseroll html` CLI subcommand (`-o`, `--subsong`, `--title`, `--theme`, `--lint`, `--max-loops`, `--max-seconds`, `--no-piano-roll`, `--no-patterns`, `--no-instruments`).
+
+### Fixed
+- **v1.5.1 follow-up polish (`#199`)**:
+  - Switched Arkos AT2 negative arpeggio splitting (`_split_signed_arpeggio`) to Euclidean floor division (`divmod(value, 12)`) so `primaryArpeggioNoteInOctave` / `secondaryArpeggioNoteInOctave` stay strictly in `0..11` when saving to AT3 XML (matching official Arkos Tracker 3 `InstrumentDeserializerAt2.cpp`).
+  - Added defense-in-depth per-bank `instrument_type` validation inside `serialize_uge_bytes()` to reject in-place bank mutations before writing `.uge` binary files.
+
 ## [1.5.1] - 2026-12-16
 
 Post-`v1.5.0` ground-truth parity, API consistency, security hardening, and documentation hotfix release for **Arkos Tracker (`.aks`)**, **hUGETracker (`.uge`)**, and **LSDJ** (`#190`–`#197`).

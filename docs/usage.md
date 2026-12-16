@@ -283,6 +283,48 @@ midi_bytes = song.to_midi(max_loops=2, include_pitch_bend=True)
 song.save_midi("demo.mid", max_loops=2)
 ```
 
+## Hardware & Sound-Driver Constraint Linting
+
+Check any module against built-in hardware and homebrew sound-driver constraint profiles via
+`Song.lint()` / `lint_song()` / `check_driver()`, returning a deterministic `LintReport` of
+structured `LintDiagnostic` items (`severity`, `code`, `target`, `location`, `message`, `suggestion`).
+
+Built-in targets (discoverable via `list_lint_targets()`):
+
+- **Universal:** `general` (unreachable orders, unused instruments/tracks/samples, OOB instrument references, speed-0 / max-step hazards, loader warnings)
+- **NES:** `famitone2`, `ggsound`, `famistudio`, `nes_hardware`
+- **Game Boy:** `hugedriver`, `lsdj_sram`, `dmg_hardware`
+- **Mega Drive / Genesis:** `ym2612_psg`
+- **C64 SID:** `gt2_standard`, `sid_hardware`
+- **Multi-PSG:** `arkos_psg`
+
+Custom driver profiles can be registered at runtime with `register_lint_target()`.
+
+```python
+from pulseroll import check_driver, lint_song, load_song
+
+song = load_song("demo.fur")
+report = lint_song(song, "general")
+driver_report = check_driver(song, "nes_hardware")
+if not driver_report.ok:
+    print(driver_report.format_text())
+```
+
+## Self-Contained Interactive HTML Reports
+
+Export any module across all 13 formats to a single portable, offline, XSS-safe `.html` file via
+`Song.to_html()` / `Song.save_html()` (or `song_to_html()` / `export_html_report()`). The generated
+report embeds all CSS, inline SVG piano roll & wavetable sparklines, interactive order/subsong
+navigation, hover/click `decode_effect()` annotations, and instrument/patch cards with zero external
+network requests:
+
+```python
+from pulseroll import export_html_report, load_song
+
+song = load_song("demo.fur")
+song.save_html("demo_report.html", include_lint="general", theme="dark")
+```
+
 ## Read-Only Inspection CLI
 
 `pulseroll` ships a lightweight zero-dependency read-only inspection CLI invokable either as
@@ -307,4 +349,11 @@ pulseroll tracks dual.vt2 --second-chip
 
 # Structural diff between two modules (exit 0 identical, 1 different, 2 error)
 pulseroll diff original.fur edited.fur --json
+
+# Hardware & sound-driver constraint linter (exit 0 pass, 1 errors/strict-warnings, 2 error)
+pulseroll lint --list-targets
+pulseroll lint stage1.ftm --target famitone2 --strict --json
+
+# Self-contained offline interactive HTML song report
+pulseroll html track.fur -o track_report.html --lint general
 ```

@@ -619,6 +619,20 @@ def serialize_uge_bytes(song: UGESong) -> bytes:
     w.write_bytes(_encode_short_string(song.author, raw_hint=song._raw_artist, field_name="author"))
     w.write_bytes(_encode_short_string(song.comment, raw_hint=song._raw_comment, field_name="comment"))
 
+    for bank_name, bank, expected_type in (
+        ("duty_instruments", song.duty_instruments, "duty"),
+        ("wave_instruments", song.wave_instruments, "wave"),
+        ("noise_instruments", song.noise_instruments, "noise"),
+    ):
+        for slot_idx, inst in enumerate(bank):
+            if not isinstance(inst, UGEInstrument):
+                raise FormatError(f"{bank_name}[{slot_idx}] must be a UGEInstrument, got {type(inst).__name__}.")
+            if inst.instrument_type != expected_type:
+                raise FormatError(
+                    f"{bank_name}[{slot_idx}] has instrument_type={inst.instrument_type!r}; "
+                    f"expected {expected_type!r}."
+                )
+
     all_insts = [*song.duty_instruments, *song.wave_instruments, *song.noise_instruments]
     for slot_idx, inst in enumerate(all_insts):
         _write_instrument_v6(w, inst, slot_idx)

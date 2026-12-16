@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace as _dc_replace
-from typing import Any, BinaryIO, ClassVar, Literal, TypeVar
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, TextIO, TypeVar
 
 from . import _diff, _io
 from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
@@ -43,6 +43,9 @@ from .timing import (
 )
 from .types import _EMPTY_CELL, Cell, OrderMatrix, Subsong, Track
 from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifference, SongView, SubsongView
+
+if TYPE_CHECKING:
+    from .lint import LintReport
 
 __all__ = ["Song", "UNSET"]
 
@@ -2033,6 +2036,98 @@ class Song(ABC):
             include_program_changes=include_program_changes,
             include_pitch_bend=include_pitch_bend,
             include_empty_channels=include_empty_channels,
+        )
+
+    def lint(
+        self,
+        target: str | Sequence[str] = "general",
+        *,
+        subsong: int | None = None,
+        include_general: bool = False,
+        max_diagnostics: int | None = None,
+    ) -> LintReport:
+        """Lint this song against a hardware or sound-driver constraint profile.
+
+        Delegates to :func:`~pulseroll.lint.lint_song`.
+        """
+        from .lint import lint_song
+
+        return lint_song(
+            self,
+            target=target,
+            subsong=subsong,
+            include_general=include_general,
+            max_diagnostics=max_diagnostics,
+        )
+
+    def to_html(
+        self,
+        *,
+        subsong: int | None = None,
+        title: str | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        include_piano_roll: bool = True,
+        include_patterns: bool = True,
+        include_instruments: bool = True,
+        include_lint: str | Sequence[str] | None = None,
+        theme: Literal["dark", "light", "auto"] = "dark",
+    ) -> str:
+        """Render a self-contained offline interactive HTML report for this song.
+
+        Delegates to :func:`~pulseroll.html_report.song_to_html`.
+        """
+        from .html_report import song_to_html
+
+        return song_to_html(
+            self,
+            subsong=subsong,
+            title=title,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            include_piano_roll=include_piano_roll,
+            include_patterns=include_patterns,
+            include_instruments=include_instruments,
+            include_lint=include_lint,
+            theme=theme,
+        )
+
+    def save_html(
+        self,
+        target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | TextIO | BinaryIO | IO[Any],
+        *,
+        subsong: int | None = None,
+        title: str | None = None,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        include_piano_roll: bool = True,
+        include_patterns: bool = True,
+        include_instruments: bool = True,
+        include_lint: str | Sequence[str] | None = None,
+        theme: Literal["dark", "light", "auto"] = "dark",
+    ) -> None:
+        """Write a self-contained offline interactive HTML report to ``target``.
+
+        Delegates to :func:`~pulseroll.html_report.export_html_report`.
+        """
+        from .html_report import export_html_report
+
+        export_html_report(
+            self,
+            target,
+            subsong=subsong,
+            title=title,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            include_piano_roll=include_piano_roll,
+            include_patterns=include_patterns,
+            include_instruments=include_instruments,
+            include_lint=include_lint,
+            theme=theme,
         )
 
     # ------------------------------------------------------------------

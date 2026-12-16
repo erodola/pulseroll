@@ -1,0 +1,1410 @@
+"""Self-contained, offline, XSS-safe interactive HTML song report exporter.
+
+Generates a single portable ``.html`` file with embedded CSS, inline SVG piano
+roll & wavetable previews, annotated pattern/order inspector with human-readable
+:meth:`~pulseroll.song.Song.decode_effect` popovers, and instrument/patch cards
+across all 13 chip-tracker formats — with zero external network requests.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import math
+import os
+import re
+from collections.abc import Sequence
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, Literal, TextIO
+
+from ._validation import validate_bool, validate_float, validate_int
+from .analysis import find_unreachable_orders, get_loop_info
+from .export import song_to_dict
+from .lint import LintReport, lint_song
+from .timeline import NoteEvent
+
+if TYPE_CHECKING:
+    from .song import Song
+
+__all__ = [
+    "export_html_report",
+    "song_to_html",
+]
+
+HTMLTheme = Literal["dark", "light", "auto"]
+
+_CHANNEL_PALETTE: tuple[str, ...] = (
+    "#58a6ff",
+    "#f78166",
+    "#3fb950",
+    "#d2a8ff",
+    "#f2cc60",
+    "#56d4dd",
+    "#ff7b72",
+    "#a5d6ff",
+    "#7ee787",
+    "#ffa657",
+    "#e3b341",
+    "#bc8cff",
+)
+
+
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _esc(val: Any) -> str:
+    cleaned = _XML_INVALID_CTRL_RE.sub("", str(val))
+    return html.escape(cleaned, quote=True)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Serialize ``obj`` to JSON safe for embedding inside an HTML ``<script>`` tag."""
+    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _fmt_dur(seconds: float) -> str:
+    if not math.isfinite(seconds) or seconds < 0.0:
+        return "0:00.00"
+    total_ms = round(seconds * 1000.0)
+    mins, rem_ms = divmod(total_ms, 60_000)
+    secs = rem_ms / 1000.0
+    return f"{mins}:{secs:05.2f}"
+
+
+def _channel_color(ch: int) -> str:
+    return _CHANNEL_PALETTE[ch % len(_CHANNEL_PALETTE)]
+
+
+def _channel_labels(song: Song, sub_idx: int) -> list[str]:
+    sub = song.subsongs[sub_idx]
+    headers = song._ascii_channel_headers(sub, range(sub.n_channels))
+    labels: list[str] = []
+    for ch in range(sub.n_channels):
+        if headers and ch < len(headers) and headers[ch].strip():
+            labels.append(headers[ch].strip())
+        else:
+            chip = song._channel_chip(sub_idx, ch)
+            if chip:
+                labels.append(f"{chip} {ch}")
+            else:
+                labels.append(f"CH{ch}")
+    return labels
+
+
+def _build_piano_roll_svg(
+    song: Song,
+    sub_idx: int,
+    events: Sequence[NoteEvent],
+    *,
+    total_seconds: float,
+    loop_intro_seconds: float | None,
+    labels: Sequence[str],
+    max_notes: int = 8000,
+) -> tuple[str, bool]:
+    """Render an inline SVG piano roll (or row-grid fallback) and return ``(svg_html, is_fallback)``."""
+    sub = song.subsongs[sub_idx]
+    pitched = [ev for ev in events if ev.midi_note is not None][:max_notes]
+    duration = max(total_seconds, max((ev.end_seconds for ev in events), default=0.0), 0.1)
+
+    svg_w = max(720, min(2800, int(duration * 42.0) + 96))
+    left_pad = 54
+    right_pad = 18
+    top_pad = 24
+    bot_pad = 26
+    plot_w = svg_w - left_pad - right_pad
+
+    if pitched:
+        min_midi = max(0, min(ev.midi_note for ev in pitched if ev.midi_note is not None) - 2)
+        max_midi = min(127, max(ev.midi_note for ev in pitched if ev.midi_note is not None) + 2)
+        if max_midi - min_midi < 12:
+            mid = (min_midi + max_midi) // 2
+            min_midi = max(0, mid - 6)
+            max_midi = min(127, mid + 6)
+        pitch_span = max(1, max_midi - min_midi + 1)
+        row_h = max(4.0, min(11.0, 260.0 / pitch_span))
+        plot_h = pitch_span * row_h
+        svg_h = int(top_pad + plot_h + bot_pad)
+
+        parts: list[str] = [
+            f'<svg class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
+            f'role="img" aria-label="Piano roll timeline">'
+        ]
+        # Background
+        parts.append(
+            f'<rect x="{left_pad}" y="{top_pad}" width="{plot_w}" height="{plot_h:.1f}" '
+            f'class="pr-bg" rx="4"/>'
+        )
+        # Octave gridlines (C notes)
+        for m in range(min_midi, max_midi + 1):
+            if m % 12 == 0:
+                y = top_pad + (max_midi - m) * row_h
+                oct_num = (m // 12) - 1
+                parts.append(
+                    f'<line x1="{left_pad}" y1="{y:.1f}" x2="{left_pad + plot_w}" y2="{y:.1f}" class="pr-grid"/>'
+                )
+                parts.append(
+                    f'<text x="{left_pad - 6}" y="{y + row_h * 0.7:.1f}" class="pr-axis-label" '
+                    f'text-anchor="end">C-{oct_num}</text>'
+                )
+
+        # Time axis ticks
+        tick_step = 1.0
+        for cand in (1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0):
+            if duration / cand <= 14.0:
+                tick_step = cand
+                break
+        t = 0.0
+        while t <= duration + 1e-6:
+            x = left_pad + (t / duration) * plot_w
+            parts.append(
+                f'<line x1="{x:.1f}" y1="{top_pad}" x2="{x:.1f}" y2="{top_pad + plot_h:.1f}" class="pr-grid-v"/>'
+            )
+            parts.append(
+                f'<text x="{x:.1f}" y="{top_pad + plot_h + 15:.1f}" class="pr-axis-label" '
+                f'text-anchor="middle">{_esc(_fmt_dur(t)[:5])}</text>'
+            )
+            t += tick_step
+
+        # Loop marker
+        if loop_intro_seconds is not None and 0.0 < loop_intro_seconds < duration:
+            lx = left_pad + (loop_intro_seconds / duration) * plot_w
+            parts.append(
+                f'<line x1="{lx:.1f}" y1="{top_pad}" x2="{lx:.1f}" y2="{top_pad + plot_h:.1f}" class="pr-loop-line"/>'
+            )
+            parts.append(
+                f'<text x="{lx + 4:.1f}" y="{top_pad - 6}" class="pr-loop-label">LOOP</text>'
+            )
+
+        # Note rectangles
+        for ev in pitched:
+            assert ev.midi_note is not None
+            x = left_pad + (ev.start_seconds / duration) * plot_w
+            w = max(2.0, (ev.duration_seconds / duration) * plot_w)
+            y = top_pad + (max_midi - ev.midi_note) * row_h
+            h = max(2.2, row_h - 1.0)
+            color = _channel_color(ev.channel)
+            ch_lbl = labels[ev.channel] if 0 <= ev.channel < len(labels) else f"CH{ev.channel}"
+            inst_str = f"inst={ev.instrument}" if ev.instrument is not None else "inst=-"
+            tip = (
+                f"{ev.note} (MIDI {ev.midi_note}) | {ch_lbl} | {inst_str} | "
+                f"t={ev.start_seconds:.2f}s dur={ev.duration_seconds:.2f}s | "
+                f"ord={ev.order_idx} row={ev.row} ({ev.end_reason})"
+            )
+            parts.append(
+                f'<rect class="pr-note" data-ch="{ev.channel}" data-tip="{_esc(tip)}" '
+                f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" '
+                f'fill="{color}"><title>{_esc(tip)}</title></rect>'
+            )
+        parts.append("</svg>")
+        return "".join(parts), False
+
+    # Fallback: Row-activity / channel strip timeline SVG (for unpitched/percussion/empty songs)
+    n_ch = max(1, sub.n_channels)
+    lane_h = 22.0
+    plot_h = n_ch * lane_h
+    svg_h = int(top_pad + plot_h + bot_pad)
+    parts = [
+        f'<svg class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
+        f'role="img" aria-label="Channel activity timeline">'
+    ]
+    parts.append(
+        f'<rect x="{left_pad}" y="{top_pad}" width="{plot_w}" height="{plot_h:.1f}" class="pr-bg" rx="4"/>'
+    )
+    for ch in range(n_ch):
+        y = top_pad + ch * lane_h
+        ch_lbl = labels[ch] if ch < len(labels) else f"CH{ch}"
+        parts.append(
+            f'<line x1="{left_pad}" y1="{y:.1f}" x2="{left_pad + plot_w}" y2="{y:.1f}" class="pr-grid"/>'
+        )
+        parts.append(
+            f'<text x="{left_pad - 6}" y="{y + lane_h * 0.65:.1f}" class="pr-axis-label" '
+            f'text-anchor="end">{_esc(ch_lbl[:8])}</text>'
+        )
+
+    # Plot any unpitched NoteEvents if present, otherwise non-empty order cells
+    if events:
+        for ev in events[:max_notes]:
+            x = left_pad + (ev.start_seconds / duration) * plot_w
+            w = max(3.0, (ev.duration_seconds / duration) * plot_w)
+            y = top_pad + ev.channel * lane_h + 3.0
+            h = lane_h - 6.0
+            tip = f"{ev.note or 'event'} | ch={ev.channel} | t={ev.start_seconds:.2f}s | ord={ev.order_idx} row={ev.row}"
+            parts.append(
+                f'<rect class="pr-note" data-ch="{ev.channel}" data-tip="{_esc(tip)}" '
+                f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
+                f'fill="{_channel_color(ev.channel)}"><title>{_esc(tip)}</title></rect>'
+            )
+    else:
+        n_ord = max(1, song._effective_n_orders(sub))
+        total_slots = max(1, n_ord * max(1, sub.n_rows))
+        plotted = 0
+        for o in range(n_ord):
+            for ch in range(sub.n_channels):
+                tid = song._channel_order_track(sub, o, ch)
+                if tid is None:
+                    continue
+                tr = sub.get_track(ch, tid)
+                if tr is None:
+                    continue
+                for r, cell in tr.iter_nonempty():
+                    if plotted >= max_notes:
+                        break
+                    plotted += 1
+                    pos = o * max(1, sub.n_rows) + r
+                    x = left_pad + (pos / total_slots) * plot_w
+                    y = top_pad + ch * lane_h + 4.0
+                    tip = f"{cell.note or 'cell'} | ch={ch} | ord={o} row={r}"
+                    parts.append(
+                        f'<rect class="pr-note" data-ch="{ch}" data-tip="{_esc(tip)}" '
+                        f'x="{x:.1f}" y="{y:.1f}" width="3.5" height="{lane_h - 8.0:.1f}" rx="1.5" '
+                        f'fill="{_channel_color(ch)}"><title>{_esc(tip)}</title></rect>'
+                    )
+    parts.append("</svg>")
+    return "".join(parts), True
+
+
+def _build_wavetable_sparkline(values: Sequence[int]) -> str:
+    if not values:
+        return ""
+    lo = min(values)
+    hi = max(values)
+    span = max(1, hi - lo)
+    w = 96.0
+    h = 28.0
+    n = len(values)
+    pts: list[str] = []
+    for i, v in enumerate(values):
+        x = (i / max(1, n - 1)) * (w - 4.0) + 2.0
+        y = h - 3.0 - ((v - lo) / span) * (h - 6.0)
+        pts.append(f"{x:.1f},{y:.1f}")
+    return (
+        f'<svg class="wt-spark" viewBox="0 0 {int(w)} {int(h)}" width="{int(w)}" height="{int(h)}" '
+        f'aria-label="Wavetable preview"><polyline fill="none" stroke="currentColor" '
+        f'stroke-width="1.5" points="{" ".join(pts)}"/></svg>'
+    )
+
+
+def _summarize_value(val: Any, *, max_len: int = 80) -> str:
+    if val is None:
+        return "—"
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return val if len(val) <= max_len else val[: max_len - 1] + "…"
+    if isinstance(val, list):
+        if not val:
+            return "[]"
+        if all(isinstance(x, (int, float)) for x in val):
+            preview = ",".join(str(x) for x in val[:10])
+            return f"[{preview}{', …' if len(val) > 10 else ''}] ({len(val)})"
+        return f"[{len(val)} items]"
+    if isinstance(val, dict):
+        if val.get("encoding") == "omitted":
+            return f"<{val.get('byte_length', 0)} bytes>"
+        parts = [f"{k}={_summarize_value(v, max_len=24)}" for k, v in list(val.items())[:4]]
+        more = ", …" if len(val) > 4 else ""
+        return "{" + ", ".join(parts) + more + "}"
+    return str(val)[:max_len]
+
+
+def _extract_subsong_payload(
+    song: Song,
+    sub_idx: int,
+    *,
+    max_loops: int,
+    max_seconds: float | None,
+    max_steps: int,
+    include_piano_roll: bool,
+    include_patterns: bool,
+) -> dict[str, Any]:
+    sub = song.subsongs[sub_idx]
+    labels = _channel_labels(song, sub_idx)
+    loop_info = get_loop_info(song, subsong=sub_idx, max_steps=max_steps)
+    unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=max_steps)
+    unreachable_set: set[int] = set()
+    for sp in unreachable_spans:
+        unreachable_set.update(sp.orders)
+
+    pr_svg = ""
+    pr_fallback = False
+    n_note_events = 0
+    if include_piano_roll:
+        events = list(
+            song.iter_note_events(
+                subsong=sub_idx,
+                max_loops=max_loops,
+                max_seconds=max_seconds,
+                max_steps=max_steps,
+                legato_mode="split",
+            )
+        )
+        n_note_events = len(events)
+        pr_svg, pr_fallback = _build_piano_roll_svg(
+            song,
+            sub_idx,
+            events,
+            total_seconds=loop_info.total_seconds,
+            loop_intro_seconds=loop_info.intro_seconds if loop_info.loops else None,
+            labels=labels,
+        )
+
+    orders_data: list[dict[str, Any]] = []
+    if include_patterns:
+        n_ord = song._effective_n_orders(sub)
+        supports_tr = bool(getattr(sub.orders, "supports_transposes", False))
+        for o in range(n_ord):
+            tids: list[int | None] = []
+            transposes: list[int] = []
+            row_count = sub.n_rows
+            sparse_rows: dict[int, list[dict[str, Any] | None]] = {}
+            for ch in range(sub.n_channels):
+                tid = song._channel_order_track(sub, o, ch)
+                tids.append(tid)
+                if supports_tr and o < len(sub.orders):
+                    transposes.append(sub.orders.get_transpose(o, ch))
+                if tid is None:
+                    continue
+                tr = sub.get_track(ch, tid)
+                if tr is None:
+                    continue
+                if tr.n_rows > row_count:
+                    row_count = tr.n_rows
+                for r, cell in tr.iter_nonempty():
+                    row_arr = sparse_rows.get(r)
+                    if row_arr is None:
+                        row_arr = [None] * sub.n_channels
+                        sparse_rows[r] = row_arr
+                    fx_list: list[dict[str, Any]] = []
+                    for fx in cell.effects:
+                        if fx is None:
+                            continue
+                        raw_fx = fx.raw()
+                        info = song.decode_effect(fx)
+                        eff_name = info.name or f"effect_{info.code}"
+                        eff_cat = "global" if info.code in song.GLOBAL_EFFECT_CODES else "channel"
+                        desc_bits: list[str] = []
+                        if info.value is not None:
+                            desc_bits.append(f"value={info.value}")
+                        if info.param is not None:
+                            desc_bits.append(f"param=0x{info.param:02X}")
+                            if info.x is not None and info.y is not None:
+                                desc_bits.append(f"x={info.x}, y={info.y}")
+                        eff_desc = (
+                            f"{eff_name} ({', '.join(desc_bits)})" if desc_bits else eff_name
+                        )
+                        fx_list.append(
+                            {
+                                "raw": raw_fx,
+                                "name": eff_name,
+                                "category": eff_cat,
+                                "description": eff_desc,
+                                "value": info.value,
+                            }
+                        )
+                    row_arr[ch] = {
+                        "n": cell.note,
+                        "i": cell.instrument,
+                        "v": cell.volume,
+                        "e": fx_list,
+                    }
+            orders_data.append(
+                {
+                    "order": o,
+                    "n_rows": row_count,
+                    "tracks": tids,
+                    "transposes": transposes if supports_tr else [],
+                    "unreachable": o in unreachable_set,
+                    "is_loop_target": (
+                        loop_info.loop_target is not None and loop_info.loop_target[0] == o
+                    ),
+                    "rows": [[r, sparse_rows[r]] for r in sorted(sparse_rows)],
+                }
+            )
+
+    return {
+        "index": sub_idx,
+        "name": sub.name or f"Subsong {sub_idx}",
+        "n_channels": sub.n_channels,
+        "n_orders": song._effective_n_orders(sub),
+        "n_rows": sub.n_rows,
+        "tick_hz": round(sub.tick_hz, 3) if math.isfinite(sub.tick_hz) else None,
+        "speeds": list(sub.speeds),
+        "restart_order": sub.restart_order,
+        "channels": [
+            {"index": ch, "label": labels[ch], "color": _channel_color(ch)}
+            for ch in range(sub.n_channels)
+        ],
+        "timing": {
+            "loops": loop_info.loops,
+            "intro_seconds": round(loop_info.intro_seconds, 3),
+            "loop_seconds": round(loop_info.loop_seconds, 3),
+            "total_seconds": round(loop_info.total_seconds, 3),
+            "intro_text": _fmt_dur(loop_info.intro_seconds),
+            "loop_text": _fmt_dur(loop_info.loop_seconds),
+            "total_text": _fmt_dur(loop_info.total_seconds),
+            "loop_target": list(loop_info.loop_target) if loop_info.loop_target else None,
+            "termination_reason": loop_info.termination_reason,
+            "visited_rows": loop_info.visited_rows,
+            "unreachable_orders": len(unreachable_set),
+            "note_events": n_note_events,
+        },
+        "piano_roll_svg": pr_svg,
+        "piano_roll_fallback": pr_fallback,
+        "orders": orders_data,
+    }
+
+
+def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
+    """Render static HTML for Order 0 so the pattern grid works even without JS."""
+    orders = sub_payload["orders"]
+    if not orders:
+        return '<p class="muted">No playable orders in this subsong.</p>'
+    ord0 = orders[0]
+    channels = sub_payload["channels"]
+    rows_map: dict[int, list[dict[str, Any] | None]] = {r: cols for r, cols in ord0["rows"]}
+    n_rows: int = ord0["n_rows"]
+
+    parts: list[str] = ['<table class="pat-table"><thead><tr><th class="row-col">ROW</th>']
+    for ch in channels:
+        ch_i = ch["index"]
+        tid = ord0["tracks"][ch_i] if ch_i < len(ord0["tracks"]) else None
+        tid_s = f" #{tid:02X}" if isinstance(tid, int) else ""
+        tr_s = ""
+        if ord0["transposes"] and ch_i < len(ord0["transposes"]) and ord0["transposes"][ch_i] != 0:
+            tr_s = f" ({ord0['transposes'][ch_i]:+d})"
+        parts.append(
+            f'<th><span class="ch-dot" style="background:{_esc(ch["color"])}"></span>'
+            f'{_esc(ch["label"])}<span class="muted">{_esc(tid_s + tr_s)}</span></th>'
+        )
+    parts.append("</tr></thead><tbody>")
+
+    for r in range(n_rows):
+        row_cls = ' class="beat-row"' if r % 4 == 0 else ""
+        parts.append(f'<tr{row_cls}><td class="row-col">{r:02X}</td>')
+        row_cells = rows_map.get(r)
+        for ch_i in range(len(channels)):
+            c = None if row_cells is None else row_cells[ch_i]
+            if c is None:
+                parts.append('<td class="cell-empty">··· ·· ··</td>')
+                continue
+            note_s = c["n"] or "···"
+            inst_s = f"{c['i']:02X}" if isinstance(c["i"], int) else "··"
+            vol_s = f"{c['v']:02X}" if isinstance(c["v"], int) else "··"
+            fx_html_parts: list[str] = []
+            for fx in c["e"]:
+                tip = f"{fx['raw']} — {fx['name']} ({fx['category']}): {fx['description']}"
+                fx_html_parts.append(
+                    f'<span class="fx-chip" tabindex="0" '
+                    f'data-fx-raw="{_esc(fx["raw"])}" '
+                    f'data-fx-name="{_esc(fx["name"])}" '
+                    f'data-fx-cat="{_esc(fx["category"])}" '
+                    f'data-fx-desc="{_esc(fx["description"])}" '
+                    f'title="{_esc(tip)}">{_esc(fx["raw"])}</span>'
+                )
+            fx_html = " ".join(fx_html_parts)
+            note_cls = "c-note-off" if note_s in ("off", "cut", "release", "OFF", "===", "---") else "c-note"
+            parts.append(
+                f'<td><span class="{note_cls}">{_esc(note_s)}</span> '
+                f'<span class="c-inst">{_esc(inst_s)}</span> '
+                f'<span class="c-vol">{_esc(vol_s)}</span>'
+                f'{" " + fx_html if fx_html else ""}</td>'
+            )
+        parts.append("</tr>")
+    parts.append("</tbody></table>")
+    return "".join(parts)
+
+
+def _render_instrument_cards(
+    song: Song,
+    sub_indices: Sequence[int],
+) -> str:
+    used_set: set[int] = set()
+    for s_idx in sub_indices:
+        used_set.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+
+    meta_dict = song_to_dict(
+        song,
+        include_tracks=False,
+        include_timing=False,
+        include_buffers=False,
+    )
+    inst_dicts: list[dict[str, Any]] = list(meta_dict.get("instruments", ()))
+    wave_dicts: list[dict[str, Any]] = list(meta_dict.get("wavetables", ()))
+    sample_dicts: list[dict[str, Any]] = list(meta_dict.get("samples", ()))
+
+    # UGE stores instruments in 3 format-specific banks rather than song.instruments
+    if not inst_dicts and song.FORMAT_NAME == "uge":
+        fm = meta_dict.get("format_metadata", {})
+        slot = 0
+        for bank_key in ("duty_instruments", "wave_instruments", "noise_instruments"):
+            for item in fm.get(bank_key, ()):
+                if isinstance(item, dict):
+                    copy_item = dict(item)
+                    copy_item.setdefault("_slot", slot)
+                    inst_dicts.append(copy_item)
+                slot += 1
+
+    parts: list[str] = []
+    if inst_dicts:
+        parts.append('<div class="card-grid" id="inst-grid">')
+        for idx, idict in enumerate(inst_dicts):
+            if "_slot" in idict:
+                slot = int(idict["_slot"])
+            elif idx < len(song.instruments):
+                slot = song._instrument_slot(idx, song.instruments[idx])
+            else:
+                slot = idx
+            name = str(idict.get("name") or f"Instrument {slot}")
+            kind = str(
+                idict.get("instrument_type")
+                or idict.get("kind")
+                or idict.get("type")
+                or idict.get("mode")
+                or song.FORMAT_NAME
+            )
+            is_used = slot in used_set
+            badge_cls = "badge-used" if is_used else "badge-unused"
+            badge_txt = "USED" if is_used else "UNUSED"
+
+            kv_rows: list[str] = []
+            skip_keys = {"_slot", "name", "index", "instrument_type", "kind", "type"}
+            for k, v in idict.items():
+                if k in skip_keys or k.startswith("_"):
+                    continue
+                if len(kv_rows) >= 12:
+                    break
+                kv_rows.append(
+                    f'<tr><th>{_esc(k)}</th><td>{_esc(_summarize_value(v))}</td></tr>'
+                )
+            kv_html = f'<table class="kv-table">{"".join(kv_rows)}</table>' if kv_rows else ""
+            search_blob = f"{slot} {name} {kind}".lower()
+            parts.append(
+                f'<article class="asset-card" data-used="{"1" if is_used else "0"}" '
+                f'data-search="{_esc(search_blob)}">'
+                f'<header class="asset-head">'
+                f'<span class="asset-idx">#{slot:02X}</span>'
+                f'<strong class="asset-name">{_esc(name)}</strong>'
+                f'<span class="badge badge-kind">{_esc(kind)}</span>'
+                f'<span class="badge {badge_cls}">{badge_txt}</span>'
+                f"</header>{kv_html}</article>"
+            )
+        parts.append("</div>")
+    else:
+        parts.append('<p class="muted">No instruments defined in this module.</p>')
+
+    # Wavetables section (with inline SVG waveform sparklines!)
+    if wave_dicts or song.wavetables:
+        parts.append('<h3 class="sub-heading">Wavetables</h3><div class="card-grid">')
+        count = max(len(wave_dicts), len(song.wavetables))
+        for i in range(min(count, 128)):
+            spark = ""
+            if i < len(song.wavetables):
+                wt_obj = song.wavetables[i]
+                try:
+                    raw_vals = list(wt_obj.to_list()) if hasattr(wt_obj, "to_list") else list(getattr(wt_obj, "data", ()))
+                    if raw_vals and all(isinstance(x, int) for x in raw_vals):
+                        spark = _build_wavetable_sparkline(raw_vals)
+                except Exception:
+                    spark = ""
+            wdict = wave_dicts[i] if i < len(wave_dicts) else {}
+            wname = str(wdict.get("name") or f"Wave {i:02X}")
+            wlen = wdict.get("length") or wdict.get("width") or ""
+            wmax = wdict.get("max_value") or wdict.get("height") or ""
+            meta_txt = f"len={wlen} max={wmax}".strip() if (wlen or wmax) else ""
+            parts.append(
+                f'<article class="asset-card asset-compact">'
+                f'<header class="asset-head"><span class="asset-idx">W{i:02X}</span>'
+                f'<strong class="asset-name">{_esc(wname)}</strong></header>'
+                f'<div class="wt-row">{spark}<span class="muted">{_esc(meta_txt)}</span></div>'
+                f"</article>"
+            )
+        parts.append("</div>")
+
+    # Samples section
+    if sample_dicts:
+        parts.append('<h3 class="sub-heading">Samples</h3><div class="card-grid">')
+        for i, sdict in enumerate(sample_dicts[:128]):
+            sname = str(sdict.get("name") or f"Sample {i:02X}")
+            kv_rows = []
+            for k in ("sample_rate", "depth", "loop_start", "loop_end", "loop_mode", "byte_length", "data"):
+                if k in sdict and sdict[k] is not None:
+                    kv_rows.append(f'<tr><th>{_esc(k)}</th><td>{_esc(_summarize_value(sdict[k]))}</td></tr>')
+            parts.append(
+                f'<article class="asset-card asset-compact">'
+                f'<header class="asset-head"><span class="asset-idx">S{i:02X}</span>'
+                f'<strong class="asset-name">{_esc(sname)}</strong></header>'
+                f'<table class="kv-table">{"".join(kv_rows)}</table></article>'
+            )
+        parts.append("</div>")
+
+    return "".join(parts)
+
+
+def _render_lint_panel(report: LintReport) -> str:
+    status_cls = "badge-used" if report.ok else "badge-err"
+    status_txt = "PASS" if report.ok else f"{len(report.errors)} ERROR(S)"
+    rows: list[str] = []
+    for d in report.diagnostics:
+        sev_cls = {"error": "sev-err", "warning": "sev-warn", "info": "sev-info"}[d.severity]
+        loc_txt = d.location.format() if d.location is not None else ""
+        sugg_html = f'<div class="lint-sugg">Suggestion: {_esc(d.suggestion)}</div>' if d.suggestion else ""
+        rows.append(
+            f'<li class="lint-item {sev_cls}">'
+            f'<span class="badge {sev_cls}">{_esc(d.severity.upper())}</span> '
+            f'<code>{_esc(d.code)}</code> '
+            f'<span class="muted">({_esc(d.target)}{", " + _esc(loc_txt) if loc_txt else ""})</span> '
+            f'{_esc(d.message)}{sugg_html}</li>'
+        )
+    body = f'<ul class="lint-list">{"".join(rows)}</ul>' if rows else '<p class="muted">No diagnostics reported.</p>'
+    return (
+        f'<section class="panel" id="lint-panel">'
+        f'<div class="panel-head"><h2>Driver &amp; Hardware Lint ({_esc(report.target)})</h2>'
+        f'<span class="badge {status_cls}">{_esc(status_txt)}</span></div>'
+        f"{body}</section>"
+    )
+
+
+_EMBEDDED_CSS = """
+:root {
+  --bg: #0d1117; --surface: #161b22; --surface-2: #1f2630; --border: #30363d;
+  --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950;
+  --warn: #d29922; --err: #f85149; --note: #79c0ff; --inst: #d2a8ff;
+  --vol: #7ee787; --fx-bg: #21262d; --fx-border: #388bfd66; --beat: #161f2c;
+}
+[data-theme="light"] {
+  --bg: #f6f8fa; --surface: #ffffff; --surface-2: #f0f3f6; --border: #d0d7de;
+  --text: #1f2328; --muted: #57606a; --accent: #0969da; --ok: #1a7f37;
+  --warn: #9a6700; --err: #cf222e; --note: #0550ae; --inst: #8250df;
+  --vol: #116329; --fx-bg: #eef2f7; --fx-border: #0969da55; --beat: #f3f7fc;
+}
+@media (prefers-color-scheme: light) {
+  [data-theme="auto"] {
+    --bg: #f6f8fa; --surface: #ffffff; --surface-2: #f0f3f6; --border: #d0d7de;
+    --text: #1f2328; --muted: #57606a; --accent: #0969da; --ok: #1a7f37;
+    --warn: #9a6700; --err: #cf222e; --note: #0550ae; --inst: #8250df;
+    --vol: #116329; --fx-bg: #eef2f7; --fx-border: #0969da55; --beat: #f3f7fc;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.45;
+}
+.wrap { max-width: 1440px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+.hero {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 18px 22px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px;
+}
+.hero h1 { margin: 0 0 4px 0; font-size: 1.5rem; }
+.hero-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem;
+  font-weight: 600; border: 1px solid var(--border); background: var(--surface-2);
+}
+.badge-fmt { background: var(--accent); color: #fff; border-color: transparent; text-transform: uppercase; }
+.badge-used { background: #23863633; color: var(--ok); border-color: var(--ok); }
+.badge-unused { color: var(--muted); }
+.badge-err { background: #f8514933; color: var(--err); border-color: var(--err); }
+.badge-warn { background: #d2992233; color: var(--warn); border-color: var(--warn); }
+.badge-kind { color: var(--accent); }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.stat {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px;
+}
+.stat-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.stat-val { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
+.panel {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px;
+}
+.panel-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+  margin-bottom: 12px;
+}
+.panel h2 { margin: 0; font-size: 1.1rem; }
+.sub-heading { margin: 18px 0 10px 0; font-size: 0.98rem; color: var(--muted); }
+.muted { color: var(--muted); font-size: 0.85rem; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+select, input[type="search"], button {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 10px; font-size: 0.85rem; cursor: pointer;
+}
+button.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.ch-toggles { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.ch-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+  border-radius: 999px; font-size: 0.78rem; border: 1px solid var(--border);
+  background: var(--surface-2); cursor: pointer; user-select: none;
+}
+.ch-pill.off { opacity: 0.4; }
+.ch-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+.pr-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: var(--bg); }
+.pr-svg { display: block; }
+.pr-bg { fill: var(--surface); }
+.pr-grid { stroke: var(--border); stroke-width: 1; opacity: 0.55; }
+.pr-grid-v { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.45; }
+.pr-axis-label { fill: var(--muted); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.pr-loop-line { stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.pr-loop-label { fill: var(--warn); font-size: 10px; font-weight: 700; }
+.pr-note { cursor: pointer; opacity: 0.9; }
+.pr-note:hover { opacity: 1; stroke: var(--text); stroke-width: 1; }
+.pr-note.hidden { display: none; }
+.pr-tip-bar {
+  margin-top: 8px; min-height: 22px; font-size: 0.82rem; color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.order-strip { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+.ord-btn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 4px 8px;
+  font-size: 0.78rem; border-radius: 5px;
+}
+.ord-btn.unreach { border-style: dashed; opacity: 0.65; }
+.ord-btn.loop-tgt { border-color: var(--warn); }
+.fx-bar {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px 12px; margin-bottom: 10px; font-size: 0.85rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.pat-scroll { overflow: auto; max-height: 540px; border: 1px solid var(--border); border-radius: 8px; }
+.pat-table {
+  width: 100%; border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem;
+}
+.pat-table th, .pat-table td {
+  padding: 3px 8px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border);
+  white-space: nowrap; text-align: left;
+}
+.pat-table thead th { position: sticky; top: 0; background: var(--surface-2); z-index: 2; }
+.row-col { color: var(--muted); width: 42px; text-align: right; background: var(--surface-2); position: sticky; left: 0; z-index: 1; }
+.beat-row { background: var(--beat); }
+.cell-empty { color: var(--muted); opacity: 0.45; }
+.c-note { color: var(--note); font-weight: 600; }
+.c-note-off { color: var(--err); font-weight: 600; }
+.c-inst { color: var(--inst); }
+.c-vol { color: var(--vol); }
+.fx-chip {
+  display: inline-block; padding: 0 5px; border-radius: 4px; cursor: pointer;
+  background: var(--fx-bg); border: 1px solid var(--fx-border); color: var(--accent);
+}
+.fx-chip:hover, .fx-chip:focus { outline: 1px solid var(--accent); }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.asset-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+}
+.asset-card.hidden { display: none; }
+.asset-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.asset-idx { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted); }
+.asset-name { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.9rem; }
+.kv-table { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
+.kv-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 1px 6px 1px 0; width: 42%; }
+.kv-table td { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; padding: 1px 0; }
+.wt-row { display: flex; align-items: center; gap: 10px; color: var(--accent); }
+.lint-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.lint-item { padding: 7px 10px; border-radius: 6px; background: var(--surface-2); border-left: 3px solid var(--border); font-size: 0.84rem; }
+.lint-item.sev-err { border-left-color: var(--err); }
+.lint-item.sev-warn { border-left-color: var(--warn); }
+.lint-item.sev-info { border-left-color: var(--accent); }
+.lint-sugg { color: var(--muted); font-size: 0.78rem; margin-top: 2px; }
+footer { text-align: center; color: var(--muted); font-size: 0.78rem; padding: 6px 0 12px 0; }
+"""
+
+_EMBEDDED_JS = """
+(function () {
+  "use strict";
+  const dataEl = document.getElementById("pulseroll-report-data");
+  if (!dataEl) return;
+  const DATA = JSON.parse(dataEl.textContent || "{}");
+  const subsongs = DATA.subsongs || [];
+  let activeSub = 0;
+  let activeOrder = 0;
+  let hiddenCh = new Set();
+
+  const subSel = document.getElementById("subsong-select");
+  const themeBtn = document.getElementById("theme-toggle");
+  const prTip = document.getElementById("pr-tip");
+  const prHost = document.getElementById("pr-host");
+  const chToggles = document.getElementById("ch-toggles");
+  const ordStrip = document.getElementById("order-strip");
+  const patHost = document.getElementById("pat-host");
+  const fxBar = document.getElementById("fx-bar");
+  const statsHost = document.getElementById("stats-grid");
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", function () {
+      const root = document.documentElement;
+      const cur = root.getAttribute("data-theme") || "dark";
+      const next = cur === "light" ? "dark" : "light";
+      root.setAttribute("data-theme", next);
+      themeBtn.textContent = next === "light" ? "Dark theme" : "Light theme";
+    });
+  }
+
+  function clearNode(el) {
+    while (el && el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function showFx(raw, name, cat, desc) {
+    if (!fxBar) return;
+    fxBar.textContent = raw + " -> " + name + " [" + cat + "]: " + desc;
+  }
+
+  function bindFxEvents(root) {
+    if (!root) return;
+    root.querySelectorAll(".fx-chip").forEach(function (chip) {
+      const fire = function () {
+        showFx(
+          chip.getAttribute("data-fx-raw") || "",
+          chip.getAttribute("data-fx-name") || "",
+          chip.getAttribute("data-fx-cat") || "",
+          chip.getAttribute("data-fx-desc") || ""
+        );
+      };
+      chip.addEventListener("mouseenter", fire);
+      chip.addEventListener("focus", fire);
+      chip.addEventListener("click", fire);
+    });
+  }
+
+  function bindPianoRoll() {
+    if (!prHost) return;
+    prHost.querySelectorAll(".pr-note").forEach(function (rect) {
+      rect.addEventListener("mouseenter", function () {
+        if (prTip) prTip.textContent = rect.getAttribute("data-tip") || "";
+      });
+      rect.addEventListener("click", function () {
+        if (prTip) prTip.textContent = rect.getAttribute("data-tip") || "";
+      });
+    });
+    applyChannelFilter();
+  }
+
+  function applyChannelFilter() {
+    if (!prHost) return;
+    prHost.querySelectorAll(".pr-note").forEach(function (rect) {
+      const ch = Number(rect.getAttribute("data-ch"));
+      rect.classList.toggle("hidden", hiddenCh.has(ch));
+    });
+  }
+
+  function renderStats(sub) {
+    if (!statsHost) return;
+    clearNode(statsHost);
+    const t = sub.timing;
+    const items = [
+      ["Duration", t.total_text + (t.loops ? " (loops)" : " (one-shot)")],
+      ["Intro / Loop", t.intro_text + " / " + t.loop_text],
+      ["Tick Rate", (sub.tick_hz !== null ? sub.tick_hz + " Hz" : "—") + " | spd " + (sub.speeds || []).join(",")],
+      ["Layout", sub.n_channels + " ch | " + sub.n_orders + " ord | " + sub.n_rows + " rows"],
+      ["Note Events", String(t.note_events)],
+      ["Termination", t.termination_reason + (t.unreachable_orders > 0 ? " (" + t.unreachable_orders + " unreach)" : "")]
+    ];
+    items.forEach(function (pair) {
+      const box = document.createElement("div");
+      box.className = "stat";
+      const lbl = document.createElement("div");
+      lbl.className = "stat-label";
+      lbl.textContent = pair[0];
+      const val = document.createElement("div");
+      val.className = "stat-val";
+      val.textContent = pair[1];
+      box.appendChild(lbl);
+      box.appendChild(val);
+      statsHost.appendChild(box);
+    });
+  }
+
+  function renderChannelPills(sub) {
+    if (!chToggles) return;
+    clearNode(chToggles);
+    sub.channels.forEach(function (ch) {
+      const pill = document.createElement("span");
+      pill.className = "ch-pill" + (hiddenCh.has(ch.index) ? " off" : "");
+      const dot = document.createElement("span");
+      dot.className = "ch-dot";
+      dot.style.background = ch.color;
+      pill.appendChild(dot);
+      pill.appendChild(document.createTextNode(ch.label));
+      pill.addEventListener("click", function () {
+        if (hiddenCh.has(ch.index)) hiddenCh.delete(ch.index);
+        else hiddenCh.add(ch.index);
+        pill.classList.toggle("off", hiddenCh.has(ch.index));
+        applyChannelFilter();
+      });
+      chToggles.appendChild(pill);
+    });
+  }
+
+  function renderOrderStrip(sub) {
+    if (!ordStrip) return;
+    clearNode(ordStrip);
+    (sub.orders || []).forEach(function (ord, idx) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ord-btn"
+        + (idx === activeOrder ? " active" : "")
+        + (ord.unreachable ? " unreach" : "")
+        + (ord.is_loop_target ? " loop-tgt" : "");
+      btn.textContent = ord.order.toString(16).toUpperCase().padStart(2, "0")
+        + (ord.is_loop_target ? " ↻" : "");
+      btn.title = "Order " + ord.order
+        + (ord.unreachable ? " (unreachable)" : "")
+        + (ord.is_loop_target ? " (loop target)" : "");
+      btn.addEventListener("click", function () {
+        activeOrder = idx;
+        renderOrderStrip(sub);
+        renderOrderTable(sub, idx);
+      });
+      ordStrip.appendChild(btn);
+    });
+  }
+
+  function renderOrderTable(sub, ordIdx) {
+    if (!patHost) return;
+    clearNode(patHost);
+    const orders = sub.orders || [];
+    if (!orders.length || ordIdx >= orders.length) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "No playable orders in this subsong.";
+      patHost.appendChild(p);
+      return;
+    }
+    const ord = orders[ordIdx];
+    const rowMap = new Map();
+    (ord.rows || []).forEach(function (entry) { rowMap.set(entry[0], entry[1]); });
+
+    const table = document.createElement("table");
+    table.className = "pat-table";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    const rth = document.createElement("th");
+    rth.className = "row-col";
+    rth.textContent = "ROW";
+    htr.appendChild(rth);
+
+    sub.channels.forEach(function (ch) {
+      const th = document.createElement("th");
+      const dot = document.createElement("span");
+      dot.className = "ch-dot";
+      dot.style.background = ch.color;
+      th.appendChild(dot);
+      th.appendChild(document.createTextNode(ch.label));
+      const tid = ord.tracks[ch.index];
+      let meta = "";
+      if (typeof tid === "number") meta += " #" + tid.toString(16).toUpperCase().padStart(2, "0");
+      if (ord.transposes && ord.transposes[ch.index]) {
+        const tr = ord.transposes[ch.index];
+        meta += " (" + (tr > 0 ? "+" : "") + tr + ")";
+      }
+      if (meta) {
+        const sm = document.createElement("span");
+        sm.className = "muted";
+        sm.textContent = meta;
+        th.appendChild(sm);
+      }
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    const offNotes = new Set(["off", "cut", "release", "OFF", "===", "---"]);
+    for (let r = 0; r < ord.n_rows; r++) {
+      const tr = document.createElement("tr");
+      if (r % 4 === 0) tr.className = "beat-row";
+      const rtd = document.createElement("td");
+      rtd.className = "row-col";
+      rtd.textContent = r.toString(16).toUpperCase().padStart(2, "0");
+      tr.appendChild(rtd);
+
+      const cols = rowMap.get(r);
+      for (let ch = 0; ch < sub.channels.length; ch++) {
+        const td = document.createElement("td");
+        const c = cols ? cols[ch] : null;
+        if (!c) {
+          td.className = "cell-empty";
+          td.textContent = "··· ·· ··";
+          tr.appendChild(td);
+          continue;
+        }
+        const nSpan = document.createElement("span");
+        const noteTxt = c.n || "···";
+        nSpan.className = offNotes.has(noteTxt) ? "c-note-off" : "c-note";
+        nSpan.textContent = noteTxt;
+        td.appendChild(nSpan);
+        td.appendChild(document.createTextNode(" "));
+
+        const iSpan = document.createElement("span");
+        iSpan.className = "c-inst";
+        iSpan.textContent = typeof c.i === "number" ? c.i.toString(16).toUpperCase().padStart(2, "0") : "··";
+        td.appendChild(iSpan);
+        td.appendChild(document.createTextNode(" "));
+
+        const vSpan = document.createElement("span");
+        vSpan.className = "c-vol";
+        vSpan.textContent = typeof c.v === "number" ? c.v.toString(16).toUpperCase().padStart(2, "0") : "··";
+        td.appendChild(vSpan);
+
+        (c.e || []).forEach(function (fx) {
+          td.appendChild(document.createTextNode(" "));
+          const chip = document.createElement("span");
+          chip.className = "fx-chip";
+          chip.tabIndex = 0;
+          chip.setAttribute("data-fx-raw", fx.raw);
+          chip.setAttribute("data-fx-name", fx.name);
+          chip.setAttribute("data-fx-cat", fx.category);
+          chip.setAttribute("data-fx-desc", fx.description);
+          chip.title = fx.raw + " — " + fx.name + " (" + fx.category + "): " + fx.description;
+          chip.textContent = fx.raw;
+          td.appendChild(chip);
+        });
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    patHost.appendChild(table);
+    bindFxEvents(patHost);
+  }
+
+  function selectSubsong(idx) {
+    if (idx < 0 || idx >= subsongs.length) return;
+    activeSub = idx;
+    activeOrder = 0;
+    hiddenCh = new Set();
+    const sub = subsongs[idx];
+    renderStats(sub);
+    renderChannelPills(sub);
+    if (prHost) {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(sub.piano_roll_svg || "", "image/svg+xml");
+      clearNode(prHost);
+      if (doc.documentElement && doc.documentElement.tagName.toLowerCase() === "svg") {
+        prHost.appendChild(document.importNode(doc.documentElement, true));
+      }
+      bindPianoRoll();
+    }
+    renderOrderStrip(sub);
+    renderOrderTable(sub, 0);
+  }
+
+  if (subSel) {
+    subSel.addEventListener("change", function () {
+      selectSubsong(Number(subSel.value));
+    });
+  }
+
+  // Zoom controls for piano roll
+  document.querySelectorAll("[data-zoom]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const z = Number(btn.getAttribute("data-zoom")) || 1;
+      const svg = prHost ? prHost.querySelector("svg") : null;
+      if (svg) {
+        const vb = svg.viewBox.baseVal;
+        if (vb && vb.width) svg.setAttribute("width", String(Math.round(vb.width * z)));
+      }
+      document.querySelectorAll("[data-zoom]").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+    });
+  });
+
+  // Instrument filter
+  const instSearch = document.getElementById("inst-search");
+  const instUsedOnly = document.getElementById("inst-used-only");
+  function filterInsts() {
+    const q = (instSearch ? instSearch.value : "").trim().toLowerCase();
+    const onlyUsed = Boolean(instUsedOnly && instUsedOnly.checked);
+    document.querySelectorAll("#inst-grid .asset-card").forEach(function (card) {
+      const blob = card.getAttribute("data-search") || "";
+      const used = card.getAttribute("data-used") === "1";
+      const ok = (!q || blob.indexOf(q) !== -1) && (!onlyUsed || used);
+      card.classList.toggle("hidden", !ok);
+    });
+  }
+  if (instSearch) instSearch.addEventListener("input", filterInsts);
+  if (instUsedOnly) instUsedOnly.addEventListener("change", filterInsts);
+
+  // Initial bindings for static SSR content
+  if (subsongs.length > 0) {
+    renderChannelPills(subsongs[0]);
+    renderOrderStrip(subsongs[0]);
+    bindPianoRoll();
+    bindFxEvents(patHost);
+  }
+})();
+"""
+
+
+def song_to_html(
+    song: Song,
+    *,
+    subsong: int | None = None,
+    title: str | None = None,
+    max_loops: int = 1,
+    max_seconds: float | None = None,
+    max_steps: int = 250_000,
+    include_piano_roll: bool = True,
+    include_patterns: bool = True,
+    include_instruments: bool = True,
+    include_lint: str | Sequence[str] | None = None,
+    theme: HTMLTheme = "dark",
+) -> str:
+    """Render a self-contained offline interactive HTML report for ``song``.
+
+    Parameters
+    ----------
+    song:
+        Loaded or programmatically constructed :class:`~pulseroll.song.Song`.
+    subsong:
+        Optional 0-based subsong index. Defaults to all subsongs with an
+        interactive selector.
+    title:
+        Optional override for the HTML document title and header heading.
+    max_loops:
+        Number of loop iterations rendered in the piano roll (default ``1``).
+    max_seconds:
+        Optional maximum timeline length in seconds for the piano roll.
+    max_steps:
+        Maximum simulated playback rows safety bound (default ``250_000``).
+    include_piano_roll:
+        Include the interactive inline SVG piano roll section.
+    include_patterns:
+        Include the annotated pattern grid & order-list inspector.
+    include_instruments:
+        Include instrument, wavetable, and sample summary cards.
+    include_lint:
+        Optional lint target(s) (e.g. ``"general"`` or ``"famitone2"``) whose
+        :class:`~pulseroll.lint.LintReport` will be embedded in the report.
+    theme:
+        Initial color theme: ``"dark"`` (default), ``"light"``, or ``"auto"``.
+    """
+    validate_int(max_loops, min_value=1, max_value=16, name="max_loops")
+    if max_seconds is not None:
+        validate_float(max_seconds, min_value=0.0, name="max_seconds")
+    validate_int(max_steps, min_value=1, name="max_steps")
+    validate_bool(include_piano_roll, name="include_piano_roll")
+    validate_bool(include_patterns, name="include_patterns")
+    validate_bool(include_instruments, name="include_instruments")
+    if theme not in ("dark", "light", "auto"):
+        raise ValueError(f"theme must be 'dark', 'light', or 'auto', got {theme!r}.")
+
+    if subsong is not None:
+        sub_idx, _ = song._resolve_subsong(subsong)
+        sub_indices: tuple[int, ...] = (sub_idx,)
+    else:
+        sub_indices = tuple(range(len(song.subsongs)))
+
+    sub_payloads = [
+        _extract_subsong_payload(
+            song,
+            idx,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            include_piano_roll=include_piano_roll,
+            include_patterns=include_patterns,
+        )
+        for idx in sub_indices
+    ]
+
+    lint_html = ""
+    if include_lint is not None:
+        lreport = lint_song(song, target=include_lint, subsong=subsong)
+        lint_html = _render_lint_panel(lreport)
+
+    doc_title = title if title is not None else (song.title or f"Untitled ({song.FORMAT_NAME})")
+    author = song.author or ""
+    chips = song._song_chips(sub_indices)
+    first_sub = sub_payloads[0] if sub_payloads else None
+
+    # Hero chip badges
+    chip_badges = "".join(f'<span class="badge">{_esc(c)}</span>' for c in chips)
+    tracker_badge = f'<span class="badge">{_esc(song.tracker)}</span>' if song.tracker else ""
+
+    # Subsong selector (when > 1 subsong)
+    sub_select_html = ""
+    if len(sub_payloads) > 1:
+        opts = "".join(
+            f'<option value="{i}">#{_esc(sp["index"])}: {_esc(sp["name"])}</option>'
+            for i, sp in enumerate(sub_payloads)
+        )
+        sub_select_html = f'<label class="muted">Subsong <select id="subsong-select">{opts}</select></label>'
+
+    # Initial stats grid
+    stats_html = ""
+    if first_sub is not None:
+        t = first_sub["timing"]
+        stat_pairs = (
+            ("Duration", f"{t['total_text']} ({'loops' if t['loops'] else 'one-shot'})"),
+            ("Intro / Loop", f"{t['intro_text']} / {t['loop_text']}"),
+            (
+                "Tick Rate",
+                f"{first_sub['tick_hz']} Hz | spd {','.join(str(s) for s in first_sub['speeds'])}"
+                if first_sub["tick_hz"] is not None
+                else "—",
+            ),
+            ("Layout", f"{first_sub['n_channels']} ch | {first_sub['n_orders']} ord | {first_sub['n_rows']} rows"),
+            ("Note Events", str(t["note_events"])),
+            (
+                "Termination",
+                f"{t['termination_reason']}"
+                + (f" ({t['unreachable_orders']} unreach)" if t["unreachable_orders"] else ""),
+            ),
+        )
+        stats_html = "".join(
+            f'<div class="stat"><div class="stat-label">{_esc(k)}</div>'
+            f'<div class="stat-val">{_esc(v)}</div></div>'
+            for k, v in stat_pairs
+        )
+
+    # Piano roll panel
+    pr_panel_html = ""
+    if include_piano_roll and first_sub is not None:
+        pr_note = (
+            '<span class="muted">Channel activity timeline (no pitched MIDI notes)</span>'
+            if first_sub["piano_roll_fallback"]
+            else '<span class="muted">Hover or click notes to inspect; click channel pills to toggle</span>'
+        )
+        pr_panel_html = (
+            '<section class="panel" id="piano-roll-panel">'
+            '<div class="panel-head"><h2>Piano Roll Timeline</h2>'
+            '<div class="controls">'
+            '<button type="button" class="active" data-zoom="1">1×</button>'
+            '<button type="button" data-zoom="1.5">1.5×</button>'
+            '<button type="button" data-zoom="2">2×</button>'
+            '<button type="button" data-zoom="3">3×</button>'
+            "</div></div>"
+            '<div class="ch-toggles" id="ch-toggles"></div>'
+            f'<div class="pr-scroll" id="pr-host">{first_sub["piano_roll_svg"]}</div>'
+            f'<div class="pr-tip-bar" id="pr-tip">{pr_note}</div>'
+            "</section>"
+        )
+
+    # Pattern & order inspector panel
+    pat_panel_html = ""
+    if include_patterns and first_sub is not None:
+        static_grid = _render_static_order_table(first_sub)
+        pat_panel_html = (
+            '<section class="panel" id="pattern-panel">'
+            '<div class="panel-head"><h2>Annotated Pattern &amp; Order Inspector</h2>'
+            '<span class="muted">Hover or click any hex effect for decoded semantics</span></div>'
+            '<div class="order-strip" id="order-strip"></div>'
+            '<div class="fx-bar" id="fx-bar">Hover or click a highlighted effect badge in the grid below to inspect it.</div>'
+            f'<div class="pat-scroll" id="pat-host">{static_grid}</div>'
+            "</section>"
+        )
+
+    # Instruments / wavetables / samples panel
+    inst_panel_html = ""
+    if include_instruments:
+        cards_html = _render_instrument_cards(song, sub_indices)
+        inst_panel_html = (
+            '<section class="panel" id="instruments-panel">'
+            '<div class="panel-head"><h2>Instruments, Wavetables &amp; Samples</h2>'
+            '<div class="controls">'
+            '<input type="search" id="inst-search" placeholder="Filter by name or type…" aria-label="Filter instruments"/>'
+            '<label class="muted"><input type="checkbox" id="inst-used-only"/> Used only</label>'
+            "</div></div>"
+            f"{cards_html}</section>"
+        )
+
+    from . import __version__
+
+    payload_json = _safe_json_for_script(
+        {
+            "format": song.FORMAT_NAME,
+            "title": doc_title,
+            "author": author,
+            "subsongs": sub_payloads,
+        }
+    )
+
+    toggle_label = "Dark theme" if theme == "light" else "Light theme"
+    author_line = f'<div class="muted">by {_esc(author)}</div>' if author else ""
+
+    return (
+        f'<!DOCTYPE html>\n'
+        f'<html lang="en" data-theme="{_esc(theme)}">\n'
+        f"<head>\n"
+        f'<meta charset="utf-8"/>\n'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1"/>\n'
+        f"<title>{_esc(doc_title)} — pulseroll report</title>\n"
+        f"<style>{_EMBEDDED_CSS}</style>\n"
+        f"</head>\n"
+        f"<body>\n"
+        f'<div class="wrap">\n'
+        f'<header class="hero">\n'
+        f'<div><h1>{_esc(doc_title)}</h1>{author_line}'
+        f'<div class="hero-meta">'
+        f'<span class="badge badge-fmt">{_esc(song.FORMAT_NAME)}</span>'
+        f"{tracker_badge}{chip_badges}"
+        f"</div></div>\n"
+        f'<div class="controls">{sub_select_html}'
+        f'<button type="button" id="theme-toggle">{_esc(toggle_label)}</button></div>\n'
+        f"</header>\n"
+        f'<section class="stats-grid" id="stats-grid">{stats_html}</section>\n'
+        f"{lint_html}\n"
+        f"{pr_panel_html}\n"
+        f"{pat_panel_html}\n"
+        f"{inst_panel_html}\n"
+        f"<footer>Generated offline by pulseroll {_esc(__version__)} — zero external assets</footer>\n"
+        f"</div>\n"
+        f'<script type="application/json" id="pulseroll-report-data">{payload_json}</script>\n'
+        f"<script>{_EMBEDDED_JS}</script>\n"
+        f"</body>\n"
+        f"</html>\n"
+    )
+
+
+def export_html_report(
+    song: Song,
+    target: str | bytes | os.PathLike[str] | os.PathLike[bytes] | TextIO | BinaryIO | IO[Any],
+    *,
+    subsong: int | None = None,
+    title: str | None = None,
+    max_loops: int = 1,
+    max_seconds: float | None = None,
+    max_steps: int = 250_000,
+    include_piano_roll: bool = True,
+    include_patterns: bool = True,
+    include_instruments: bool = True,
+    include_lint: str | Sequence[str] | None = None,
+    theme: HTMLTheme = "dark",
+) -> None:
+    """Write a self-contained interactive HTML song report to ``target``.
+
+    ``target`` may be a filesystem path (``str`` / ``PathLike``), a writable
+    text stream (``TextIO``), or a writable binary stream (``BinaryIO``).
+    """
+    doc = song_to_html(
+        song,
+        subsong=subsong,
+        title=title,
+        max_loops=max_loops,
+        max_seconds=max_seconds,
+        max_steps=max_steps,
+        include_piano_roll=include_piano_roll,
+        include_patterns=include_patterns,
+        include_instruments=include_instruments,
+        include_lint=include_lint,
+        theme=theme,
+    )
+    write_fn: Any = getattr(target, "write", None)
+    if callable(write_fn):
+        try:
+            write_fn(doc)
+        except TypeError:
+            write_fn(doc.encode("utf-8"))
+        return
+    path = os.fspath(target)  # type: ignore[arg-type]
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(doc)

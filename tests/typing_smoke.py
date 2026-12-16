@@ -99,6 +99,11 @@ from pulseroll import (
     LSDJTableStep,
     LSDJWave,
     LegatoMode,
+    LintDiagnostic,
+    LintLocation,
+    LintReport,
+    LintSeverity,
+    LintTargetInfo,
     LoopInfo,
     LoopRules,
     NoteEndReason,
@@ -135,6 +140,7 @@ from pulseroll import (
     VT2Ornament,
     VT2Sample,
     arkos_effect,
+    check_driver,
     decode_arkos_effect,
     VT2SampleLine,
     VT2Song,
@@ -142,13 +148,18 @@ from pulseroll import (
     detect_instrument_format,
     detect_instrument_format_from_bytes,
     discover_subsongs,
+    export_html_report,
     find_unreachable_orders,
     get_loop_info,
+    lint_song,
+    list_lint_targets,
     load_instrument,
     load_instrument_from_bytes,
     probe_instrument,
+    register_lint_target,
     save_song_midi,
     song_to_dict,
+    song_to_html,
     song_to_json,
     song_to_midi,
     probe_instrument_bytes,
@@ -444,6 +455,23 @@ def main() -> None:
     assert _smp.to_sample_buffer().depth == 8
     _spread = ArkosAutoSpread(psg_section="primaryPitch", loop_start_index=0, end_index=1, is_looping=True)
     assert _spread.psg_section == "primaryPitch"
+
+    # v1.6.0 lint & HTML report smoke
+    targets_info: tuple[LintTargetInfo, ...] = list_lint_targets()
+    assert len(targets_info) >= 12
+    lint_rep: LintReport = lint_song(uge, "hugedriver")
+    drv_rep: LintReport = check_driver(aks, "arkos_psg")
+    assert lint_rep.ok and drv_rep.ok
+    _sev: LintSeverity = "warning"
+    _loc = LintLocation(subsong=0, order_idx=0, row=0, channel=0)
+    _diag = LintDiagnostic(severity=_sev, code="SMOKE1", target="smoke", message="ok", location=_loc)
+    assert _diag.code == "SMOKE1"
+    assert callable(register_lint_target)
+    html_str: str = song_to_html(aks, include_lint="arkos_psg")
+    assert html_str.startswith("<!DOCTYPE html>")
+    html_buf = io.StringIO()
+    export_html_report(uge, html_buf)
+    assert html_buf.getvalue().startswith("<!DOCTYPE html>")
 
 
 if __name__ == "__main__":

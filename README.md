@@ -143,6 +143,12 @@ json_text = song.to_json(indent=2, include_timing=True, include_note_events=True
 
 # Pure-Python Standard MIDI File (SMF Type 1) export built on iter_note_events()
 song.save_midi("track.mid", max_loops=2)
+
+# Hardware & sound-driver constraint linting (12 built-in profiles + custom targets)
+report = song.lint("famitone2")
+
+# Self-contained offline interactive HTML song report (zero external assets)
+song.save_html("track_report.html", include_lint="general")
 ```
 
 ```bash
@@ -153,6 +159,8 @@ pulseroll timing track.fur --discover
 pulseroll instruments track.fur --scope reachable
 pulseroll tracks track.fur --order 0 --channel 0
 pulseroll diff before.fur after.fur
+pulseroll lint stage1.ftm --target famitone2
+pulseroll html track.fur -o track_report.html
 ```
 
 ## Performance, Memory & Laziness
