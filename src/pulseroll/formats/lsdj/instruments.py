@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy as _copy
 from dataclasses import dataclass, field
 
-from ..._validation import validate_bool, validate_int, validate_optional_int
+from ..._validation import validate_bool, validate_format_int, validate_int, validate_optional_int
 from ...errors import FormatError, TruncatedDataError
 from ...pcm import Wavetable
 from .compression import LSDJ_DEFAULT_WAVE
@@ -54,18 +54,18 @@ LSDJ_SYNTH_COUNT: int = 16
 LSDJ_WAVE_COUNT: int = 256
 
 LSDJ_INSTRUMENT_TYPES: tuple[str, ...] = ("pulse", "wave", "kit", "noise")
-LSDJ_PANNING_NAMES: tuple[str, ...] = ("none", "right", "left", "both")
+LSDJ_PANNING_NAMES: tuple[str, ...] = ("none", "left", "right", "both")
 LSDJ_PULSE_WIDTH_NAMES: tuple[str, ...] = ("12.5%", "25%", "50%", "75%")
 LSDJ_VIBRATO_SHAPES: tuple[str, ...] = ("triangle", "sawtooth", "square")
 LSDJ_VIBRATO_DIRECTIONS: tuple[str, ...] = ("down", "up")
-LSDJ_PLV_SPEEDS: tuple[str, ...] = ("fast", "tick", "step")
+LSDJ_PLV_SPEEDS: tuple[str, ...] = ("fast", "tick", "step", "drum")
 LSDJ_WAVE_PLAY_MODES: tuple[str, ...] = ("once", "loop", "ping_pong", "manual")
 LSDJ_KIT_LOOP_MODES: tuple[str, ...] = ("off", "on", "attack")
 LSDJ_KIT_DISTORTION_MODES: tuple[str, ...] = ("clip", "shape", "shape2", "wrap")
 LSDJ_NOISE_STABILITY_MODES: tuple[str, ...] = ("free", "stable")
 LSDJ_SYNTH_WAVEFORMS: tuple[str, ...] = ("saw", "square", "triangle")
 LSDJ_SYNTH_FILTERS: tuple[str, ...] = ("lowpass", "highpass", "bandpass", "allpass")
-LSDJ_SYNTH_DISTORTIONS: tuple[str, ...] = ("clip", "wrap")
+LSDJ_SYNTH_DISTORTIONS: tuple[str, ...] = ("clip", "wrap", "fold")
 LSDJ_SYNTH_PHASE_MODES: tuple[str, ...] = ("normal", "resync", "resync2")
 
 _INSTRUMENT_PATCH_MAGIC = b"LSDJINS1"
@@ -96,10 +96,8 @@ def _encode_lsdj_wave_4bit(samples: list[int]) -> bytes:
         raise FormatError(f"LSDJ wavetable must have 32 samples, got {len(samples)}.")
     out = bytearray(16)
     for i in range(16):
-        hi = samples[i * 2]
-        lo = samples[i * 2 + 1]
-        if not (0 <= hi <= 15 and 0 <= lo <= 15):
-            raise FormatError(f"LSDJ wavetable sample out of 4-bit range 0..15 at pair {i}: ({hi}, {lo}).")
+        hi = validate_format_int(samples[i * 2], min_value=0, max_value=15, name=f"samples[{i * 2}]")
+        lo = validate_format_int(samples[i * 2 + 1], min_value=0, max_value=15, name=f"samples[{i * 2 + 1}]")
         out[i] = (hi << 4) | lo
     return bytes(out)
 
@@ -220,6 +218,7 @@ class LSDJInstrument:
     distortion: str = "clip"  # "clip", "shape", "shape2", "wrap"
     kit_pitch: int = 0
     kit_length1: int = 0
+    kit_length2: int = 0
     kit_offset1: int = 0
     kit_offset2: int = 0
 
@@ -228,11 +227,12 @@ class LSDJInstrument:
     noise_shape: int = 0xFF
     noise_stability: str = "free"  # "free" or "stable"
 
-    # Untouched 16-byte raw backing snapshot for lossless bit preservation
+    # Untouched 16-byte raw backing snapshot & ADSR speed bit-width (3 on v11..v12, 4 on v13+)
     _raw_bytes: bytes = field(
         default=b"\x00\xa8\x00\x00\xff\x00\x00\x03\x00\x00\xd0\x00\x00\x00\xf3\x00",
         repr=False,
     )
+    _adsr_speed_bits: int = field(default=4, repr=False)
 
     @property
     def initial_level(self) -> int:
@@ -246,13 +246,15 @@ class LSDJInstrument:
 
     @property
     def attack_speed(self) -> int:
-        """ADSR attack speed / envelope step nibble (0..15, lower nibble of :attr:`envelope`)."""
-        return self.envelope & 0x0F
+        """ADSR attack speed / envelope step (0..7 on format v11–v12, 0..15 on v13+)."""
+        mask = (1 << self._adsr_speed_bits) - 1
+        return self.envelope & mask
 
     @attack_speed.setter
     def attack_speed(self, value: int) -> None:
-        v = validate_int(value, min_value=0, max_value=15, name="attack_speed")
-        self.envelope = (self.envelope & 0xF0) | v
+        mask = (1 << self._adsr_speed_bits) - 1
+        v = validate_int(value, min_value=0, max_value=mask, name="attack_speed")
+        self.envelope = (self.envelope & ~mask) | v
 
     def copy(self) -> LSDJInstrument:
         """Return an independent copy of this instrument."""
@@ -297,8 +299,8 @@ class LSDJInstrument:
             _set_bits(5, 0, 1, LSDJ_VIBRATO_DIRECTIONS.index(self.vibrato_direction))
             if format_version >= 4:
                 _set_bits(5, 1, 2, LSDJ_VIBRATO_SHAPES.index(self.vibrato_shape))
-                _set_bits(5, 7, 1, 1 if self.plv_speed == "step" else 0)
-                _set_bits(5, 4, 1, 1 if self.plv_speed == "tick" else 0)
+                _set_bits(5, 7, 1, 1 if self.plv_speed in ("step", "drum") else 0)
+                _set_bits(5, 4, 1, 1 if self.plv_speed in ("tick", "drum") else 0)
             else:
                 bits = 0
                 if self.plv_speed == "tick":
@@ -313,10 +315,17 @@ class LSDJInstrument:
         def _encode_adsr() -> None:
             raw[1] = validate_int(self.envelope, min_value=0, max_value=255, name="envelope")
             if format_version >= 11:
+                adsr_bits = 4 if format_version >= 13 else 3
+                adsr_max = (1 << adsr_bits) - 1
                 _set_bits(9, 4, 4, validate_int(self.attack_level, min_value=0, max_value=15, name="attack_level"))
-                _set_bits(9, 0, 4, validate_int(self.decay_speed, min_value=0, max_value=15, name="decay_speed"))
+                _set_bits(9, 0, adsr_bits, validate_int(self.decay_speed, min_value=0, max_value=adsr_max, name="decay_speed"))
                 _set_bits(10, 4, 4, validate_int(self.sustain_level, min_value=0, max_value=15, name="sustain_level"))
-                _set_bits(10, 0, 4, validate_int(self.release_speed, min_value=0, max_value=15, name="release_speed"))
+                _set_bits(
+                    10,
+                    0,
+                    adsr_bits,
+                    validate_int(self.release_speed, min_value=0, max_value=adsr_max, name="release_speed"),
+                )
 
         def _encode_length(length_val: int | None) -> None:
             if length_val is None:
@@ -340,10 +349,17 @@ class LSDJInstrument:
             _encode_vibrato()
             _set_bits(5, 5, 1, 0 if self.transpose else 1)
             raw[1] = validate_int(self.wave_volume, min_value=0, max_value=255, name="wave_volume")
-            raw[3] = validate_int(self.wave, min_value=0, max_value=255, name="wave")
+            wave_v = validate_int(self.wave, min_value=0, max_value=255, name="wave")
             synth_v = validate_int(self.synth, min_value=0, max_value=15, name="synth")
+            raw[3] = wave_v
             if format_version >= 16:
-                _set_bits(3, 4, 4, synth_v)
+                # In v16+, synth is the upper nibble of raw[3] (wave). Only apply synth when wave was not
+                # explicitly changed (or wave == 0 with non-zero synth), so wave=0x52 with default synth=0
+                # never gets clobbered to 0x02.
+                if synth_v != ((wave_v >> 4) & 0x0F):
+                    orig_wave = self._raw_bytes[3] if len(self._raw_bytes) == 16 else 0
+                    if wave_v == 0 or (wave_v == orig_wave and ((orig_wave >> 4) & 0x0F) != synth_v):
+                        _set_bits(3, 4, 4, synth_v)
             else:
                 _set_bits(2, 4, 4, synth_v)
             if self.play_mode not in LSDJ_WAVE_PLAY_MODES:
@@ -363,11 +379,16 @@ class LSDJInstrument:
             elif format_version == 6:
                 raw[11] = (wspd - 1) & 0xFF
             else:
-                _set_bits(14, 0, 4, (wspd - 1) & 0x0F)
+                if wspd > 16:
+                    raise FormatError(
+                        f"LSDJ wave_speed must be in 1..16 for format_version < 6 (got {wspd})."
+                    )
+                _set_bits(14, 0, 4, wspd - 1)
             lpos = validate_int(self.loop_pos, min_value=0, max_value=15, name="loop_pos")
             _set_bits(2, 0, 4, lpos if format_version >= 9 else (lpos ^ 0x0F))
             raw[8] = validate_int(self.command_rate, min_value=0, max_value=255, name="command_rate")
         elif itype == 2:  # KIT
+            _encode_vibrato()
             raw[1] = validate_int(self.wave_volume, min_value=0, max_value=255, name="wave_volume")
             _set_bits(2, 0, 5, validate_int(self.kit1, min_value=0, max_value=31, name="kit1"))
             _set_bits(9, 0, 5, validate_int(self.kit2, min_value=0, max_value=31, name="kit2"))
@@ -383,6 +404,7 @@ class LSDJInstrument:
             _set_bits(10, 0, 2, LSDJ_KIT_DISTORTION_MODES.index(self.distortion))
             raw[8] = validate_int(self.kit_pitch, min_value=0, max_value=255, name="kit_pitch")
             raw[3] = validate_int(self.kit_length1, min_value=0, max_value=255, name="kit_length1")
+            raw[11] = validate_int(self.kit_length2, min_value=0, max_value=255, name="kit_length2")
             raw[12] = validate_int(self.kit_offset1, min_value=0, max_value=255, name="kit_offset1")
             raw[13] = validate_int(self.kit_offset2, min_value=0, max_value=255, name="kit_offset2")
         else:  # NOISE
@@ -427,7 +449,14 @@ class LSDJInstrument:
             shape_raw = _bits(5, 1, 2)
             vib_shape = LSDJ_VIBRATO_SHAPES[shape_raw] if shape_raw < len(LSDJ_VIBRATO_SHAPES) else "triangle"
             b5 = raw[5]
-            plv_speed = "step" if (b5 & 0x80) else ("tick" if (b5 & 0x10) else "fast")
+            if (b5 & 0x90) == 0x90:
+                plv_speed = "drum"
+            elif b5 & 0x80:
+                plv_speed = "step"
+            elif b5 & 0x10:
+                plv_speed = "tick"
+            else:
+                plv_speed = "fast"
         else:
             vbits = _bits(5, 1, 2)
             if vbits == 0:
@@ -441,6 +470,7 @@ class LSDJInstrument:
 
         # Length decoding (6-bit inverted counter when bit 6 is set)
         length_val: int | None = None if _bits(3, 6, 1) == 0 else ((~_bits(3, 0, 6)) & 0x3F)
+        adsr_speed_bits = 4 if format_version >= 13 else 3
 
         inst = cls(
             name=name,
@@ -456,10 +486,11 @@ class LSDJInstrument:
             plv_speed=plv_speed,
             command_rate=raw[8],
             attack_level=_bits(9, 4, 4),
-            decay_speed=_bits(9, 0, 4),
+            decay_speed=_bits(9, 0, adsr_speed_bits),
             sustain_level=_bits(10, 4, 4),
-            release_speed=_bits(10, 0, 4),
+            release_speed=_bits(10, 0, adsr_speed_bits),
             _raw_bytes=raw,
+            _adsr_speed_bits=adsr_speed_bits,
         )
 
         if itype == "pulse":
@@ -495,6 +526,7 @@ class LSDJInstrument:
             inst.distortion = LSDJ_KIT_DISTORTION_MODES[_bits(10, 0, 2)]
             inst.kit_pitch = raw[8]
             inst.kit_length1 = raw[3]
+            inst.kit_length2 = raw[11]
             inst.kit_offset1 = raw[12]
             inst.kit_offset2 = raw[13]
         else:  # noise
@@ -578,7 +610,7 @@ class LSDJSynth:
         if format_version >= 5:
             raw[2] = (res_s << 4) | res_e
         else:
-            raw[2] = res_s
+            raw[2] = (raw[2] & 0xF0) | (res_s & 0x0F)
         raw[3] = LSDJ_SYNTH_DISTORTIONS.index(self.distortion)
         raw[4] = LSDJ_SYNTH_PHASE_MODES.index(self.phase_compression)
         raw[5] = validate_int(self.volume_start, min_value=0, max_value=255, name="volume_start")

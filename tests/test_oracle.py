@@ -9,7 +9,9 @@ reference tools when installed:
   and duration parity (including ``-loops 0`` and ``-loops 1``).
 * **mido** (optional Python library via ``pytest.importorskip("mido")``):
   independent SMF Type 1 structural, stuck-note, range, and duration validation
-  across all 10 supported tracker formats.
+  across all 11 supported tracker formats.
+* **liblsdj** (optional C shared library via ``LIBLSDJ`` env var or system loader):
+  independent binary parity verification for ``.lsdsng`` and ``.sav`` fixtures.
 
 All oracle tests are marked ``@pytest.mark.oracle`` and auto-skip cleanly when
 their external oracle binary or optional package is absent. Run with::
@@ -78,6 +80,8 @@ _ORACLE_MIDI_FIXTURES: tuple[str, ...] = (
     "btm_v161_standard.btm",
     "rad_v21_opl3_riffs.rad",
     "a2m_v3_lzss_legacy.a2m",
+    "lsdj_v22_demo.lsdsng",
+    "lsdj_bank_multi.sav",
 )
 
 
@@ -375,12 +379,12 @@ def test_oracle_furnace_ftm_dnm_and_dmf_roundtrip_wav_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Independent mido SMF oracle across all 10 formats
+# 4. Independent mido SMF oracle across all 11 formats
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.oracle
-def test_oracle_mido_smf_validity_all_10_formats() -> None:
+def test_oracle_mido_smf_validity_all_11_formats() -> None:
     mido = pytest.importorskip("mido")
 
     for label, song_obj in _build_oracle_midi_songs():
@@ -422,3 +426,74 @@ def test_oracle_mido_smf_validity_all_10_formats() -> None:
             assert abs(mf.length - expected_horizon) <= 0.05, (
                 f"{label}: mido mf.length={mf.length:.4f}s vs note horizon={expected_horizon:.4f}s"
             )
+
+
+# ---------------------------------------------------------------------------
+# 5. Optional liblsdj C oracle parity check for .lsdsng and .sav fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.oracle
+def test_oracle_liblsdj_binary_parity() -> None:
+    import ctypes
+    import ctypes.util
+
+    lib_path = os.environ.get("LIBLSDJ") or ctypes.util.find_library("lsdj")
+    if not lib_path:
+        pytest.skip("liblsdj shared library not found; set LIBLSDJ=/path/to/liblsdj.dylib|.so to enable.")
+    lib = ctypes.CDLL(lib_path)
+
+    # Verify liblsdj opens both pulseroll's .lsdsng and .sav fixtures and agrees on tempo/version/projects.
+    c_err = ctypes.c_int(0)
+    proj_ptr = ctypes.c_void_p()
+    lib.lsdj_project_read_lsdsng_from_file.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.lsdj_project_read_lsdsng_from_file.restype = ctypes.c_int
+    lib.lsdj_project_get_song.argtypes = [ctypes.c_void_p]
+    lib.lsdj_project_get_song.restype = ctypes.c_void_p
+    lib.lsdj_song_get_tempo.argtypes = [ctypes.c_void_p]
+    lib.lsdj_song_get_tempo.restype = ctypes.c_uint8
+    lib.lsdj_song_get_format_version.argtypes = [ctypes.c_void_p]
+    lib.lsdj_song_get_format_version.restype = ctypes.c_uint8
+    lib.lsdj_project_free.argtypes = [ctypes.c_void_p]
+
+    lsdsng_path = FIXTURES_DIR / "lsdj_v22_demo.lsdsng"
+    song = load_song(lsdsng_path)
+    assert isinstance(song, LSDJSong)
+    rc = lib.lsdj_project_read_lsdsng_from_file(
+        str(lsdsng_path).encode("utf-8"), ctypes.byref(proj_ptr), ctypes.byref(c_err)
+    )
+    assert rc == 0 and proj_ptr.value is not None, f"liblsdj failed to parse {lsdsng_path} (err={c_err.value})"
+    try:
+        c_song = lib.lsdj_project_get_song(proj_ptr)
+        assert lib.lsdj_song_get_tempo(c_song) == song.tempo
+        assert lib.lsdj_song_get_format_version(c_song) == song.format_version
+    finally:
+        lib.lsdj_project_free(proj_ptr)
+
+    # Also verify .sav opens cleanly in liblsdj
+    sav_ptr = ctypes.c_void_p()
+    lib.lsdj_sav_read_from_file.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.lsdj_sav_read_from_file.restype = ctypes.c_int
+    lib.lsdj_sav_get_active_project_index.argtypes = [ctypes.c_void_p]
+    lib.lsdj_sav_get_active_project_index.restype = ctypes.c_uint8
+    lib.lsdj_sav_free.argtypes = [ctypes.c_void_p]
+
+    sav_path = FIXTURES_DIR / "lsdj_bank_multi.sav"
+    bank = load_song(sav_path)
+    assert isinstance(bank, LSDJSong)
+    rc_sav = lib.lsdj_sav_read_from_file(
+        str(sav_path).encode("utf-8"), ctypes.byref(sav_ptr), ctypes.byref(c_err)
+    )
+    assert rc_sav == 0 and sav_ptr.value is not None, f"liblsdj failed to parse {sav_path} (err={c_err.value})"
+    try:
+        assert lib.lsdj_sav_get_active_project_index(sav_ptr) == bank.active_project
+    finally:
+        lib.lsdj_sav_free(sav_ptr)

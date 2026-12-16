@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import struct
 import zlib
 from typing import TYPE_CHECKING
@@ -667,8 +668,8 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                 c64=c64_params,
                 gb=gb_params,
             )
-            if is_gb and version < 18:
-                inst_obj._legacy_gb_snapshot = gb_params
+            if is_gb and version < 18 and gb_params is not None:
+                inst_obj._legacy_gb_snapshot = dataclasses.replace(gb_params)
             instruments.append(inst_obj)
 
     # Wavetables (v12+)

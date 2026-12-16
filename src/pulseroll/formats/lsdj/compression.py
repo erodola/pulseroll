@@ -173,9 +173,11 @@ def _decompress_one_block(block: bytes, out: bytearray) -> int:
                     )
                 if count:
                     out_extend(LSDJ_DEFAULT_INSTRUMENT * count)
-            else:
-                # 0xFF = EOF, anything else = next block jump target (1-based in .sav)
+            elif cmd == _SA_EOF or (1 <= cmd <= LSDJ_SAV_BLOCK_COUNT):
+                # 0xFF = EOF, 1..191 = next block jump target (1-based in .sav)
                 return cmd
+            else:
+                raise FormatError(f"Invalid LSDJ special-action opcode 0xE0 0x{cmd:02X}.")
         else:
             if len(out) >= LSDJ_SONG_SIZE:
                 raise FormatError(
@@ -213,6 +215,10 @@ def decompress_lsdsng_blocks(blocks: bytes) -> bytes:
         start = block_idx * LSDJ_BLOCK_SIZE
         marker = _decompress_one_block(blocks[start : start + LSDJ_BLOCK_SIZE], out)
         if marker == _SA_EOF:
+            if block_idx != n_blocks - 1:
+                raise FormatError(
+                    f"LSDJ .lsdsng contains {n_blocks - 1 - block_idx} trailing block(s) after EOF marker."
+                )
             if len(out) != LSDJ_SONG_SIZE:
                 raise FormatError(
                     f"LSDJ .lsdsng decompressed to {len(out)} bytes (expected exactly {LSDJ_SONG_SIZE})."

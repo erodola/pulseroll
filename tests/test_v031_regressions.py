@@ -289,15 +289,20 @@ def test_furnace_dpcm_unsigned_b_dynamic_speeds_and_save_validation() -> None:
     assert len(rt.samples[0].raw_pending_bytes() or b"") == 1
     assert list(rt.samples[1].data) == [0, 127, -128, 0]
 
-    # 2. Dynamic 09xx / 0Fxx speed-slot tracking (extends 1-slot [5] to 2-slot [5, 7])
-    dyn = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6,))
-    dyn.set_effect(0, 0, 0, "0905")
-    dyn.set_effect(0, 1, 0, "0F07")
-    assert [r.ticks for r in dyn.iter_playback_rows()] == [5, 5, 7, 5]
+    # 2. 09xx / 0Fxx speed-slot tracking: 1-slot (v139+) writes slot 0 only; 2-slot writes slots 0 & 1
+    dyn1 = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6,))
+    dyn1.set_effect(0, 0, 0, "0905")
+    dyn1.set_effect(0, 1, 0, "0F07")
+    assert [r.ticks for r in dyn1.iter_playback_rows()] == [5, 7, 7, 7]
+
+    dyn2 = FurnaceSong(n_rows=4, tick_hz=60.0, speeds=(6, 6))
+    dyn2.set_effect(0, 0, 0, "0905")
+    dyn2.set_effect(0, 1, 0, "0F07")
+    assert [r.ticks for r in dyn2.iter_playback_rows()] == [5, 7, 5, 7]
 
     # 3. Missing standard Furnace effect names
     for code, expected in (("81", "panning_left"), ("90", "set_sample_offset_high"), ("E6", "quick_legato"), ("EF", "global_fine_pitch")):
-        assert dyn.decode_effect(f"{code}00").name == expected
+        assert dyn1.decode_effect(f"{code}00").name == expected
 
     # 4. Auto-enable FMFeature.has_block & N163Feature.has_extra; reject macro code 0xFF
     ins = FurnaceInstrument(

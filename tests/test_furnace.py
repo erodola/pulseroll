@@ -230,12 +230,18 @@ def test_audit_regressions_furnace_roundtrip_timing_and_validation() -> None:
     s.set_effect(0, 2, 0, "0481", if_occupied="replace")
     assert s.get_cell(0, 2, 0).effects[0] == Effect("04", 0x81)
 
-    # 09xx + 0Fxx alternating speed from 1-speed song
-    s_swing = FurnaceSong(n_rows=4, speeds=(6,))
+    # 09xx + 0Fxx alternating speed on 2-slot song (and single-slot v139+ stays 1-slot)
+    s_swing = FurnaceSong(n_rows=4, speeds=(6, 6))
     s_swing.subsong.effect_columns[0] = 2
     s_swing.set_effect(0, 0, 0, "0905", column=0)
     s_swing.set_effect(0, 0, 0, "0F07", column=1)
     assert [r.ticks for r in s_swing.iter_playback_rows()] == [5, 7, 5, 7]
+
+    s_one = FurnaceSong(n_rows=4, speeds=(6,))
+    s_one.subsong.effect_columns[0] = 2
+    s_one.set_effect(0, 0, 0, "0905", column=0)
+    s_one.set_effect(0, 0, 0, "0F07", column=1)
+    assert [r.ticks for r in s_one.iter_playback_rows()] == [7, 7, 7, 7]
 
     # 16-bit speeds (>255) preserved
     s_slow = FurnaceSong(n_rows=4, speeds=(300,), compressed=False)

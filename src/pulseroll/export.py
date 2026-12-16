@@ -402,17 +402,15 @@ class _Serializer:
                 for ch, tid, tr in sub.iter_unique_tracks()
             ]
 
-        from .song import Song as _Song
+        extra_sub = song._extra_subsong_dict(idx, self)
+        if extra_sub:
+            out.update(extra_sub)
 
         if (
             self.include_timing
             and self.include_note_events
             and self.max_seconds is None
-            and song._auxiliary_song() is None
-            and (
-                type(song).iter_note_events is _Song.iter_note_events
-                or type(song)._combine_loop_outcome is _Song._combine_loop_outcome
-            )
+            and song._supports_single_pass_export()
         ):
             # Single-pass simulation capturing both LoopInfo and NoteEvents together.
             tracker = _LoopTracker(max_loops=self.max_loops)
@@ -456,35 +454,44 @@ class _Serializer:
         return {"index": index, "value": serialized}
 
     def serialize_song(self, song: Song, *, subsong: int | None) -> dict[str, Any]:
+        prev_sub = song.current_subsong
         if subsong is None:
             sub_indices = list(range(len(song.subsongs)))
+            switched = False
         else:
             sub_idx, _ = song._resolve_subsong(subsong)
             sub_indices = [sub_idx]
+            switched = sub_idx != prev_sub
+            if switched:
+                song.current_subsong = sub_idx
 
-        chips = song._song_chips(sub_indices)
-        extra_song_fields = _diff._public_fields(song, skip=_SONG_EXPORT_SKIP)
-        format_metadata = {
-            k: self.serialize_value(v, field_name=k) for k, v in extra_song_fields.items()
-        }
+        try:
+            chips = song._song_chips(sub_indices)
+            extra_song_fields = _diff._public_fields(song, skip=_SONG_EXPORT_SKIP)
+            format_metadata = {
+                k: self.serialize_value(v, field_name=k) for k, v in extra_song_fields.items()
+            }
 
-        return {
-            "schema_version": DICT_SCHEMA_VERSION,
-            "format": song.FORMAT_NAME,
-            "title": song.title,
-            "author": song.author,
-            "system": song.system,
-            "tracker": song.tracker,
-            "chips": chips,
-            "current_subsong": song.current_subsong,
-            "n_subsongs": len(song.subsongs),
-            "load_warnings": list(song.load_warnings),
-            "format_metadata": format_metadata,
-            "subsongs": [self.serialize_subsong(song, idx, song.subsongs[idx]) for idx in sub_indices],
-            "instruments": [self.serialize_item(i, inst) for i, inst in enumerate(song.instruments)],
-            "wavetables": [self.serialize_item(i, wt) for i, wt in enumerate(song.wavetables)],
-            "samples": [self.serialize_item(i, smp) for i, smp in enumerate(song.samples)],
-        }
+            return {
+                "schema_version": DICT_SCHEMA_VERSION,
+                "format": song.FORMAT_NAME,
+                "title": song.title,
+                "author": song.author,
+                "system": song.system,
+                "tracker": song.tracker,
+                "chips": chips,
+                "current_subsong": song.current_subsong,
+                "n_subsongs": len(song.subsongs),
+                "load_warnings": list(song.load_warnings),
+                "format_metadata": format_metadata,
+                "subsongs": [self.serialize_subsong(song, idx, song.subsongs[idx]) for idx in sub_indices],
+                "instruments": [self.serialize_item(i, inst) for i, inst in enumerate(song.instruments)],
+                "wavetables": [self.serialize_item(i, wt) for i, wt in enumerate(song.wavetables)],
+                "samples": [self.serialize_item(i, smp) for i, smp in enumerate(song.samples)],
+            }
+        finally:
+            if switched:
+                song.current_subsong = prev_sub
 
 
 def song_to_dict(

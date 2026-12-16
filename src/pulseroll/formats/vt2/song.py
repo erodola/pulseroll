@@ -444,6 +444,9 @@ class VT2Song(Song):
     def _auxiliary_song(self) -> Song | None:
         return self._second_chip
 
+    def _supports_single_pass_export(self) -> bool:
+        return self._second_chip is None
+
     def _instrument_slot(self, list_idx: int, inst: Any) -> int:
         return (inst.index - 1) if isinstance(inst, VT2Sample) else list_idx
 
@@ -840,7 +843,7 @@ class VT2Song(Song):
         start_order: int | None = None,
         legato_mode: LegatoMode = "merge",
         ticks_per_beat: int = 480,
-        bpm: float = 120.0,
+        bpm: float | None = None,
         velocity: int = 100,
         include_volume_cc: bool = True,
         include_program_changes: bool = True,
@@ -884,7 +887,7 @@ class VT2Song(Song):
         start_order: int | None = None,
         legato_mode: LegatoMode = "merge",
         ticks_per_beat: int = 480,
-        bpm: float = 120.0,
+        bpm: float | None = None,
         velocity: int = 100,
         include_volume_cc: bool = True,
         include_program_changes: bool = True,

@@ -162,7 +162,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - `0Oxx`: Enters groove mode using `grooves[xx]` (when `xx < len(grooves)`) at `tick_frequency` Hz.
   - `0Bxx`: Jumps to order `xx`.
   - `0Dxx`: Breaks to row `xx` of the next order.
-  - `0Cxx`: Halts playback after executing the current row's full tick duration (`arg=0`), unlike FamiTracker `Cxx`, Furnace `FFxx`, and AHX `F00` which halt immediately with `0` row ticks.
+  - `0Cxx`: Halts playback after executing the current row's full tick duration (`arg=0`), matching Furnace `FFxx` (unlike FamiTracker `Cxx` and AHX `F00` which halt immediately with `0` row ticks).
 
 ### Reality AdLib Tracker (`.rad`)
 

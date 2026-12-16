@@ -144,8 +144,8 @@ def test_v124_furnace_two_slot_state_key_no_phantom_intro() -> None:
     assert li_swing.loop_target == (0, 0)
     assert li_swing.visited_rows == 4
 
-    # 3.2: Same-row 0F03 (ch 0) + 0906 (ch 1) on row 0 -> single pass (0.3s, not 0.6s)
-    fur_same = FurnaceSong(n_rows=4, speeds=(6,))
+    # 3.2: Same-row 0F03 (ch 0) + 0906 (ch 1) on row 0 of 2-slot song -> single pass (0.3s, not 0.6s)
+    fur_same = FurnaceSong(n_rows=4, speeds=(6, 6))
     fur_same.set_cell(0, 0, 0, note="C-4", instrument=0, effects=["0F03"])
     fur_same.set_cell(0, 0, 1, effects=["0906"])
     li_same = get_loop_info(fur_same)

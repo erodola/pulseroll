@@ -155,11 +155,22 @@ def _assert_valid_note_pairing(smf: _ParsedSmf) -> tuple[int, float]:
     assert smf.format_type == 1
     assert smf.n_tracks == len(smf.tracks) >= 1
     tempo_events = [e for e in smf.tracks[0].events if e.kind == "tempo"]
-    assert len(tempo_events) == 1
-    tempo_data = tempo_events[0].data
-    assert isinstance(tempo_data, tuple)
-    us_per_beat = tempo_data[0]
-    ticks_per_sec = (smf.ticks_per_beat * 1_000_000.0) / us_per_beat
+    assert len(tempo_events) >= 1
+    tempo_segs: list[tuple[int, float]] = []
+    for te in tempo_events:
+        assert isinstance(te.data, tuple)
+        tempo_segs.append((te.tick, (smf.ticks_per_beat * 1_000_000.0) / te.data[0]))
+
+    def _tick_to_sec(target_tick: int) -> float:
+        sec = 0.0
+        for idx_t, (t_start, tps) in enumerate(tempo_segs):
+            t_next = tempo_segs[idx_t + 1][0] if idx_t + 1 < len(tempo_segs) else target_tick
+            if target_tick <= t_start:
+                break
+            seg_end = min(target_tick, t_next)
+            if seg_end > t_start:
+                sec += (seg_end - t_start) / tps
+        return sec
 
     total_notes = 0
     max_tick = 0
@@ -188,7 +199,7 @@ def _assert_valid_note_pairing(smf: _ParsedSmf) -> tuple[int, float]:
                 if ev.tick > max_tick:
                     max_tick = ev.tick
         assert not active, f"Unclosed Note-On left at end of track: {active}"
-    return total_notes, max_tick / ticks_per_sec
+    return total_notes, _tick_to_sec(max_tick)
 
 
 def _make_all_10_songs() -> list[tuple[str, Song]]:

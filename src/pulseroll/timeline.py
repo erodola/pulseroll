@@ -310,6 +310,7 @@ class _TimelineState:
         "order_transposes",
         "ordered_queue",
         "prev_loop_iter",
+        "resolve_pitch",
         "sub_idx",
         "track_entry_legato",
     )
@@ -323,6 +324,7 @@ class _TimelineState:
         echo_includes_cut_release: bool,
         legato_mode: LegatoMode,
         loops_limit: int,
+        resolve_pitch: Any,
     ) -> None:
         n_ch = sub.n_channels
         self.sub_idx: int = sub_idx
@@ -330,6 +332,7 @@ class _TimelineState:
         self.chips: tuple[str | None, ...] = chips
         self.echo_includes_cut_release: bool = echo_includes_cut_release
         self.legato_mode: LegatoMode = legato_mode
+        self.resolve_pitch: Any = resolve_pitch
         self.order_transposes: list[list[int]] | None = sub.orders._transposes
         self.active: list[_PendingNoteSlot | None] = [None] * n_ch
         self.last_inst: list[int | None] = [None] * n_ch
@@ -471,12 +474,12 @@ class _TimelineState:
         else:
             tr_semi = 0
 
-        eff_note, midi_note = _resolve_note_pitch(raw_note, tr_semi)
         eff_inst = (
             self.last_inst[ch]
             if ctrl.hold_instrument
             else (cell.instrument if cell.instrument is not None else self.last_inst[ch])
         )
+        eff_note, midi_note = self.resolve_pitch(self.sub_idx, ch, raw_note, tr_semi, eff_inst)
         eff_vol = cell.volume if cell.volume is not None else self.last_vol[ch]
         fx_src: tuple[Effect | None, ...] = cell.effects
         active_fx: tuple[Effect, ...] = (
@@ -540,6 +543,7 @@ def _iter_song_note_events(
         echo_includes_cut_release=song._echo_buffer_includes_cut_release(),
         legato_mode=legato_mode,
         loops_limit=loops_limit,
+        resolve_pitch=song._resolve_event_pitch,
     )
     hold_inst_value = type(song)._HOLD_INSTRUMENT_VALUE
     sec_eps = 1e-12 * sec_limit if sec_limit is not None else 0.0
