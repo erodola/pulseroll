@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, BinaryIO
@@ -66,6 +67,7 @@ class _InstrumentFormatSpec:
 _REGISTRY: list[_InstrumentFormatSpec] = []
 _BY_NAME: dict[str, _InstrumentFormatSpec] = {}
 _BUILTINS_LOADED: bool = False
+_BUILTINS_LOCK = threading.RLock()
 
 
 def _register_instrument_format(spec: _InstrumentFormatSpec) -> None:
@@ -79,10 +81,13 @@ def _ensure_builtins_registered() -> None:
     global _BUILTINS_LOADED
     if _BUILTINS_LOADED:
         return
-    _BUILTINS_LOADED = True
-    from .formats import register_instrument_formats
+    with _BUILTINS_LOCK:
+        if _BUILTINS_LOADED:
+            return
+        from .formats import register_instrument_formats
 
-    register_instrument_formats()
+        register_instrument_formats()
+        _BUILTINS_LOADED = True
 
 
 def _known_instrument_extensions() -> tuple[str, ...]:

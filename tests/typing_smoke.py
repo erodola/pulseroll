@@ -366,6 +366,10 @@ def check_core_types() -> None:
 def main() -> None:
     check_package()
     check_core_types()
+    fur_ver = FurnaceSong(n_rows=4, compressed=False)
+    b_info: bytes = fur_ver.to_bytes(format_version=232)
+    b_inf2: bytes = fur_ver.to_bytes(format_version=245)
+    assert b_info[32:36] == b"INFO" and b_inf2[32:36] == b"INF2"
 
 
 if __name__ == "__main__":

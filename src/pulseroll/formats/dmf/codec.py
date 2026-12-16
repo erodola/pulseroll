@@ -654,7 +654,8 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                     )
                 else:
                     # Legacy GB (< v18) stored a software volume macro instead of
-                    # hardware envelope registers; canonicalize to v18+ DMFGBParams.
+                    # hardware envelope registers; preserve vol_macro losslessly while
+                    # also populating fallback DMFGBParams for v18+ inspection.
                     vals = vol_macro.values
                     if vals:
                         env_vol = max(0, min(15, vals[0]))
@@ -669,7 +670,6 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
                         )
                     else:
                         gb_params = DMFGBParams()
-                    vol_macro = DMFMacro()
             instruments.append(
                 DMFInstrument(
                     name=iname,
@@ -944,10 +944,22 @@ def _validate_u8(val: object, name: str, *, min_value: int = 0, max_value: int =
 def _select_save_version(song: DMFSong, system_id: int) -> int:
     sys_info = get_dmf_system(system_id)
     assert sys_info is not None
+    has_pat_names = any(name for name in song.pattern_names.values())
+    has_sample_cuts = any(s.cut_start is not None or s.cut_end is not None for s in song.samples)
+    if (
+        system_id == DMF_SYSTEM_GB
+        and any(inst.vol_macro.values for inst in song.instruments)
+        and not has_pat_names
+        and not has_sample_cuts
+        and not song.samples
+        and song.subsongs[0].n_rows <= 255
+    ):
+        # Preserve legacy Game Boy software volume macros losslessly as DMF v17.
+        return 17
     version = max(CANONICAL_DMF_VERSION, sys_info.min_save_version)
-    if any(name for name in song.pattern_names.values()):
+    if has_pat_names:
         version = max(version, 25)
-    if any(s.cut_start is not None or s.cut_end is not None for s in song.samples):
+    if has_sample_cuts:
         version = max(version, 27)
     return version
 
@@ -1069,8 +1081,13 @@ def serialize_dmf(song: DMFSong) -> bytes:
     w.write_u8(1 if custom_hz_enabled else 0)
     hz_ascii = f"{custom_hz}".encode("ascii")[:3].ljust(3, b"\x00")
     w.write_bytes(hz_ascii)
-    w.write_u32le(n_rows)
+    if version >= 24:
+        w.write_u32le(n_rows)
+    else:
+        w.write_u8(n_rows)
     w.write_u8(orders_len)
+    if version < 20:
+        w.write_u8(_validate_u8(song.arp_len, "arp_len"))
 
     # Order matrix (column-major)
     for ch in range(n_channels):
@@ -1137,7 +1154,7 @@ def serialize_dmf(song: DMFSong) -> bytes:
                     w.write_u8(_validate_u8(op.d2r, f"{prefix}.d2r"))
                     w.write_u8(_validate_u8(op.ssg_eg, f"{prefix}.ssg_eg"))
         else:
-            if not is_gb:
+            if not is_gb or version < 18:
                 _write_dmf_macro(w, inst.vol_macro, name=f"instruments[{inst_idx}].vol_macro")
             _write_dmf_macro(w, inst.arp_macro, name=f"instruments[{inst_idx}].arp_macro", has_arp_mode=True)
             _write_dmf_macro(w, inst.duty_macro, name=f"instruments[{inst_idx}].duty_macro")
@@ -1172,7 +1189,7 @@ def serialize_dmf(song: DMFSong) -> bytes:
                 w.write_u8(1 if c64.bp else 0)
                 w.write_u8(1 if c64.lp else 0)
                 w.write_u8(1 if c64.ch3_off else 0)
-            if is_gb:
+            if is_gb and version >= 18:
                 gb = inst.gb
                 if not isinstance(gb, DMFGBParams):
                     raise FormatError(
@@ -1275,7 +1292,11 @@ def serialize_dmf(song: DMFSong) -> bytes:
                     raise FormatError(
                         f"Invalid DMF note {cell.note!r} at ({ord_idx}, {row_idx}, {ch}): {exc}"
                     ) from exc
+                if version < 18 and is_gb and ch == 3 and n_val not in (0, 100, 101, 102):
+                    oct_val += 2
                 vol_val = -1 if cell.volume is None else _validate_u8(cell.volume, "volume")
+                if version < 18 and is_gb and ch == 2 and vol_val > 0:
+                    vol_val = min(3, max(1, round(vol_val / 5)))
                 ins_val = -1 if cell.instrument is None else _validate_u8(cell.instrument, "instrument")
                 fx_vals: list[int] = [-1] * (2 * fx_cols)
                 if not isinstance(cell.effects, (tuple, list)):

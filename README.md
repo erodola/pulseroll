@@ -191,6 +191,12 @@ python3 .github/scripts/check_dist.py dist --typecheck
 uv run --python 3.12 --with-requirements docs/requirements.txt sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
+To run the optional external ground-truth oracle test tier (`Furnace CLI`, `hvl2wav`, and `mido` SMF validation; tests auto-skip when tools are absent):
+
+```bash
+FURNACE=/path/to/furnace HVL2WAV=/path/to/hvl2wav uv run --with pytest --with mido python -m pytest -m oracle -v tests
+```
+
 ## License
 
 MIT License. See [LICENSE](https://github.com/erodola/pulseroll/blob/main/LICENSE).

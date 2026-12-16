@@ -122,14 +122,15 @@ def extract_btm_timing_events(
         elif code == "0D":
             events.append(TimingEvent(EventKind.BREAK_ROW, arg=p))
         elif code == "0F":
-            if 1 <= p <= 0x1F:
-                state["speed"] = p
+            if 0 <= p <= 0x1F:
+                eff_speed = 1 if p == 0 else p
+                state["speed"] = eff_speed
                 state["in_groove"] = 0
-                events.append(TimingEvent(EventKind.SET_SPEED, arg=p))
+                events.append(TimingEvent(EventKind.SET_SPEED, arg=eff_speed))
                 events.append(
                     TimingEvent(
                         EventKind.SET_TICK_HZ,
-                        float_arg=_btm_tempo_tick_hz(state["tempo"], p, tick_frequency),
+                        float_arg=_btm_tempo_tick_hz(state["tempo"], eff_speed, tick_frequency),
                     )
                 )
             elif p >= 0x20:

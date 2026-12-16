@@ -211,12 +211,14 @@ def test_audit_regressions_ftm_dpcm_effects_pal_grooves_and_security() -> None:
     assert FTM_EFFECT_ID_TO_CODE[18] == "V"
     assert FTM_EFFECT_ID_TO_CODE[22] == "A"
     assert FTM_EFFECT_ID_TO_CODE[23] == "S"
-    assert FTM_EFFECT_ID_TO_CODE[37] == "O"
+    assert FTM_EFFECT_ID_TO_CODE[33] == "L"
+    assert FTM_EFFECT_ID_TO_CODE[34] == "O"
+    assert FTM_EFFECT_ID_TO_CODE[35] == "T"
     assert effect_code_to_id("H", channel_id=0) == 8
     assert effect_code_to_id("H", channel_id=19) == 26   # FDS mod depth
     assert effect_code_to_id("H", channel_id=26) == 30   # S5B env type
-    assert effect_code_to_id("H", channel_id=20) == 34   # VRC7 port
-    assert effect_code_to_id("Z", channel_id=11) == 39   # N163 wave buffer
+    assert effect_code_to_id("H", channel_id=20) == 40   # VRC7 port
+    assert effect_code_to_id("Z", channel_id=11) == 36   # N163 wave buffer
 
     # 3. Canonical channel_ids & channel_names for expansion chips
     s_fds = FTMSong(expansion=EXP_FDS)

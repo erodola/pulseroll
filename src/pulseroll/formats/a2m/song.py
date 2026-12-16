@@ -682,6 +682,7 @@ class A2MSong(Song):
         loop_start: list[int] = [0] * n_ch
         loop_rem: list[dict[int, int]] = [{} for _ in range(n_ch)]
         has_active_loop = False
+        last_cycle_cause: Literal["order_wrap", "backward_jump"] = "backward_jump"
         cached_order = -1
         cached_order_tids: list[int] = []
         cached_order_tracks: list[Track | None] = []
@@ -755,7 +756,7 @@ class A2MSong(Song):
                 total_ticks=total_ticks,
                 visit_idx=visit_idx,
                 loop_target=(order, row),
-                reason="backward_jump",
+                reason=last_cycle_cause,
                 order_for_visited=order,
             ):
                 break
@@ -871,30 +872,39 @@ class A2MSong(Song):
                 if loop_rem[loop_back_ch].get(row, 0) > 0:
                     loop_rem[loop_back_ch][row] -= 1
                 row = target_row
+                last_cycle_cause = "backward_jump"
             elif pos_jump is not None:
                 loop_start = [0] * n_ch
                 loop_rem = [{} for _ in range(n_ch)]
                 has_active_loop = False
                 nxt_row = pat_break if pat_break is not None else 0
-                nxt_opt, _ = _resolve_order_jump_chain(order_jumps, n_orders, pos_jump, max_orders=A2M_MAX_ORDERS)
+                jump_idx = 0 if (n_orders <= pos_jump < A2M_MAX_ORDERS) else pos_jump
+                nxt_opt, _ = _resolve_order_jump_chain(order_jumps, n_orders, jump_idx, max_orders=A2M_MAX_ORDERS)
                 if nxt_opt is None:
                     trk.finish_non_loop("order_end", elapsed=time_sec, total_ticks=total_ticks, visit_idx=visit_idx)
                     break
                 order = nxt_opt
                 row = nxt_row
+                last_cycle_cause = "backward_jump"
             elif pat_break is not None or row + 1 >= patt_len:
                 loop_start = [0] * n_ch
                 loop_rem = [{} for _ in range(n_ch)]
                 has_active_loop = False
                 nxt_row = pat_break if pat_break is not None else 0
-                nxt_opt, _used_jump = _resolve_order_jump_chain(
-                    order_jumps, n_orders, order + 1, max_orders=A2M_MAX_ORDERS
+                wrapped_end = order + 1 >= n_orders
+                next_idx = 0 if wrapped_end else (order + 1)
+                nxt_opt, used_jump = _resolve_order_jump_chain(
+                    order_jumps, n_orders, next_idx, max_orders=A2M_MAX_ORDERS
                 )
                 if nxt_opt is None:
                     trk.finish_non_loop("order_end", elapsed=time_sec, total_ticks=total_ticks, visit_idx=visit_idx)
                     break
                 order = nxt_opt
                 row = nxt_row
+                if wrapped_end:
+                    last_cycle_cause = "order_wrap"
+                elif used_jump:
+                    last_cycle_cause = "backward_jump"
             else:
                 row += 1
 

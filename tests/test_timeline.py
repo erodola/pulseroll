@@ -746,9 +746,9 @@ def test_v122_timeline_and_vt2_turbosound_regressions() -> None:
     assert ch2_evs[-1].end_seconds == pytest.approx(0.40)
 
     # Longer Chip 2 dominates get_duration() & get_loop_info() and syncs Chip 1 in iter_note_events()
-    vt_short = VT2Song(n_rows=4, speed=3)  # 0.24s
+    vt_short = VT2Song(n_rows=4, speed=3, int_freq=50_000)  # 0.24s
     vt_short.set_cell(0, 0, 0, note="C-4", instrument=0)
-    vt_long = VT2Song(n_rows=16, speed=6)  # 1.92s
+    vt_long = VT2Song(n_rows=16, speed=6, int_freq=50_000)  # 1.92s
     vt_long.set_cell(0, 0, 0, note="A-4", instrument=0)
     vt_short.second_chip = vt_long
     assert vt_short.get_duration() == pytest.approx(1.92)
@@ -759,7 +759,7 @@ def test_v122_timeline_and_vt2_turbosound_regressions() -> None:
     assert max(e.end_seconds for e in ts_all if e.channel == 3) == pytest.approx(1.92)
 
     # Empty Chip 1 + non-empty Chip 2
-    vt_empty1 = VT2Song(n_rows=4, speed=3)
+    vt_empty1 = VT2Song(n_rows=4, speed=3, int_freq=50_000)
     vt_empty1.subsong.orders._rows.clear()
     vt_empty1.second_chip = vt_long
     assert vt_empty1.get_duration() == pytest.approx(1.92)

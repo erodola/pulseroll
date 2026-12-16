@@ -91,8 +91,8 @@ def test_v123_vt2_turbosound_max_seconds_zero_end_reason_horizon_and_merge_order
     assert any(e.end_reason == "max_seconds" for e in evs_capped)
 
     # 2.3: Multi-loop horizon agreement between get_loop_info() and iter_note_events(max_loops=k)
-    # Chip 1: 3 orders (4 rows * speed 12 = 48t = 0.96s/order), restart=1 -> intro=0.96, loop=1.92
-    ch1 = VT2Song(n_rows=4, speed=12)
+    # Chip 1: 3 orders (4 rows * speed 12 = 48t = 0.96s/order at 50 Hz), restart=1 -> intro=0.96, loop=1.92
+    ch1 = VT2Song(n_rows=4, speed=12, int_freq=50_000)
     ch1.orders.append_order([1, 1, 1])
     ch1.orders.append_order([2, 2, 2])
     ch1.subsong.restart_order = 1
@@ -100,7 +100,7 @@ def test_v123_vt2_turbosound_max_seconds_zero_end_reason_horizon_and_merge_order
         ch1.set_note(o, 0, 0, "C-4")
 
     # Chip 2: 4 orders (0.96s/order), restart=3 -> intro=2.88, loop=0.96
-    ch2 = VT2Song(n_rows=4, speed=12)
+    ch2 = VT2Song(n_rows=4, speed=12, int_freq=50_000)
     for o in (1, 2, 3):
         ch2.orders.append_order([o, o, o])
     ch2.subsong.restart_order = 3
@@ -467,11 +467,11 @@ def test_v123_previously_untested_v122_branches() -> None:
     assert gt.get_duration() == 0.0
 
     # 2 & 3. vt2/song.py: get_duration & get_loop_info with start_order >= chip2.n_orders or empty chip2
-    v1 = VT2Song(n_rows=4, speed=6)  # 0.48s per order
+    v1 = VT2Song(n_rows=4, speed=6, int_freq=50_000)  # 0.48s per order
     v1.orders.append_order([1, 1, 1])
     v1.orders.append_order([2, 2, 2])
     v1.set_note(2, 0, 0, "C-4")
-    v2 = VT2Song(n_rows=4, speed=12)  # 1 order only
+    v2 = VT2Song(n_rows=4, speed=12, int_freq=50_000)  # 1 order only
     v2.set_note(0, 0, 0, "E-4")
     v1.second_chip = v2
     assert v1.get_duration(start_order=2) == pytest.approx(0.48 * 3)

@@ -313,6 +313,41 @@ class DMFSong(Song):
         spd1 = max(1, self._tick_time_1 * scale)
         spd2 = max(1, self._tick_time_2 * scale)
 
+        slot_parity = spd1 != spd2
+        if not slot_parity:
+            all_vals: set[int] = {spd1}
+            unpaired_or_mismatch = False
+            n_ch = sub.n_channels
+            tracks_banks = sub.tracks
+            for o in range(sub.n_orders):
+                row_speed_fx: dict[int, list[tuple[str, int]]] = {}
+                for ch in range(n_ch):
+                    tid = sub.orders[o, ch]
+                    tr = tracks_banks[ch].get(tid)
+                    if tr is None:
+                        continue
+                    for r, cell in tr.iter_nonempty():
+                        if not cell.effects:
+                            continue
+                        for fx in cell.effects:
+                            if fx is None or fx.param is None or fx.param < 1:
+                                continue
+                            if fx.code in ("09", "0F"):
+                                scaled = min(65535, fx.param * scale)
+                                all_vals.add(scaled)
+                                row_speed_fx.setdefault(r, []).append((fx.code, scaled))
+                for items in row_speed_fx.values():
+                    v09: int | None = None
+                    v0f: int | None = None
+                    for code, val in items:
+                        if code == "09":
+                            v09 = val
+                        else:
+                            v0f = val
+                    if v09 is None or v0f is None or v09 != v0f:
+                        unpaired_or_mismatch = True
+            slot_parity = len(all_vals) > 1 and unpaired_or_mismatch
+
         def _rows_for(order_idx: int) -> int:
             del order_idx
             return n_rows
@@ -335,6 +370,7 @@ class DMFSong(Song):
             start_order=sub.start_order,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
+            slot_parity_sensitive=slot_parity,
         )
 
     def export_instrument(self, index: int) -> DMFInstrument:

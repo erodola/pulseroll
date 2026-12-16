@@ -436,14 +436,14 @@ def test_a2m_v091_codec_compression_serializer_and_timing_fixes() -> None:
         (0, 2), (0, 3),
     ]
 
-    # 128-order song wraparound stops cleanly instead of replaying order 0 at D04
+    # 128-order song wraparound wraps to order 0 at D04 (rows 4..7 = 4 rows), then hits visited (1, 0)
     s128 = A2MSong(n_channels=1, n_rows=8, tempo=50, speed=4)
     for o in range(1, 128):
         s128.append_order_pattern(1 if o < 127 else 2)
     s128.set_effect(0, 0, 0, "D00")
     s128.set_effect(1, 0, 0, "D00")
     s128.set_effect(127, 0, 0, "D04")
-    assert len(list(s128.iter_playback_rows())) == 128
+    assert len(list(s128.iter_playback_rows())) == 132
 
     # speed_update resets tempo/speed when looping back to (first_order, row=0)
     s_su = A2MSong(n_channels=1, n_rows=4, tempo=50, speed=6, common_flag=0x01)

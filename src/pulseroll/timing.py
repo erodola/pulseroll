@@ -56,6 +56,9 @@ class LoopRules:
     jump_out_of_range_restarts: bool = True
     halt_stops_immediately: bool = True
     stop_at_order_end: bool = False
+    ignore_out_of_range_jump: bool = False
+    ignore_out_of_range_break: bool = False
+    sequential_flow_override: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +96,7 @@ class TimingSetup:
     row_duration: Callable[[int, int, int, float, tuple[int, int]], float] | None = None
     state_key: Callable[[], object] | None = None
     order_resolver: Callable[[int], tuple[int | None, bool]] | None = None
+    slot_parity_sensitive: bool = False
 
 
 class PlayedRow(NamedTuple):
@@ -524,13 +528,16 @@ def _simulate_with_outcome(
     track_loop_starts = steady_state_loops or not rules.reset_loops_on_order_change
 
     # Cached derived timing values (recomputed only when speed/tempo/tick_hz change).
+    slot_parity_sensitive = setup.slot_parity_sensitive
     cached_tick_sec = tick_fn(tick_hz, virtual_tempo)
     eff_tick_hz = tick_hz * (virtual_tempo[0] / virtual_tempo[1])
     rounded_hz = round(tick_hz, 9)
     n_speeds = len(active_speeds)
+    speeds_constant = n_speeds == 1 or min(active_speeds) == max(active_speeds)
+    canon_speeds = (active_speeds[0],) if (not slot_parity_sensitive and speeds_constant) else active_speeds
     cached_timing_sig: tuple[tuple[int, ...], int, float, tuple[int, int], object] | None = (
-        (active_speeds, 0, rounded_hz, virtual_tempo, None)
-        if (steady_state_loops and state_key_fn is None and n_speeds == 1)
+        (canon_speeds, 0, rounded_hz, virtual_tempo, None)
+        if (steady_state_loops and state_key_fn is None and len(canon_speeds) == 1)
         else None
     )
 
@@ -582,9 +589,13 @@ def _simulate_with_outcome(
                 eff_tick_hz = tick_hz * (virtual_tempo[0] / virtual_tempo[1])
                 rounded_hz = round(tick_hz, 9)
                 n_speeds = len(active_speeds)
+                speeds_constant = n_speeds == 1 or min(active_speeds) == max(active_speeds)
+                canon_speeds = (
+                    (active_speeds[0],) if (not slot_parity_sensitive and speeds_constant) else active_speeds
+                )
                 cached_timing_sig = (
-                    (active_speeds, 0, rounded_hz, virtual_tempo, None)
-                    if (steady_state_loops and state_key_fn is None and n_speeds == 1)
+                    (canon_speeds, 0, rounded_hz, virtual_tempo, None)
+                    if (steady_state_loops and state_key_fn is None and len(canon_speeds) == 1)
                     else None
                 )
 
@@ -593,9 +604,10 @@ def _simulate_with_outcome(
                 timing_sig: tuple[tuple[int, ...], int, float, tuple[int, int], object] | None = cached_timing_sig
             else:
                 extra_state = state_key_fn() if state_key_fn is not None else None
+                canon_phase = 0 if len(canon_speeds) == 1 else (groove_step % n_speeds)
                 timing_sig = (
-                    active_speeds,
-                    groove_step % n_speeds,
+                    canon_speeds,
+                    canon_phase,
                     rounded_hz,
                     virtual_tempo,
                     extra_state,
@@ -627,13 +639,34 @@ def _simulate_with_outcome(
             for ev in events:
                 kind = ev.kind
                 if kind is EventKind.JUMP_ORDER:
+                    if rules.ignore_out_of_range_jump and not (0 <= ev.arg < n_orders):
+                        continue
                     jump_target = ev.arg
+                    if rules.sequential_flow_override:
+                        break_target = None
+                        halt = False
+                        halt_before_ticks = False
                 elif kind is EventKind.BREAK_ROW:
-                    break_target = max(0, ev.arg)
+                    target_r = max(0, ev.arg)
+                    if rules.ignore_out_of_range_break:
+                        next_ord = order_idx + 1
+                        if next_ord >= n_orders:
+                            if rules.stop_at_order_end:
+                                continue
+                            next_ord = restart_order
+                        if ev.arg < 0 or target_r >= n_rows_for_order(next_ord):
+                            continue
+                    break_target = target_r
+                    if rules.sequential_flow_override:
+                        jump_target = None
+                        halt = False
+                        halt_before_ticks = False
                 elif kind is EventKind.HALT:
                     halt = True
-                    if ev.arg:
-                        halt_before_ticks = True
+                    halt_before_ticks = bool(ev.arg)
+                    if rules.sequential_flow_override:
+                        jump_target = None
+                        break_target = None
                 elif kind is EventKind.ROW_DELAY:
                     if ev.arg > 0:
                         row_delay = max(row_delay, ev.arg)

@@ -343,9 +343,12 @@ class BambooTrackerSong(Song):
             restart_order=sub.restart_order,
             loop_rules=LoopRules(
                 reset_loops_on_order_change=True,
-                jump_out_of_range_restarts=True,
+                jump_out_of_range_restarts=False,
                 halt_stops_immediately=True,
                 stop_at_order_end=False,
+                ignore_out_of_range_jump=True,
+                ignore_out_of_range_break=True,
+                sequential_flow_override=True,
             ),
             state_key=lambda: (state["tempo"], state["speed"], state["in_groove"]),
         )
