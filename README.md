@@ -7,9 +7,9 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/pulseroll)](https://pypi.org/project/pulseroll/)
 [![License](https://img.shields.io/pypi/l/pulseroll)](https://pypi.org/project/pulseroll/)
 [![Last Commit](https://img.shields.io/github/last-commit/erodola/pulseroll)](https://github.com/erodola/pulseroll/commits/main)
-[![Formats](https://img.shields.io/badge/formats-11-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
+[![Formats](https://img.shields.io/badge/formats-13-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
 
-**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **11 classic and modern chiptune formats**.
+**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **13 classic and modern chiptune formats**.
 
 Built in the same direct, format-faithful spirit as [nodmod](https://github.com/erodola/nodmod) (its sister library for sample-based tracker formats), `pulseroll` models chip-tracker structures natively without forcing leaky abstractions:
 
@@ -25,11 +25,11 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 
 **Documentation:** <https://erodola.github.io/pulseroll/> · **Changelog:** <https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md>
 
-## 11-Format Capability Matrix
+## 13-Format Capability Matrix
 
 | Format | Class | Extensions | Versions | Target Hardware / Chips | Channels & FX Cols | Assets & Synthesis | Subsongs / Grooves / Transposes | Compression & Preservation |
 |---|---|---|---|---|---|---|---|---|
-| **Furnace** | `FurnaceSong` | `.fur` | `<240` (`INFO`) & `>=240` (`INF2`, writes v245/v248) | 50+ chips (dynamic multi-chip) | Dynamic, 1–8 FX | Typed `FM`/`MA`/`O1`–`O4`/`64`/`GB`/`SM`/`LD`/`SN`/`N1`/`FD`/`WS`/`NE` + `RawFeatureBlock`, lazy `SMP2`/`WAVE` | Subsongs, grooves, virtual tempo | Zlib or raw; lossless `RawBlock` pass-through |
+| **Furnace** | `FurnaceSong` | `.fur` | `<240` (`INFO`) & `>=240` (`INF2`, writes v232/v245/v248) | 50+ chips (dynamic multi-chip) | Dynamic, 1–8 FX | Typed `FM`/`MA`/`O1`–`O4`/`64`/`GB`/`SM`/`LD`/`SN`/`N1`/`FD`/`WS`/`NE` + `RawFeatureBlock`, lazy `SMP2`/`WAVE` | Subsongs, grooves, virtual tempo | Zlib or raw; lossless `RawBlock` pass-through |
 | **FamiTracker / 0CC / Dn-FamiTracker** | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | `0x0100`–`0x0600` (`PARAMS` v1–v9, `PATTERNS` v1–v6) | NES 2A03 + VRC6, VRC7, FDS, MMC5, N163, S5B | 5–28 ch, 1–4 FX | `FTMInstrument`, `FTMSequence`, lazy 1-bit `FTMDPCMSample` | Subsongs, 0CC/Dn grooves | Binary blocks; lossless unknown block pass-through |
 | **AHX** | `AHXSong` | `.ahx` | `THX\x00` & `THX\x01` | Amiga 4-voice chip synth | 4 ch, 1 FX | `AHXInstrument` + `PListEntry` scripts, shared `track_pool` | Subsongs (`start_order`), per-entry transposes | Compact binary; exact track-0 immutability |
 | **HivelyTracker** | `HVLSong` | `.hvl` | `HVL\x00` & `HVL\x01` | Amiga 4–16 ch stereo chip synth | 4–16 ch, 2 FX | `AHXInstrument` + `PListEntry`, stereo mixgain, shared `track_pool` | Subsongs (`start_order`), per-entry transposes | Compact binary; exact track-0 immutability |
@@ -40,6 +40,8 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 | **Reality AdLib Tracker** | `RADSong` | `.rad` | v1.0 (`0x10`) & v2.1 (`0x21`, writes v2.1) | DOS OPL2 / OPL3 (YM3812 / YMF262) | 9 ch, 1 FX | `RADInstrument` (`RADOPLOperator`, MIDI, instrument/global `RADRiff`) | Order-list `order_jumps`, custom BPM & 18.2 Hz slow timer | Sparse binary + RLE descriptions; exact retrigger flags |
 | **AdLib Tracker II** | `A2MSong` | `.a2m` | v1–v14 (writes v14) | DOS OPL2 / OPL3 (2-op, 4-op, 5-voice perc.) | 1–20 ch, 2 FX | `A2MInstrument` (`A2MFMOPLData`, `A2MFMRegTable`), shared arp/vib tables | Order-list `order_jumps`, `flag_4op`, fixed-note flags | Pure-Python Sixpack/LZW/LZSS/aPLib/LZH + CRC32 |
 | **Little Sound DJ** | `LSDJSong` | `.lsdsng`, `.sav` | v0–v22+ (LSDJ 3.x–9.x) | Game Boy DMG (PU1, PU2, WAV, NOI) | 4 ch, 1 FX | `LSDJInstrument` (Pulse/Wave/Kit/Noise), `LSDJSynth`, lazy 4-bit `LSDJWave`, 16-step `LSDJTable` | `.sav` multi-project banks (up to 32 + working RAM), 32 grooves, `LSDJChain` transposes | RLE / special-action 512-byte blocks; 191-block SRAM bank diagnostics |
+| **hUGETracker** | `UGESong` | `.uge` | v0–v6 (writes v6) | Game Boy DMG / GB Studio (Duty1, Duty2, Wave, Noise) | 4 ch, 1 FX | `UGEInstrument` (3×15 Duty/Wave/Noise + v6 `UGESubpatternRow` tables), 16×32-nibble `UGEWave`, 16 routines | VBlank 59.73 Hz or programmable timer divider | Little-endian binary; byte-exact v6 round-trips |
+| **Arkos Tracker 2/3** | `ArkosSong` | `.aks` | AT2 `1.x` & AT3 `3.0` (writes AT3 `3.0`) | Multi-PSG AY-3-8912 / YM2149F (Amstrad CPC, Atari ST, ZX Spectrum, MSX) | 3×N ch (multi-PSG), 1–4 FX | `ArkosInstrument` (PSG cells + digi PCM), `ArkosArpeggio`, `ArkosPitchTable`, `ArkosSpecialTrack` | Multi-subsong, variable position heights, per-channel transposes, speed/event tracks | Plain UTF-8 XML or deterministic ZIP-wrapped `.aks`; XXE/DTD-safe |
 
 See the full [Supported Formats](https://erodola.github.io/pulseroll/formats.html) and [Timing Model](https://erodola.github.io/pulseroll/timing.html) guides for format-level details.
 
@@ -66,7 +68,7 @@ from pulseroll import detect_format, load_song, probe_file
 fmt = detect_format("track.fur")
 info = probe_file("track.fur")
 
-# Auto-detect and load any of the 14 supported extensions
+# Auto-detect and load any of the 16 supported extensions
 song = load_song("track.fur")
 view = song.view()
 print(view.format, view.title, view.n_channels, song.get_duration())
@@ -86,8 +88,8 @@ song = load_song("track.fur")
 original = song.copy()
 
 # Uniform (order_idx, row, channel) coordinates everywhere.
-# Note: effect widths are format-native — 4 chars ("CCxx") for fur/dmf/vt2/btm,
-# 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m/lsdj.
+# Note: effect widths are format-native — 4 chars ("CCxx") for fur/dmf/vt2/btm/aks,
+# 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m/lsdj/uge.
 song.set_note(0, 0, 0, "C-4", instrument=0)
 song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
 song.transpose(+2, channels=[0], orders=[0])
@@ -192,10 +194,10 @@ python3 .github/scripts/check_dist.py dist --typecheck
 uv run --python 3.12 --with-requirements docs/requirements.txt sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
-To run the optional external ground-truth oracle test tier (`Furnace CLI`, `hvl2wav`, and `mido` SMF validation; tests auto-skip when tools are absent):
+To run the optional external ground-truth oracle test tier (`Furnace CLI`, `hvl2wav`, `liblsdj`, and `mido` SMF validation; tests auto-skip when tools are absent):
 
 ```bash
-FURNACE=/path/to/furnace HVL2WAV=/path/to/hvl2wav uv run --with pytest --with mido python -m pytest -m oracle -v tests
+FURNACE=/path/to/furnace HVL2WAV=/path/to/hvl2wav LIBLSDJ=/path/to/liblsdj.dylib uv run --with pytest --with mido python -m pytest -m oracle -v tests
 ```
 
 ## License

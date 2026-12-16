@@ -20,6 +20,17 @@ from pulseroll import (
     A2MVibratoTable,
     AHXInstrument,
     AHXSong,
+    ArkosArpeggio,
+    ArkosInstrument,
+    ArkosInstrumentCell,
+    ArkosPSGConfig,
+    ArkosPattern,
+    ArkosPitchTable,
+    ArkosPosition,
+    ArkosSampleData,
+    ArkosSong,
+    ArkosSpecialTrack,
+    ArkosSubsong,
     BTMADPCMSample,
     BTMBookmark,
     BTMDrumkitEntry,
@@ -114,10 +125,16 @@ from pulseroll import (
     TimingSetup,
     Track,
     TruncatedDataError,
+    UGEInstrument,
+    UGESong,
+    UGESubpatternRow,
+    UGEWave,
     UnreachableOrderSpan,
     UnsupportedFormatError,
     VT2Ornament,
     VT2Sample,
+    arkos_effect,
+    decode_arkos_effect,
     VT2SampleLine,
     VT2Song,
     Wavetable,
@@ -396,6 +413,34 @@ def main() -> None:
     b_info: bytes = fur_ver.to_bytes(format_version=232)
     b_inf2: bytes = fur_ver.to_bytes(format_version=245)
     assert b_info[32:36] == b"INFO" and b_inf2[32:36] == b"INF2"
+
+    uge = UGESong(title="TYPECHK")
+    uge.set_cell(0, 0, 0, note="C-4", instrument=0)
+    uge_bytes: bytes = uge.to_bytes()
+    assert len(uge_bytes) > 1024
+    assert isinstance(uge.duty_instruments[0], UGEInstrument)
+    assert isinstance(uge.duty_instruments[0].subpattern[0], UGESubpatternRow)
+    assert isinstance(uge.wavetables[0], UGEWave)
+
+    aks = ArkosSong(title="TYPECHK", psgs=[ArkosPSGConfig.atari_st()])
+    aks.instruments.append(
+        ArkosInstrument(name="Lead", cells=[ArkosInstrumentCell(volume=15, link="softwareOnly")])
+    )
+    aks.arpeggios.append(ArkosArpeggio(name="Maj", values=[0, 4, 7]))
+    aks.pitch_tables.append(ArkosPitchTable(name="Vib", values=[0, 1, -1]))
+    aks.speed_tracks[0] = ArkosSpecialTrack(index=0, cells={0: 6})
+    fx = arkos_effect("pitchGlide", 0x240)
+    ename, lval = decode_arkos_effect(fx)
+    assert ename == "pitchGlide" and lval == 0x240
+    aks.set_cell(0, 0, 0, note="C-4", instrument=1, effects=[fx])
+    aks_xml: bytes = aks.to_bytes()
+    aks_zip: bytes = aks.to_bytes(compressed=True)
+    assert b"<formatVersion>3.0</formatVersion>" in aks_xml and aks_zip.startswith(b"PK\x03\x04")
+    assert isinstance(aks.subsongs[0], ArkosSubsong)
+    assert isinstance(aks.positions[0], ArkosPosition)
+    assert isinstance(aks.patterns[0], ArkosPattern)
+    _smp = ArkosSampleData(pcm_u8=b"\x80\x80")
+    assert _smp.to_sample_buffer().depth == 8
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ reference tools when installed:
   and duration parity (including ``-loops 0`` and ``-loops 1``).
 * **mido** (optional Python library via ``pytest.importorskip("mido")``):
   independent SMF Type 1 structural, stuck-note, range, and duration validation
-  across all 11 supported tracker formats.
+  across all 13 supported tracker formats.
 * **liblsdj** (optional C shared library via ``LIBLSDJ`` env var or system loader):
   independent binary parity verification for ``.lsdsng`` and ``.sav`` fixtures.
 
@@ -35,6 +35,9 @@ import pytest
 from pulseroll import (
     A2MSong,
     AHXSong,
+    ArkosInstrument,
+    ArkosInstrumentCell,
+    ArkosSong,
     BambooTrackerSong,
     DMFSong,
     Effect,
@@ -49,6 +52,7 @@ from pulseroll import (
     LSDJSong,
     RADSong,
     Song,
+    UGESong,
     VT2Song,
     get_loop_info,
     load_song,
@@ -82,6 +86,9 @@ _ORACLE_MIDI_FIXTURES: tuple[str, ...] = (
     "a2m_v3_lzss_legacy.a2m",
     "lsdj_v22_demo.lsdsng",
     "lsdj_bank_multi.sav",
+    "uge_v6_demo.uge",
+    "aks_at3_dual_psg.aks",
+    "aks_at2_legacy.aks",
 )
 
 
@@ -228,6 +235,17 @@ def _build_oracle_midi_songs() -> list[tuple[str, Song]]:
     lsdj.set_chain_step(0, 0, 0)
     lsdj.set_cell(0, 0, 0, note="C-4", instrument=0)
     songs.append(("lsdj", lsdj))
+
+    uge = UGESong(title="ORACLE")
+    uge.set_cell(0, 0, 0, note="C-4", instrument=0)
+    songs.append(("uge", uge))
+
+    arkos = ArkosSong(title="ORACLE")
+    arkos.instruments.append(
+        ArkosInstrument(name="Lead", cells=[ArkosInstrumentCell(volume=15, link="softwareOnly")])
+    )
+    arkos.set_cell(0, 0, 0, note="C-4", instrument=1)
+    songs.append(("arkos", arkos))
 
     for fixture_name in _ORACLE_MIDI_FIXTURES:
         songs.append((fixture_name, load_song(FIXTURES_DIR / fixture_name)))
@@ -444,18 +462,17 @@ def test_oracle_liblsdj_binary_parity() -> None:
     lib = ctypes.CDLL(lib_path)
 
     # Verify liblsdj opens both pulseroll's .lsdsng and .sav fixtures and agrees on tempo/version/projects.
-    c_err = ctypes.c_int(0)
     proj_ptr = ctypes.c_void_p()
     lib.lsdj_project_read_lsdsng_from_file.argtypes = [
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
     ]
     lib.lsdj_project_read_lsdsng_from_file.restype = ctypes.c_int
     lib.lsdj_project_get_song.argtypes = [ctypes.c_void_p]
     lib.lsdj_project_get_song.restype = ctypes.c_void_p
     lib.lsdj_song_get_tempo.argtypes = [ctypes.c_void_p]
-    lib.lsdj_song_get_tempo.restype = ctypes.c_uint8
+    lib.lsdj_song_get_tempo.restype = ctypes.c_uint16
     lib.lsdj_song_get_format_version.argtypes = [ctypes.c_void_p]
     lib.lsdj_song_get_format_version.restype = ctypes.c_uint8
     lib.lsdj_project_free.argtypes = [ctypes.c_void_p]
@@ -464,9 +481,9 @@ def test_oracle_liblsdj_binary_parity() -> None:
     song = load_song(lsdsng_path)
     assert isinstance(song, LSDJSong)
     rc = lib.lsdj_project_read_lsdsng_from_file(
-        str(lsdsng_path).encode("utf-8"), ctypes.byref(proj_ptr), ctypes.byref(c_err)
+        str(lsdsng_path).encode("utf-8"), ctypes.byref(proj_ptr), None
     )
-    assert rc == 0 and proj_ptr.value is not None, f"liblsdj failed to parse {lsdsng_path} (err={c_err.value})"
+    assert rc == 0 and proj_ptr.value is not None, f"liblsdj failed to parse {lsdsng_path} (rc={rc})"
     try:
         c_song = lib.lsdj_project_get_song(proj_ptr)
         assert lib.lsdj_song_get_tempo(c_song) == song.tempo
@@ -479,7 +496,7 @@ def test_oracle_liblsdj_binary_parity() -> None:
     lib.lsdj_sav_read_from_file.argtypes = [
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
     ]
     lib.lsdj_sav_read_from_file.restype = ctypes.c_int
     lib.lsdj_sav_get_active_project_index.argtypes = [ctypes.c_void_p]
@@ -490,9 +507,9 @@ def test_oracle_liblsdj_binary_parity() -> None:
     bank = load_song(sav_path)
     assert isinstance(bank, LSDJSong)
     rc_sav = lib.lsdj_sav_read_from_file(
-        str(sav_path).encode("utf-8"), ctypes.byref(sav_ptr), ctypes.byref(c_err)
+        str(sav_path).encode("utf-8"), ctypes.byref(sav_ptr), None
     )
-    assert rc_sav == 0 and sav_ptr.value is not None, f"liblsdj failed to parse {sav_path} (err={c_err.value})"
+    assert rc_sav == 0 and sav_ptr.value is not None, f"liblsdj failed to parse {sav_path} (rc={rc_sav})"
     try:
         assert lib.lsdj_sav_get_active_project_index(sav_ptr) == bank.active_project
     finally:

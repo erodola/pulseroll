@@ -358,14 +358,16 @@ class LSDJSong(Song):
         if len(self._projects) <= 1:
             raise ValueError("Cannot remove the last remaining subsong.")
         target = validate_int(idx, min_value=0, max_value=len(self._projects) - 1, name="subsong")
-        removed = self._projects.pop(target)
+        self._projects.pop(target)
         self.subsongs.pop(target)
         self._channel_steps.pop(target)
         if target == 0:
             # Promote the first remaining archived project into working RAM (slot=None)
             self._projects[0].slot = None
             self.title = self._projects[0].name
-        elif removed.slot is not None and self._active_project == removed.slot:
+        if self._active_project is not None and not any(
+            p.slot == self._active_project for p in self._projects[1:]
+        ):
             self._active_project = None
         if target < self._current_subsong:
             self._current_subsong -= 1
@@ -1145,6 +1147,17 @@ class LSDJSong(Song):
 
     def _format_cell_ascii(self, cell: Cell) -> str:
         note_s = cell.note if cell.note else "..."
+        if len(note_s) > 3:
+            parsed = parse_note(note_s)
+            if parsed is not None:
+                semi, octave = parsed
+                if 10 <= octave <= 15:
+                    # LSDJ native 3-char hex-octave notation (C-A .. B-F)
+                    note_s = f"{note_s[:2]}{octave:X}"
+                else:
+                    # High KIT/NOISE trigger byte (0x9D..0xFF) as 3-char hex token
+                    raw_b = (octave * 12 + semi) - LSDJ_MIN_SEMITONE + 1
+                    note_s = f"x{raw_b & 0xFF:02X}"
         inst_s = "--" if cell.instrument is None else f"{cell.instrument:02X}"
         if cell.effects:
             fx_parts = [fx.raw() if fx is not None else "..." for fx in cell.effects]
@@ -1379,6 +1392,10 @@ class LSDJSong(Song):
         elif is_kit or is_noise:
             # Fold high KIT sample triggers / NOISE LFSR pitches into MIDI 36..83 so no hits are dropped.
             midi = 36 + ((abs_semi - 36) % 48)
+        elif abs_semi > 127:
+            # Fold extreme high-octave melodic/WAVE kick notes (e.g. F-B / MIDI 137) down by octaves
+            # into 116..127 preserving pitch class so hits are not silently dropped from MIDI export.
+            midi = abs_semi - 12 * ((abs_semi - 127 + 11) // 12)
         else:
             midi = None
         return eff_note, midi
