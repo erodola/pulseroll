@@ -17,7 +17,9 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader, editor, view, and ASCII dump.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove playback timing & analysis** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, pattern loops, full-simulation `iter_note_events()` timeline, `get_loop_info()`, `find_unreachable_orders()`, and `discover_subsongs()`).
-- **Structured export & zero-dependency CLI** (schema-versioned `to_dict()` / `to_json()`, pure-Python SMF Type 1 `to_midi()` / `save_midi()` built on `iter_note_events()`, and the read-only `pulseroll` / `python -m pulseroll` inspection CLI).
+- **12-profile Hardware & Sound-Driver Linter**: Catch real-world homebrew compiler and hardware bugs before building (`famitone2`, `ggsound`, `famistudio`, `nes_hardware`, `hugedriver`, `lsdj_sram`, `dmg_hardware`, `ym2612_psg`, `gt2_standard`, `sid_hardware`, `arkos_psg`, and `general`), plus runtime-extensible custom targets via `register_lint_target()`.
+- **Self-Contained Offline Interactive HTML Reports**: Export any song to a single portable, zero-network `.html` dossier with zoomable inline SVG piano roll, channel pills, wavetable sparklines, clickable `decode_effect()` pattern inspector, instrument cards, and embedded lint diagnostics.
+- **Structured Export & Zero-Dependency CLI**: Schema-versioned `to_dict()` / `to_json()`, pure-Python SMF Type 1 `to_midi()` / `save_midi()` (with concert-pitch parity and `gm_percussion=True`), and the `pulseroll` / `python -m pulseroll` inspection, linting & reporting CLI.
 - **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through, standalone patch I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`), transparent compressed-container loading (`.gz`, `.bz2`, `.xz`, `.lzma`, single-module `.zip`), and 100% byte-for-byte save stability.
 - **Pure Python standard library** (zero mandatory runtime dependencies; optional NumPy bridge), strict bounds/anti-DoS hardening, PEP 561 `py.typed` typing annotations, and a frozen `v1.x` SemVer API.
 
@@ -27,21 +29,21 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 
 ## 13-Format Capability Matrix
 
-| Format | Class | Extensions | Versions | Target Hardware / Chips | Channels & FX Cols | Assets & Synthesis | Subsongs / Grooves / Transposes | Compression & Preservation |
-|---|---|---|---|---|---|---|---|---|
-| **Furnace** | `FurnaceSong` | `.fur` | `<240` (`INFO`) & `>=240` (`INF2`, writes v232/v245/v248) | 50+ chips (dynamic multi-chip) | Dynamic, 1–8 FX | Typed `FM`/`MA`/`O1`–`O4`/`64`/`GB`/`SM`/`LD`/`SN`/`N1`/`FD`/`WS`/`NE` + `RawFeatureBlock`, lazy `SMP2`/`WAVE` | Subsongs, grooves, virtual tempo | Zlib or raw; lossless `RawBlock` pass-through |
-| **FamiTracker / 0CC / Dn-FamiTracker** | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | `0x0100`–`0x0600` (`PARAMS` v1–v9, `PATTERNS` v1–v6) | NES 2A03 + VRC6, VRC7, FDS, MMC5, N163, S5B | 5–28 ch, 1–4 FX | `FTMInstrument`, `FTMSequence`, lazy 1-bit `FTMDPCMSample` | Subsongs, 0CC/Dn grooves | Binary blocks; lossless unknown block pass-through |
-| **AHX** | `AHXSong` | `.ahx` | `THX\x00` & `THX\x01` | Amiga 4-voice chip synth | 4 ch, 1 FX | `AHXInstrument` + `PListEntry` scripts, shared `track_pool` | Subsongs (`start_order`), per-entry transposes | Compact binary; exact track-0 immutability |
-| **HivelyTracker** | `HVLSong` | `.hvl` | `HVL\x00` & `HVL\x01` | Amiga 4–16 ch stereo chip synth | 4–16 ch, 2 FX | `AHXInstrument` + `PListEntry`, stereo mixgain, shared `track_pool` | Subsongs (`start_order`), per-entry transposes | Compact binary; exact track-0 immutability |
-| **DefleMask** | `DMFSong` | `.dmf` | v9–v27 (`0x09`–`0x1B`, writes v24–v27) | 16 systems (Genesis, SMS, GB, PCE, NES, C64, Arcade, Neo Geo, MSX2, YMU759) | 3–17 ch, 1–4 FX | `DMFInstrument` (`FM`/`C64`/`GB`/`DMFMacro`), lazy `DMFWavetable`/`DMFSample` | Alternating tick times + time base | Zlib or raw; lazy untouched sample pass-through |
-| **Vortex Tracker II** | `VT2Song` | `.vt2` | Plain-text VT2 (`3.5`–`3.7+`, TurboSound) | AY-3-8910 / YM2149 (3 ch or 6 ch dual-AY) | 3 ch (+ `second_chip`), 1 FX | `VT2Sample` (`VT2SampleLine`), `VT2Ornament`, row env/noise | Variable pattern lengths (`1..256`), `second_chip` | UTF-8 / `cp1251` text; preserves `[Info]`, `Colors=`, unknown keys |
-| **GoatTracker 2** | `GoatTrackerSong` | `.sng` | `GTS2`–`GTS5` (writes `GTS5`) | Commodore 64 SID (3 ch mono / 6 ch dual-SID) | 3 or 6 ch, 1 FX | `GoatInstrument` + 4 global 255-entry synthesis tables | Subtunes (up to 32), `GoatOrderList` repeats (`1..17`) & sticky transposes | Binary; exact per-channel order-list preservation |
-| **BambooTracker** | `BambooTrackerSong` | `.btm` | v1.0.0–v1.6.1 (writes v1.6.1) | NEC PC-98 YM2608 (OPNA) | 16 (Std) / 19 (FM3 Exp.), 1–4 FX | FM/SSG/ADPCM/Drumkit instruments, shared `INSTPROP`, lazy `BTMADPCMSample` | Subsongs, grooves, custom mixer dB | Binary sections; lossless `BTMRawSection` pass-through |
-| **Reality AdLib Tracker** | `RADSong` | `.rad` | v1.0 (`0x10`) & v2.1 (`0x21`, writes v2.1) | DOS OPL2 / OPL3 (YM3812 / YMF262) | 9 ch, 1 FX | `RADInstrument` (`RADOPLOperator`, MIDI, instrument/global `RADRiff`) | Order-list `order_jumps`, custom BPM & 18.2 Hz slow timer | Sparse binary + RLE descriptions; exact retrigger flags |
-| **AdLib Tracker II** | `A2MSong` | `.a2m` | v1–v14 (writes v14) | DOS OPL2 / OPL3 (2-op, 4-op, 5-voice perc.) | 1–20 ch, 2 FX | `A2MInstrument` (`A2MFMOPLData`, `A2MFMRegTable`), shared arp/vib tables | Order-list `order_jumps`, `flag_4op`, fixed-note flags | Pure-Python Sixpack/LZW/LZSS/aPLib/LZH + CRC32 |
-| **Little Sound DJ** | `LSDJSong` | `.lsdsng`, `.sav` | v0–v22+ (LSDJ 3.x–9.x) | Game Boy DMG (PU1, PU2, WAV, NOI) | 4 ch, 1 FX | `LSDJInstrument` (Pulse/Wave/Kit/Noise), `LSDJSynth`, lazy 4-bit `LSDJWave`, 16-step `LSDJTable` | `.sav` multi-project banks (up to 32 + working RAM), 32 grooves, `LSDJChain` transposes | RLE / special-action 512-byte blocks; 191-block SRAM bank diagnostics |
-| **hUGETracker** | `UGESong` | `.uge` | v0–v6 (writes v6) | Game Boy DMG / GB Studio (Duty1, Duty2, Wave, Noise) | 4 ch, 1 FX | `UGEInstrument` (3×15 Duty/Wave/Noise + v6 `UGESubpatternRow` tables), 16×32-nibble `UGEWave`, 16 routines | VBlank 59.73 Hz or programmable timer divider | Little-endian binary; byte-exact v6 round-trips |
-| **Arkos Tracker 2/3** | `ArkosSong` | `.aks` | AT2 `1.x` & AT3 `3.0` (writes AT3 `3.0`) | Multi-PSG AY-3-8912 / YM2149F (Amstrad CPC, Atari ST, ZX Spectrum, MSX) | 3×N ch (multi-PSG), 1–4 FX | `ArkosInstrument` (PSG cells + digi PCM), `ArkosArpeggio`, `ArkosPitchTable`, `ArkosSpecialTrack` | Multi-subsong, variable position heights, per-channel transposes, speed/event tracks | Plain UTF-8 XML or deterministic ZIP-wrapped `.aks`; XXE/DTD-safe |
+| Format | Class | Extensions | Target Hardware / Chips | Channels & FX | Format Highlights |
+|---|---|---|---|---|---|
+| **Furnace** | `FurnaceSong` | `.fur` | 50+ chips (dynamic multi-chip) | Dynamic, 1–8 FX | `INFO` (`<240`) & `INF2` (`>=240`), typed synth features + `RawFeatureBlock`, subsongs, grooves, virtual tempo, lazy `SMP2`/`WAVE` |
+| **FamiTracker / 0CC / Dn-FTM** | `FTMSong` | `.ftm`, `.0cc`, `.dnm` | NES 2A03 + VRC6, VRC7, FDS, MMC5, N163, S5B | 5–28 ch, 1–4 FX | `PARAMS` v1–v9, `PATTERNS` v1–v6, subsongs, 0CC/Dn grooves, lazy 1-bit DPCM, unknown block pass-through |
+| **AHX** | `AHXSong` | `.ahx` | Amiga 4-voice chip synth | 4 ch, 1 FX | `THX\x00`/`THX\x01`, `PListEntry` scripts, shared `track_pool`, subsongs, per-entry transposes |
+| **HivelyTracker** | `HVLSong` | `.hvl` | Amiga 4–16 ch stereo chip synth | 4–16 ch, 2 FX | `HVL\x00`/`HVL\x01`, stereo mixgain, `PListEntry` scripts, shared `track_pool`, subsongs, per-entry transposes |
+| **DefleMask** | `DMFSong` | `.dmf` | 16 systems (Genesis, SMS, GB, PCE, NES, C64, Arcade, Neo Geo, MSX2, YMU759) | 3–17 ch, 1–4 FX | v9–v27 (writes v24–v27), `FM`/`C64`/`GB` patches, alternating speeds + time base, lazy PCM/wavetables |
+| **Vortex Tracker II** | `VT2Song` | `.vt2` | AY-3-8910 / YM2149 (3 ch or 6 ch TurboSound) | 3 ch (+ `second_chip`), 1 FX | UTF-8/`cp1251` plain text, variable pattern lengths (`1..256`), canonical 31-sample/15-ornament banks, dual-AY `second_chip` |
+| **GoatTracker 2** | `GoatTrackerSong` | `.sng` | Commodore 64 SID (mono / dual-SID) | 3 or 6 ch, 1 FX | `GTS2`–`GTS5`, up to 32 subtunes, `GoatOrderList` repeats & sticky transposes, 4 global 255-entry synth tables |
+| **BambooTracker** | `BambooTrackerSong` | `.btm` | NEC PC-98 YM2608 (OPNA) | 16 / 19 ch, 1–4 FX | v1.0.0–v1.6.1, FM/SSG/ADPCM/Drumkit patches, subsongs, grooves, lazy ADPCM, `BTMRawSection` pass-through |
+| **Reality AdLib Tracker** | `RADSong` | `.rad` | DOS OPL2 / OPL3 (YM3812 / YMF262) | 9 ch, 1 FX | v1.0 & v2.1, OPL3 4-op & MIDI instruments, riffs, `order_jumps`, custom BPM & 18.2 Hz slow timer |
+| **AdLib Tracker II** | `A2MSong` | `.a2m` | DOS OPL2 / OPL3 (2-op, 4-op, 5-voice perc.) | 1–20 ch, 2 FX | v1–v14 (Sixpack/LZW/LZSS/aPLib/LZH + CRC32), `A2MFMRegTable`, shared arp/vib tables, `order_jumps` |
+| **Little Sound DJ** | `LSDJSong` | `.lsdsng`, `.sav` | Game Boy DMG (`PU1`, `PU2`, `WAV`, `NOI`) | 4 ch, 1 FX | v0–v22+, `.sav` multi-project SRAM banks (up to 32 + working RAM), chains/phrases/tables/synths, 32 grooves, 191-block bank budget |
+| **hUGETracker** | `UGESong` | `.uge` | Game Boy DMG / GB Studio | 4 ch, 1 FX | v0–v6 (byte-exact v6), 3×15 Duty/Wave/Noise + v6 subpatterns, 16×32-nibble waves, 16 routines, VBlank & timer tempo |
+| **Arkos Tracker 2/3** | `ArkosSong` | `.aks` | Multi-PSG AY-3-8912 / YM2149F | 3×N ch, 1–4 FX | AT2 `1.x` & AT3 `3.0` (XML or ZIP, anti-XXE), multi-subsong, speed/event tracks, PSG + digi PCM, 12-bit effects |
 
 See the full [Supported Formats](https://erodola.github.io/pulseroll/formats.html) and [Timing Model](https://erodola.github.io/pulseroll/timing.html) guides for format-level details.
 
@@ -131,36 +133,42 @@ slot = song.import_instrument(patch)
 song.export_instrument(slot).save("exported.fui")
 ```
 
-### 5. Structured JSON Export, Standard MIDI Export & Inspection CLI
+### 5. Hardware/Driver Linting, Offline HTML Reports, JSON/MIDI Export & CLI
 
 ```python
 from pulseroll import load_song
 
 song = load_song("track.fur")
 
-# Schema-versioned, lazy-preserving dict / JSON export
-json_text = song.to_json(indent=2, include_timing=True, include_note_events=True)
-
-# Pure-Python Standard MIDI File (SMF Type 1) export built on iter_note_events()
-song.save_midi("track.mid", max_loops=2)
-
 # Hardware & sound-driver constraint linting (12 built-in profiles + custom targets)
 report = song.lint("famitone2")
+if not report.ok:
+    print(report.format_text())
 
 # Self-contained offline interactive HTML song report (zero external assets)
-song.save_html("track_report.html", include_lint="general")
+song.save_html("track_report.html", include_lint="general,famitone2")
+
+# Pure-Python Standard MIDI File (SMF Type 1) export built on iter_note_events()
+song.save_midi("track.mid", max_loops=2, gm_percussion=True)
+
+# Schema-versioned, lazy-preserving dict / JSON export
+json_text = song.to_json(indent=2, include_timing=True, include_note_events=True)
 ```
 
 ```bash
-# Zero-dependency read-only CLI (`pulseroll` or `python -m pulseroll`)
+# Zero-dependency inspection, linting & reporting CLI (`pulseroll` or `python -m pulseroll`)
+pulseroll lint stage1.ftm --target famitone2
+# [ERROR]   FT2003 (famitone2) @ sub=0 ord=0 row=4 ch=0: Effect '442' is not supported by FamiTone2.
+# [WARNING] FT2006 (famitone2) @ section=instruments inst=1: Instrument 1 has no volume envelope.
+# FAILED (famitone2): 1 error(s), 1 warning(s), 0 info.
+
+pulseroll html track.fur -o track_report.html --lint general
 pulseroll probe modules/ -r
 pulseroll info track.fur --json
 pulseroll timing track.fur --discover
 pulseroll instruments track.fur --scope reachable
 pulseroll tracks track.fur --order 0 --channel 0
 pulseroll diff before.fur after.fur
-pulseroll lint stage1.ftm --target famitone2
-pulseroll html track.fur -o track_report.html
 ```
 
 ## Performance, Memory & Laziness
@@ -170,7 +178,7 @@ pulseroll html track.fur -o track_report.html
 - **Bounded progressive probing**: `detect_format()` and `probe_file()` peek `<= 4 KiB` on uncompressed `.fur`/`.dmf` and unrecognized files, stream compressed `.fur`/`.dmf` headers in 64 KiB chunks, and enforce strict 64 MiB read/decompression limits in O(1) RAM on regular files and seekable streams.
 - **Lazy sparse patterns & assets**: Patterns store only non-empty rows (`Track._from_cells()`), and PCM samples / wavetables remain undecoded (`_pending`) until `.data`, `.to_floats()`, or `.to_numpy()` is accessed — untouched modules round-trip raw binary payloads directly.
 - **Slotted models & fast copies**: Core cells, effects, tracks, order matrices, and views use `__slots__` with dedicated `__copy__` / `__deepcopy__` fast paths and sparse `diff()` traversal.
-- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 13 formats and 16 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
+- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 13 formats and 20 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
 
 ## Verification & Compatibility
 

@@ -19,7 +19,19 @@ from .blocks import (
     load_furnace_into,
     serialize_furnace,
 )
-from .chips import FurnaceChip, chip_name
+from .chips import (
+    FUR_CHIP_5E01,
+    FUR_CHIP_FDS,
+    FUR_CHIP_GB,
+    FUR_CHIP_MMC5,
+    FUR_CHIP_NES,
+    FUR_CHIP_PCE,
+    FUR_CHIP_SN76489,
+    FUR_CHIP_T6W28,
+    FUR_CHIP_VRC6,
+    FurnaceChip,
+    chip_name,
+)
 from .effects import FURNACE_GLOBAL_EFFECTS, decode_furnace_effect, extract_timing_events
 from .instruments import FurnaceInstrument, FurnaceSample, FurnaceWavetable
 
@@ -120,6 +132,7 @@ class FurnaceSong(Song):
                 n_rows=base.n_rows,
                 name=name,
                 tick_hz=base.tick_hz,
+                time_base=base.time_base,
                 speeds=list(base.speeds),
                 effect_columns=list(base.effect_columns),
                 highlight_a=base.highlight_a,
@@ -174,74 +187,77 @@ class FurnaceSong(Song):
             raise ValueError(f"Furnace effect code must be 2 hex digits or '..', got {fx.code!r}.")
         return fx
 
-    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
-        del subsong_idx
+    def _resolve_channel_chip(self, channel: int) -> tuple[int, int, int] | None:
+        """Return ``(chip_id, local_channel, chip_channel_count)`` for ``channel``, or ``None``."""
         offset = 0
         for chip in self.chips:
             if offset <= channel < offset + chip.channels:
-                return chip_name(chip.chip_id)
+                return chip.chip_id, channel - offset, chip.channels
             offset += chip.channels
+        return None
+
+    def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
+        del subsong_idx
+        resolved = self._resolve_channel_chip(channel)
+        if resolved is not None:
+            return chip_name(resolved[0])
         return self.system or None
 
     def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
         del subsong_idx
         ceiling: int | None = None
-        offset = 0
-        for chip in self.chips:
-            if offset <= channel < offset + chip.channels:
-                cid = chip.chip_id
-                local_ch = channel - offset
-                if cid in (
-                    0x03, 0x04, 0x06, 0x07, 0x47, 0x80, 0x84, 0x85, 0x86,
-                    0x88, 0x89, 0x8B, 0x8C, 0x94, 0x96, 0x97, 0x9D, 0xA1,
-                    0xA7, 0xB4, 0xBF, 0xE2, 0xE9, 0xF0, 0xF1, 0xF5,
-                ):
-                    ceiling = 15
-                elif cid in (0x05, 0x8A, 0x9A, 0xB9):
-                    ceiling = 31
-                elif cid == 0x81:
-                    ceiling = 64
-                elif cid in (0x8F, 0x90, 0x91, 0x9C, 0xA2, 0xA3, 0xA4, 0xAC):
-                    ceiling = 63
-                elif cid in (0xB2, 0xB3):
-                    n_fm = 9 if cid == 0xB2 else 11
-                    ceiling = 63 if local_ch < n_fm else 255
-                elif cid in (0xAE, 0xAF):
-                    n_fm = 18 if cid == 0xAE else 20
-                    ceiling = 63 if local_ch < n_fm else 127
-                elif cid in (
-                    0x01, 0x82, 0x83, 0x87, 0x92, 0x98, 0x9B, 0xA0, 0xA8, 0xB0,
-                    0xBD, 0xBE, 0xC1, 0xCC, 0xCE, 0xCF, 0xD0, 0xD1, 0xD6,
-                    0xDD, 0xDF, 0xE1,
-                ):
+        resolved = self._resolve_channel_chip(channel)
+        if resolved is not None:
+            cid, local_ch, _ch_cnt = resolved
+            if cid in (
+                0x03, 0x04, 0x06, 0x07, 0x47, 0x80, 0x84, 0x85, 0x86,
+                0x88, 0x89, 0x8B, 0x8C, 0x94, 0x96, 0x97, 0x9D, 0xA1,
+                0xA7, 0xB4, 0xBF, 0xE2, 0xE9, 0xF0, 0xF1, 0xF5,
+            ):
+                ceiling = 15
+            elif cid in (0x05, 0x8A, 0x9A, 0xB9):
+                ceiling = 31
+            elif cid == 0x81:
+                ceiling = 64
+            elif cid in (0x8F, 0x90, 0x91, 0x9C, 0xA2, 0xA3, 0xA4, 0xAC):
+                ceiling = 63
+            elif cid in (0xB2, 0xB3):
+                n_fm = 9 if cid == 0xB2 else 11
+                ceiling = 63 if local_ch < n_fm else 255
+            elif cid in (0xAE, 0xAF):
+                n_fm = 18 if cid == 0xAE else 20
+                ceiling = 63 if local_ch < n_fm else 127
+            elif cid in (
+                0x01, 0x82, 0x83, 0x87, 0x92, 0x98, 0x9B, 0xA0, 0xA8, 0xB0,
+                0xBD, 0xBE, 0xC1, 0xCC, 0xCE, 0xCF, 0xD0, 0xD1, 0xD6,
+                0xDD, 0xDF, 0xE1,
+            ):
+                ceiling = 127
+            elif cid in (0x8D, 0xB6, 0xC3):
+                n_fm = 3 if cid == 0x8D else (6 if cid == 0xB6 else 7)
+                ceiling = 127 if local_ch < n_fm else 15
+            elif cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):
+                n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
+                if local_ch < n_fm:
                     ceiling = 127
-                elif cid in (0x8D, 0xB6, 0xC3):
-                    n_fm = 3 if cid == 0x8D else (6 if cid == 0xB6 else 7)
-                    ceiling = 127 if local_ch < n_fm else 15
-                elif cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):
-                    n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
-                    if local_ch < n_fm:
-                        ceiling = 127
-                    elif local_ch < n_fm + 3:
-                        ceiling = 15
-                    elif local_ch < n_fm + 9:
-                        ceiling = 31
-                    else:
-                        ceiling = 255
-                elif cid in (0xA5, 0xA6, 0xC2):
-                    n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
-                    if local_ch < n_fm:
-                        ceiling = 127
-                    elif local_ch < n_fm + 3:
-                        ceiling = 15
-                    elif local_ch < n_fm + 9:
-                        ceiling = 31
-                    else:
-                        ceiling = 255
-                elif cid in (0x95, 0xB5, 0xB8, 0xC0, 0xD2, 0xDA, 0xDC, 0xE0):
+                elif local_ch < n_fm + 3:
+                    ceiling = 15
+                elif local_ch < n_fm + 9:
+                    ceiling = 31
+                else:
                     ceiling = 255
-                break
-            offset += chip.channels
+            elif cid in (0xA5, 0xA6, 0xC2):
+                n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
+                if local_ch < n_fm:
+                    ceiling = 127
+                elif local_ch < n_fm + 3:
+                    ceiling = 15
+                elif local_ch < n_fm + 9:
+                    ceiling = 31
+                else:
+                    ceiling = 255
+            elif cid in (0x95, 0xB5, 0xB8, 0xC0, 0xD2, 0xDA, 0xDC, 0xE0):
+                ceiling = 255
         eff_scale = scale if ceiling is None else ceiling
         return super()._normalize_midi_volume(0, channel, volume, eff_scale)
 
@@ -261,49 +277,64 @@ class FurnaceSong(Song):
         abs_semi = octave * 12 + semi + transpose
         eff_note = semitone_to_note(abs_semi)
         shift = 0
-        offset = 0
-        for chip in self.chips:
-            if offset <= channel < offset + chip.channels:
-                cid = chip.chip_id
-                local_ch = channel - offset
-                if cid in (0x03, 0xBF):  # SN76489 / T6W28
-                    shift = 24
-                elif (
-                    (cid in (0x06, 0xF1) and local_ch in (0, 1))  # NES / 5E01 Pulse 1 & 2
-                    or (cid == 0x88 and local_ch in (0, 1, 2))    # VRC6 Pulse 1 & 2, Saw
-                    or (cid == 0x8B and local_ch in (0, 1))       # MMC5 Pulse 1 & 2
-                    or cid == 0x05                                # PC Engine HuC6280
-                ):
-                    shift = 12
-                elif cid == 0x8A or (cid == 0x04 and local_ch == 2):  # FDS or DMG Wave CH3
-                    shift = -12
-                break
-            offset += chip.channels
+        resolved = self._resolve_channel_chip(channel)
+        if resolved is not None:
+            cid, local_ch, _ch_cnt = resolved
+            if cid == FUR_CHIP_SN76489 and local_ch < 3:  # SN76489 tone channels only (not Noise or T6W28)
+                shift = 24
+            elif (
+                (cid in (FUR_CHIP_NES, FUR_CHIP_5E01) and local_ch in (0, 1))  # NES / 5E01 Pulse 1 & 2
+                or (cid == FUR_CHIP_VRC6 and local_ch in (0, 1, 2))            # VRC6 Pulse 1 & 2, Saw
+                or (cid == FUR_CHIP_MMC5 and local_ch in (0, 1))               # MMC5 Pulse 1 & 2
+                or cid == FUR_CHIP_FDS                                         # Furnace FDS (+12 st; A-4 = 880 Hz)
+                or cid == FUR_CHIP_PCE                                         # PC Engine HuC6280
+            ):
+                shift = 12
+            elif cid == FUR_CHIP_GB and local_ch == 2:  # DMG Wave CH3
+                shift = -12
         midi = abs_semi + 12 + shift
         return eff_note, midi if 0 <= midi <= 127 else None
 
     def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
         del subsong_idx
-        offset = 0
-        for chip in self.chips:
-            if offset <= channel < offset + chip.channels:
-                cid = chip.chip_id
-                local_ch = channel - offset
-                if cid in (0x06, 0xF1):  # NES / 5E01 Noise, DPCM
-                    return local_ch in (3, 4)
-                if cid in (0x03, 0x04, 0xBF):  # SN76489 / GB / T6W28 Noise
-                    return local_ch == 3
-                if cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):  # YM2608 / YM2610B rhythm
-                    n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
-                    return n_fm + 3 <= local_ch < n_fm + 9
-                if cid in (0xA5, 0xA6, 0xC2):  # YM2610 ADPCM-A rhythm
-                    n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
-                    return n_fm + 3 <= local_ch < n_fm + 9
-                if cid in (0xA2, 0xA3, 0xA4, 0xA7, 0xAF, 0xB3):  # OPL/OPLL Drums
-                    return local_ch >= chip.channels - 5
-                return False
-            offset += chip.channels
+        resolved = self._resolve_channel_chip(channel)
+        if resolved is None:
+            return False
+        cid, local_ch, ch_cnt = resolved
+        if cid in (FUR_CHIP_NES, FUR_CHIP_5E01):  # NES / 5E01 Noise, DPCM
+            return local_ch in (3, 4)
+        if cid in (FUR_CHIP_SN76489, FUR_CHIP_GB, FUR_CHIP_T6W28):  # SN76489 / GB / T6W28 Noise
+            return local_ch == 3
+        if cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):  # YM2608 / YM2610B rhythm
+            n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
+            return n_fm + 3 <= local_ch < n_fm + 9
+        if cid in (0xA5, 0xA6, 0xC2):  # YM2610 ADPCM-A rhythm
+            n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
+            return n_fm + 3 <= local_ch < n_fm + 9
+        if cid in (0xA2, 0xA3, 0xA4, 0xA7, 0xAF, 0xB3):  # OPL/OPLL Drums
+            return local_ch >= ch_cnt - 5
         return False
+
+    def _gm_percussion_key(self, subsong_idx: int, channel: int, pitch: int) -> int:
+        del subsong_idx
+        resolved = self._resolve_channel_chip(channel)
+        if resolved is not None:
+            cid, local_ch, ch_cnt = resolved
+            if cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):
+                n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
+                idx = local_ch - (n_fm + 3)
+                if 0 <= idx < 6:
+                    return (36, 38, 49, 42, 45, 37)[idx]  # BD, SD, TOP, HH, TOM, RIM
+            elif cid in (0xA5, 0xA6, 0xC2):
+                n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
+                idx = local_ch - (n_fm + 3)
+                if 0 <= idx < 6:
+                    return (36, 38, 49, 42, 45, 37)[idx]
+            elif cid in (0xA2, 0xA3, 0xA4, 0xA7, 0xAF, 0xB3):
+                idx = local_ch - (ch_cnt - 5)
+                if 0 <= idx < 5:
+                    return (36, 38, 45, 49, 42)[idx]  # BD, SD, TOM, TOP, HH
+        return pitch
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):
@@ -486,7 +517,7 @@ class FurnaceSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
         load_furnace_into(self, raw)

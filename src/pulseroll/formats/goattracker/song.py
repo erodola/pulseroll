@@ -892,7 +892,7 @@ class GoatTrackerSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         data = self._read_source_bytes(source, filename=filename)
         load_goattracker_into(self, data)

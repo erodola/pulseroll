@@ -75,6 +75,7 @@ class FurnaceSubsong(Subsong):
         tracks: list[dict[int, Track]] | None = None,
         effect_columns: list[int] | None = None,
         tick_hz: float = 60.0,
+        time_base: int = 0,
         speeds: list[int] | None = None,
         highlight_a: int = 4,
         highlight_b: int = 16,
@@ -106,6 +107,9 @@ class FurnaceSubsong(Subsong):
             supports_transposes=False,
             max_track_idx=255,
         )
+        self.time_base: int = time_base
+        self._raw_tick_hz: float | None = None
+        self._folded_tick_hz: float | None = None
         self.arp_len: int = arp_len
         self.effect_divider: int = effect_divider
         self.virtual_tempo_num: int = virtual_tempo_num
@@ -119,6 +123,17 @@ class FurnaceSubsong(Subsong):
         self.channel_colors: list[int] = (
             list(channel_colors) if channel_colors is not None else [0] * n_channels
         )
+
+    @property
+    def raw_tick_hz(self) -> float:
+        """Unfolded Furnace header tick rate (before dividing by ``time_base + 1``)."""
+        if (
+            self._raw_tick_hz is not None
+            and self._folded_tick_hz is not None
+            and self.tick_hz == self._folded_tick_hz
+        ):
+            return self._raw_tick_hz
+        return self.tick_hz * (self.time_base + 1)
 
 
 @dataclass(slots=True)
@@ -994,8 +1009,9 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
         if 1 <= spd_len <= 16:
             speeds = [max(1, b) for b in spd_bytes[:spd_len]]
 
-    effective_hz = _sanitize_tick_hz(_f32(_sanitize_tick_hz(tick_hz) / (time_base + 1)))
-    return FurnaceSubsong(
+    raw_hz = _sanitize_tick_hz(tick_hz)
+    effective_hz = _sanitize_tick_hz(_f32(raw_hz / (time_base + 1)))
+    sub = FurnaceSubsong(
         n_channels,
         n_rows=pat_len,
         name=name,
@@ -1004,6 +1020,7 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
         tracks=[{} for _ in range(n_channels)],
         effect_columns=fx_cols,
         tick_hz=effective_hz,
+        time_base=time_base,
         speeds=speeds,
         highlight_a=hl_a,
         highlight_b=hl_b,
@@ -1016,6 +1033,9 @@ def _parse_old_song(r: BinaryReader, n_channels: int, *, version: int) -> Furnac
         channel_collapsed=collapse,
         channel_short_names=ch_short,
     )
+    sub._raw_tick_hz = raw_hz
+    sub._folded_tick_hz = effective_hz
+    return sub
 
 
 def _write_sng2(sub: FurnaceSubsong) -> bytes:
@@ -1756,7 +1776,8 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         ]
         block_bounds = sorted(set(all_ptrs))
 
-    effective_hz0 = _sanitize_tick_hz(_f32(_sanitize_tick_hz(tick_hz) / (time_base + 1)))
+    raw_hz0 = _sanitize_tick_hz(tick_hz)
+    effective_hz0 = _sanitize_tick_hz(_f32(raw_hz0 / (time_base + 1)))
     sub0 = FurnaceSubsong(
         total_channels,
         n_rows=pat_len,
@@ -1766,6 +1787,7 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         tracks=[{} for _ in range(total_channels)],
         effect_columns=fx_cols0,
         tick_hz=effective_hz0,
+        time_base=time_base,
         speeds=speeds0,
         highlight_a=hl_a,
         highlight_b=hl_b,
@@ -1778,6 +1800,8 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         channel_collapsed=collapse0,
         channel_short_names=ch_short0,
     )
+    sub0._raw_tick_hz = raw_hz0
+    sub0._folded_tick_hz = effective_hz0
 
     subsongs: list[FurnaceSubsong] = [sub0]
     _check_unique_ptrs(extra_sub_ptrs, "SONG/SNG2")
@@ -1943,9 +1967,13 @@ def _write_old_song(sub: FurnaceSubsong, *, version: int) -> bytes:
         raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub.speeds)}.")
     for s_idx, sv in enumerate(sub.speeds):
         validate_format_int(sv, min_value=1, max_value=255, name=f"Furnace speed[{s_idx}]")
+    time_base = validate_format_int(sub.time_base, min_value=0, max_value=0xFF, name="Furnace time_base")
     tick_hz = _check_finite_float(sub.tick_hz, "tick_hz")
     if tick_hz < 0.001:
         raise FormatError(f"Furnace tick_hz must be >= 0.001, got {tick_hz!r}.")
+    wire_tick_hz = _check_finite_float(sub.raw_tick_hz, "tick_hz")
+    if wire_tick_hz < 0.001:
+        raise FormatError(f"Furnace tick_hz must be >= 0.001, got {wire_tick_hz!r}.")
     vt_num = validate_format_int(sub.virtual_tempo_num, min_value=1, max_value=65535, name="Furnace virtual_tempo_num")
     vt_den = validate_format_int(sub.virtual_tempo_den, min_value=1, max_value=65535, name="Furnace virtual_tempo_den")
     if len(sub.effect_columns) != sub.n_channels:
@@ -1962,11 +1990,11 @@ def _write_old_song(sub: FurnaceSubsong, *, version: int) -> bytes:
     ]
 
     w = BinaryWriter()
-    w.write_u8(0)  # timeBase
+    w.write_u8(time_base)
     w.write_u8(sub.speeds[0])
     w.write_u8(sub.speeds[1] if len(sub.speeds) >= 2 else sub.speeds[0])
     w.write_u8(validate_format_int(sub.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
-    w.write_f32le(tick_hz)
+    w.write_f32le(wire_tick_hz)
     w.write_u16le(n_rows)
     w.write_u16le(n_orders)
     w.write_u8(validate_format_int(sub.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))
@@ -2015,9 +2043,13 @@ def _serialize_furnace_info(
         raise FormatError(f"Furnace speed pattern length must be 1..16, got {len(sub0.speeds)}.")
     for s_idx, sv in enumerate(sub0.speeds):
         validate_format_int(sv, min_value=1, max_value=255, name=f"Furnace speed[{s_idx}]")
+    time_base0 = validate_format_int(sub0.time_base, min_value=0, max_value=0xFF, name="Furnace time_base")
     tick_hz0 = _check_finite_float(sub0.tick_hz, "tick_hz")
     if tick_hz0 < 0.001:
         raise FormatError(f"Furnace tick_hz must be >= 0.001, got {tick_hz0!r}.")
+    wire_tick_hz0 = _check_finite_float(sub0.raw_tick_hz, "tick_hz")
+    if wire_tick_hz0 < 0.001:
+        raise FormatError(f"Furnace tick_hz must be >= 0.001, got {wire_tick_hz0!r}.")
     vt_num0 = validate_format_int(sub0.virtual_tempo_num, min_value=1, max_value=65535, name="Furnace virtual_tempo_num")
     vt_den0 = validate_format_int(sub0.virtual_tempo_den, min_value=1, max_value=65535, name="Furnace virtual_tempo_den")
     if len(sub0.effect_columns) != sub0.n_channels:
@@ -2096,11 +2128,11 @@ def _serialize_furnace_info(
     w.write_u32le(0)
     info_body_start = w.tell()
 
-    w.write_u8(0)  # timeBase
+    w.write_u8(time_base0)
     w.write_u8(sub0.speeds[0])
     w.write_u8(sub0.speeds[1] if len(sub0.speeds) >= 2 else sub0.speeds[0])
     w.write_u8(validate_format_int(sub0.arp_len, min_value=0, max_value=0xFF, name="Furnace arp_len"))
-    w.write_f32le(tick_hz0)
+    w.write_f32le(wire_tick_hz0)
     w.write_u16le(n_rows0)
     w.write_u16le(n_orders0)
     w.write_u8(validate_format_int(sub0.highlight_a, min_value=0, max_value=0xFF, name="Furnace highlight_a"))

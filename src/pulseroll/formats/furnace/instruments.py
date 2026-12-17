@@ -273,7 +273,7 @@ class FurnaceInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> FurnaceInstrument:
         """Parse a :class:`FurnaceInstrument` from in-memory ``.fui`` bytes (including compressed containers)."""
@@ -290,7 +290,7 @@ class FurnaceInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> FurnaceInstrument:
         """Load a :class:`FurnaceInstrument` from a standalone ``.fui`` path or stream (including compressed containers)."""

@@ -522,7 +522,7 @@ class A2MInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> A2MInstrument:
         """Parse an :class:`A2MInstrument` from in-memory ``.a2i`` bytes (including compressed containers)."""
@@ -536,7 +536,7 @@ class A2MInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> A2MInstrument:
         """Load an :class:`A2MInstrument` from a standalone ``.a2i`` path or stream (including compressed containers)."""

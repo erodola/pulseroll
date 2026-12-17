@@ -167,7 +167,7 @@ class FTMInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> FTMInstrument:
         """Parse an :class:`FTMInstrument` from in-memory ``.fti`` bytes (including compressed containers)."""
@@ -181,7 +181,7 @@ class FTMInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> FTMInstrument:
         """Load an :class:`FTMInstrument` from a standalone ``.fti`` path or stream (including compressed containers)."""

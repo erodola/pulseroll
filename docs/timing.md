@@ -136,7 +136,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 
 ### Vortex Tracker II (`.vt2`)
 
-- **Clock & interrupt rate**: Playback runs at `int_freq / 1000.0` Hz (`int_freq` in millihertz, defaulting to `50000` -> `50.0` Hz, commonly `48828` -> `48.828` Hz on ZX Spectrum 128K). Initial speed is `speed` (`1..255` ticks per row).
+- **Clock & interrupt rate**: Playback runs at `int_freq / 1000.0` Hz (`int_freq` in millihertz, defaulting to `48828` -> `48.828` Hz on ZX Spectrum 128K when `IntFreq=` is omitted, and commonly `50000` -> `50.0` Hz on Pentagon/PAL). Initial speed is `speed` (`1..255` ticks per row).
 - **Variable pattern lengths & loop order**: Each `[PatternN]` may have its own row count (`1..256`), and `PlayOrder` marks the loop restart position via `L` (`restart_order`).
 - **Effects**:
   - `Bxxx` (`param >= 1`): Updates playback speed to `param` ticks per row.
@@ -145,7 +145,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 ### GoatTracker 2 (`.sng`)
 
 - **Per-channel frame sequencer**: `GoatTrackerSong.iter_playback_rows()` runs GoatTracker 2's two-phase per-channel frame/tick sequencer directly, modeling independent per-channel order lists, pattern repeats (`0xD0..0xDF`), variable pattern lengths (`1..128`), and per-channel vs global tempo synchronization.
-- **Clock & multi-speed**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`, e.g. `2` for 2x-speed 100 Hz SID tunes). Default tempo is `6 * speed_multiplier` ticks per row; when instrument 63 (`instruments[62]`) has `wave_ptr == 0` and `ad >= 2`, initial tempo is `3` ticks per row for `ad == 2` (matching `F02`) or `ad` ticks per row for `ad >= 3`.
+- **Clock & multi-speed**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`, e.g. `2` for 2x-speed 100 Hz SID tunes). Default tempo is `6 * speed_multiplier` ticks per row; when instrument 63 (`instruments[62]`) has `wave_ptr == 0` and `ad >= 2`, GoatTracker sets internal `tempo = ad - 1` (so `ad == 2` selects **funktempo** alternating `(9, 6) * speed_multiplier` ticks/row, while `ad >= 3` sets `ad` ticks/row).
 - **Effects**:
   - `F00`–`F7F`: Global tempo across all channels (`F03`–`F7F` set `val` ticks/row; `F02` sets 3 ticks/row; `F00`/`F01` enable funktempo).
   - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
@@ -224,3 +224,15 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - Playback traverses linker positions `0..end_position` inclusive, where each position specifies its own pattern `height` (`1..256` rows) and per-channel signed semitone transpositions (`OrderMatrix.get_transpose()`), wrapping to `loop_start_position` at `end_position`.
   - Every pattern references a sparse `speed_tracks` index; any row with a non-zero speed-track value updates the active row speed immediately (enabling arbitrary swing/groove tempos).
   - Track effects `Gxxx` (`pitchGlide`) and `L0xx` (`legato`) are honored as tone-portamento/legato transitions in `iter_note_events()` and `to_midi()`, while `V00x` (`volume`) scales MIDI Note-On velocity.
+  - Sparse `event_tracks` digidrum triggers are emitted as `NoteEvent` records on virtual channel `sub.n_channels` (`chip="Digidrum"`) using the sample's `digidrum_note` (default `72` / `C-6`, matching Arkos Tracker 3).
+
+## Hardware Sounding-Pitch & Percussion Parity
+
+`NoteEvent.midi_note` (and `to_midi()`) reports **true acoustic sounding pitch** (ISO concert `A4 = 440 Hz = MIDI 69`) calibrated against hardware divider tables and reference renders across all 13 formats, while keeping `NoteEvent.note` as the unmodified tracker notation:
+
+- **SN76489 / Sega PSG (`fur`, `dmf`)**: Tone channels (`0..2` on SMS, `6..8` on Genesis, `9..11` on Genesis Ext.) apply `+24` semitones (`A-4` -> MIDI `93`); Noise channels and Neo Geo Pocket `T6W28` (`0xBF`) apply `0` semitones.
+- **NES 2A03 & expansions (`ftm`, `fur`, `dmf`)**: 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280 apply `+12` semitones (`A-4 = 880 Hz` -> MIDI `81`); 2A03 Triangle stays `0` semitones (`A-4 = 440 Hz` -> MIDI `69`). FDS applies `-12` semitones in FamiTracker (`.ftm`) and `+12` semitones in Furnace (`.fur`) / DefleMask (`.dmf`), matching each tracker's native octave convention. FamiTracker 2A03 Noise (`0-#`..`F-#`) maps to MIDI `36..51`.
+- **Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`)**: Wave channel (`CH3`) sounds one octave below Pulse (`-12` semitones relative to tracker notation); `UGESong` and `LSDJSong` also account for their native `C-3` = MIDI `48` / `A-5` = `440 Hz` octave conventions.
+- **AdLib Tracker II (`.a2m`)**: OPL2/OPL3 pitch table sounds one octave below standard tracker octave labels (`-12` semitones: `C-5` -> MIDI `60`, `A-5` -> MIDI `69`).
+- **Vortex Tracker II (`.vt2`)**: Incorporates both `note_table` (`Sound Tracker` `-2` st, `Pro Tracker`/`ASM`/`Real` `0` st) and `chip_freq` scaling (`12 * log2(chip_freq / 1_750_000)`).
+- **General MIDI percussion (`to_midi(gm_percussion=True)`)**: Routes Noise, DPCM, YM2608/YM2610 Rhythm (`BD/SD/TOP/HH/TOM/RIM` -> GM `36/38/49/42/45/37`), OPL/OPLL/A2M Percussion (`BD/SD/TOM/TOP/HH` -> GM `36/38/45/49/42`), and Arkos Digidrums to GM Channel 10 (`midi_ch=9`, omitting Program Change) with cross-track same-pitch overlap resolution.

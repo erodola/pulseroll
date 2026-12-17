@@ -34,7 +34,7 @@
 
 ### Vortex Tracker II (`.vt2`)
 - Plain-text INI-style AY-3-8910 / YM2149 tracker format supporting CRLF/LF line endings, UTF-8 and Windows-1251 (`cp1251`) Cyrillic text, `Noise=HEX` and `Noise=DEC`, 48-char envelope-as-note syntax, `[Info]...[/Info]` blocks, `Colors=`, unknown `[Module]` keys, variable per-pattern row lengths (`1..256`), and TurboSound dual-chip (`second_chip`) modules.
-- Format-native `VT2Sample` (`VT2SampleLine` tone/noise/envelope flags, shifts, accumulation, volume slides, loop point) and `VT2Ornament` semitone arpeggio sequences, plus row-level AY hardware envelope/noise and per-channel envelope/ornament helpers.
+- Format-native `VT2Sample` (`VT2SampleLine` tone/noise/envelope flags, shifts, accumulation, volume slides, loop point) and `VT2Ornament` semitone arpeggio sequences normalized to canonical 31-sample / 15-ornament banks for VT2 and Arkos Tracker 3 compatibility, plus row-level AY hardware envelope/noise and per-channel envelope/ornament helpers.
 
 ### GoatTracker 2 (`.sng`)
 - Binary Commodore 64 SID format supporting GoatTracker 2 versions `GTS2`–`GTS5` (both 3-channel mono SID and 6-channel stereo dual-SID modules, canonical `GTS5` serialization), while rejecting GoatTracker 1.x (`GTS!`) and GoatTracker Ultra extended chunks cleanly with `UnsupportedFormatError`.
@@ -62,10 +62,10 @@
 
 ### Arkos Tracker 2/3 (`.aks`)
 - Multi-PSG (AY-3-8912 / YM2149F) XML tracker format supporting both Arkos Tracker 2 legacy (`formatVersion 1.x`, `<aks:song>`) and Arkos Tracker 3 modern (`formatVersion 3.0`, `<song>`) schemas in either plain UTF-8 XML or ZIP-compressed `.aks` containers, writing canonical AT3 `3.0` XML (or deterministic ZIP when `compressed=True`) with strict DTD/ENTITY anti-XXE rejection.
-- Supports multi-subsong modules, arbitrary multi-PSG configurations (`3 * N` channels with per-PSG clock/reference/mixing settings), variable per-position heights (`1..256`), per-channel linker transpositions (`OrderMatrix.get_transpose()`), sparse `speed_tracks` and `event_tracks`, PSG and base64 8-bit PCM digi `ArkosInstrument` definitions, `ArkosArpeggio` and `ArkosPitchTable` expressions, and lossless 12-bit encoding of all 17 Arkos effects via 2-character codes (`<letter><hi_nibble>` + `param`).
+- Supports multi-subsong modules, arbitrary multi-PSG configurations (`3 * N` channels with per-PSG clock/reference/mixing settings), variable per-position heights (`1..256`), per-channel linker transpositions (`OrderMatrix.get_transpose()`), sparse `speed_tracks` and `event_tracks` (with canonical AT3 default `digidrum_note == 72`), PSG and base64 8-bit PCM digi `ArkosInstrument` definitions, `ArkosArpeggio` and `ArkosPitchTable` expressions, and lossless 12-bit encoding of all 17 Arkos effects via 2-character codes (`<letter><hi_nibble>` + `param`).
 
 ### Furnace (`.fur`)
-- Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
+- Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`, preserving `time_base` and unfolded `raw_tick_hz` across round-trips) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
 - Typed feature dataclasses for `FM` (OPN2/OPM/OPL/OPLL/OPZ), `MA`/`O1`–`O4` macros, `64` (C64/SID), `GB` (Game Boy), `SM` (Amiga/sample map), `LD` (OPL drums), `SN` (SNES), `N1` (Namco 163), `FD` (FDS/Virtual Boy), `WS` (wavetable synth), and `NE` (NES DPCM map), plus lossless `RawFeatureBlock` pass-through for all other chip features.
 - Lazy sparse `Track._from_cells()` patterns and lazy `_pending` sample/wavetable decoding.
 

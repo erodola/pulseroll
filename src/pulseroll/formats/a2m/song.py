@@ -624,6 +624,12 @@ class A2MSong(Song):
         del subsong_idx
         return self.percussion_mode and channel >= 15
 
+    def _gm_percussion_key(self, subsong_idx: int, channel: int, pitch: int) -> int:
+        del subsong_idx
+        if self.percussion_mode and 15 <= channel <= 19:
+            return (36, 38, 45, 49, 42)[channel - 15]  # BD, SD, TT, TC, HH
+        return pitch
+
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
         cut: int | None = None
@@ -1021,7 +1027,7 @@ class A2MSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         data = self._read_source_bytes(source, filename=filename)
         load_a2m_into(self, data)

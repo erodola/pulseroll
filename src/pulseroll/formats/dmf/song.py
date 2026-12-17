@@ -20,7 +20,26 @@ from .codec import (
 )
 from .effects import DMF_GLOBAL_EFFECTS, decode_dmf_effect, extract_dmf_timing_events
 from .instruments import DMFInstrument, DMFSample, DMFWavetable
-from .systems import DMF_SYSTEM_GENESIS, DMF_SYSTEMS, get_dmf_system
+from .systems import (
+    DMF_SYSTEM_ARCADE,
+    DMF_SYSTEM_C64_6581,
+    DMF_SYSTEM_C64_8580,
+    DMF_SYSTEM_GB,
+    DMF_SYSTEM_GENESIS,
+    DMF_SYSTEM_GENESIS_EXT,
+    DMF_SYSTEM_MSX2,
+    DMF_SYSTEM_NEOGEO,
+    DMF_SYSTEM_NEOGEO_EXT,
+    DMF_SYSTEM_NES,
+    DMF_SYSTEM_NES_FDS,
+    DMF_SYSTEM_NES_VRC7,
+    DMF_SYSTEM_PCE,
+    DMF_SYSTEM_SMS,
+    DMF_SYSTEM_SMS_OPLL,
+    DMF_SYSTEM_YMU759,
+    DMF_SYSTEMS,
+    get_dmf_system,
+)
 
 __all__ = ["DMFSong"]
 
@@ -211,33 +230,33 @@ class DMFSong(Song):
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx
         sid = self.system_id
-        if sid == 0x02:  # Genesis: FM 1..6, PSG 1..3 + Noise
+        if sid == DMF_SYSTEM_GENESIS:  # Genesis: FM 1..6, PSG 1..3 + Noise
             return "SN76489" if channel >= 6 else "YM2612"
-        if sid == 0x42:  # Genesis Ext. Ch3: FM 1..6 (Ch3 split into 4 ops = 9 FM ch), PSG 1..3 + Noise
+        if sid == DMF_SYSTEM_GENESIS_EXT:  # Genesis Ext. Ch3: 9 FM ch, PSG 1..3 + Noise
             return "SN76489" if channel >= 9 else "YM2612"
-        if sid == 0x03:
+        if sid == DMF_SYSTEM_SMS:
             return "SN76489"
-        if sid == 0x43:  # SMS + OPLL: PSG 1..3 + Noise (0..3), YM2413 FM 1..9 (4..12)
+        if sid == DMF_SYSTEM_SMS_OPLL:  # SMS + OPLL: PSG 1..3 + Noise (0..3), YM2413 FM 1..9 (4..12)
             return "YM2413" if channel >= 4 else "SN76489"
-        if sid == 0x04:
+        if sid == DMF_SYSTEM_GB:
             return "Game Boy"
-        if sid == 0x05:
+        if sid == DMF_SYSTEM_PCE:
             return "HuC6280"
-        if sid == 0x06:
+        if sid == DMF_SYSTEM_NES:
             return "2A03"
-        if sid == 0x46:  # NES + VRC7: 2A03 (0..4), VRC7 FM 1..6 (5..10)
+        if sid == DMF_SYSTEM_NES_VRC7:  # NES + VRC7: 2A03 (0..4), VRC7 FM 1..6 (5..10)
             return "VRC7" if channel >= 5 else "2A03"
-        if sid == 0x86:  # NES + FDS: 2A03 (0..4), FDS (5)
+        if sid == DMF_SYSTEM_NES_FDS:  # NES + FDS: 2A03 (0..4), FDS (5)
             return "FDS" if channel >= 5 else "2A03"
-        if sid in (0x07, 0x47):
+        if sid in (DMF_SYSTEM_C64_8580, DMF_SYSTEM_C64_6581):
             return "SID"
-        if sid == 0x08:  # Arcade: YM2151 FM 1..8 (0..7), SegaPCM 1..5 (8..12)
+        if sid == DMF_SYSTEM_ARCADE:  # Arcade: YM2151 FM 1..8 (0..7), SegaPCM 1..5 (8..12)
             return "SegaPCM" if channel >= 8 else "YM2151"
-        if sid in (0x09, 0x49):
+        if sid in (DMF_SYSTEM_NEOGEO, DMF_SYSTEM_NEOGEO_EXT):
             return "YM2610"
-        if sid == 0x0A:  # MSX2: AY-3-8910 PSG 1..3 (0..2), Konami SCC 1..5 (3..7)
+        if sid == DMF_SYSTEM_MSX2:  # MSX2: AY-3-8910 PSG 1..3 (0..2), Konami SCC 1..5 (3..7)
             return "SCC" if channel >= 3 else "AY-3-8910"
-        if sid == 0x01:
+        if sid == DMF_SYSTEM_YMU759:
             return "YMU759"
         return self.system or None
 
@@ -245,21 +264,30 @@ class DMFSong(Song):
         del subsong_idx
         sid = self.system_id
         ceiling: int | None = None
-        if sid == 0x02:
+        if sid == DMF_SYSTEM_GENESIS:
             ceiling = 15 if channel >= 6 else 127
-        elif sid == 0x42:
+        elif sid == DMF_SYSTEM_GENESIS_EXT:
             ceiling = 15 if channel >= 9 else 127
-        elif sid in (0x03, 0x43, 0x04, 0x06, 0x46, 0x07, 0x47, 0x0A):
+        elif sid in (
+            DMF_SYSTEM_SMS,
+            DMF_SYSTEM_SMS_OPLL,
+            DMF_SYSTEM_GB,
+            DMF_SYSTEM_NES,
+            DMF_SYSTEM_NES_VRC7,
+            DMF_SYSTEM_C64_8580,
+            DMF_SYSTEM_C64_6581,
+            DMF_SYSTEM_MSX2,
+        ):
             ceiling = 15
-        elif sid == 0x05:
+        elif sid == DMF_SYSTEM_PCE:
             ceiling = 31
-        elif sid == 0x86:
+        elif sid == DMF_SYSTEM_NES_FDS:
             ceiling = 32 if channel >= 5 else 15
-        elif sid in (0x01, 0x08):
+        elif sid in (DMF_SYSTEM_YMU759, DMF_SYSTEM_ARCADE):
             ceiling = 127
-        elif sid == 0x09:
+        elif sid == DMF_SYSTEM_NEOGEO:
             ceiling = 127 if channel < 4 else (15 if channel < 7 else 31)
-        elif sid == 0x49:
+        elif sid == DMF_SYSTEM_NEOGEO_EXT:
             ceiling = 127 if channel < 7 else (15 if channel < 10 else 31)
         eff_scale = scale if ceiling is None else ceiling
         return super()._normalize_midi_volume(0, channel, volume, eff_scale)
@@ -282,29 +310,32 @@ class DMFSong(Song):
         sid = self.system_id
         shift = 0
         if (
-            (sid == 0x02 and channel >= 6)
-            or (sid == 0x42 and channel >= 9)
-            or sid == 0x03
-            or (sid == 0x43 and channel < 4)
+            (sid == DMF_SYSTEM_GENESIS and 6 <= channel <= 8)
+            or (sid == DMF_SYSTEM_GENESIS_EXT and 9 <= channel <= 11)
+            or (sid in (DMF_SYSTEM_SMS, DMF_SYSTEM_SMS_OPLL) and channel < 3)
         ):
-            shift = 24  # SN76489 PSG
-        elif (sid in (0x06, 0x46, 0x86) and channel in (0, 1)) or sid == 0x05:
-            shift = 12  # NES 2A03 Pulse 1 & 2 or PC Engine HuC6280
-        elif (sid == 0x86 and channel == 5) or (sid == 0x04 and channel == 2):
-            shift = -12  # NES FDS or Game Boy Wave CH3
+            shift = 24  # SN76489 tone channels only (never Noise)
+        elif (
+            (sid in (DMF_SYSTEM_NES, DMF_SYSTEM_NES_VRC7, DMF_SYSTEM_NES_FDS) and channel in (0, 1))
+            or (sid == DMF_SYSTEM_NES_FDS and channel == 5)
+            or sid == DMF_SYSTEM_PCE
+        ):
+            shift = 12  # NES 2A03 Pulse 1 & 2, DMF FDS (+12 st), or PC Engine HuC6280
+        elif sid == DMF_SYSTEM_GB and channel == 2:
+            shift = -12  # Game Boy Wave CH3
         midi = abs_semi + 12 + shift
         return eff_note, midi if 0 <= midi <= 127 else None
 
     def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
         del subsong_idx
         sid = self.system_id
-        if sid == 0x02:
+        if sid == DMF_SYSTEM_GENESIS:
             return channel == 9
-        if sid == 0x42:
+        if sid == DMF_SYSTEM_GENESIS_EXT:
             return channel == 12
-        if sid in (0x03, 0x43, 0x04):
+        if sid in (DMF_SYSTEM_SMS, DMF_SYSTEM_SMS_OPLL, DMF_SYSTEM_GB):
             return channel == 3
-        if sid in (0x06, 0x46, 0x86):
+        if sid in (DMF_SYSTEM_NES, DMF_SYSTEM_NES_VRC7, DMF_SYSTEM_NES_FDS):
             return channel in (3, 4)
         return False
 
@@ -457,7 +488,7 @@ class DMFSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
         load_dmf_into(self, raw)

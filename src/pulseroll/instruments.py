@@ -114,7 +114,7 @@ def _is_probable_instrument_prefix(name: str, data: bytes) -> bool:
 def _read_instrument_source_bytes(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
     max_raw_bytes: int | None = None,
     detected_container: list[str] | None = None,
@@ -140,7 +140,7 @@ def _read_instrument_source_bytes(
 def _unwrap_instrument_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> bytes:
     """Unwrap compressed single-instrument bytes (used by per-class ``from_bytes``)."""
@@ -149,7 +149,7 @@ def _unwrap_instrument_bytes(
     raw = _io.as_payload(data)
     unwrapped = _containers.unwrap_bytes(
         raw,
-        filename=os.fsdecode(filename),
+        filename=_io.coerce_filename(filename),
         max_decompressed_bytes=limit,
         classifier=_is_probable_instrument_prefix,
         known_extensions=_known_instrument_extensions(),
@@ -324,7 +324,7 @@ def _detect_instrument_stream(
 def detect_instrument_format(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> str | None:
     """Detect standalone chip instrument/patch format from a path or readable binary stream.
@@ -345,12 +345,12 @@ def detect_instrument_format(
 def detect_instrument_format_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> str | None:
     """Detect standalone chip instrument/patch format from raw in-memory bytes."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    return _detect_from_data(os.fsdecode(filename), _io.as_payload(data), max_decompressed_bytes=limit)
+    return _detect_from_data(_io.coerce_filename(filename), _io.as_payload(data), max_decompressed_bytes=limit)
 
 
 def _probe_instrument_stream(
@@ -402,7 +402,7 @@ def _probe_instrument_stream(
 def probe_instrument(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> InstrumentProbeResult:
     """Inspect a standalone instrument or patch file/stream without raising on format errors.
@@ -424,19 +424,19 @@ def probe_instrument(
 def probe_instrument_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> InstrumentProbeResult:
     """Inspect an in-memory standalone instrument or patch payload."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = os.fsdecode(filename)
+    name = _io.coerce_filename(filename)
     return _probe_data(name, _io.as_payload(data), name, max_decompressed_bytes=limit)
 
 
 def load_instrument(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Any:
     """Auto-detect and load a standalone chip instrument or patch bank.
@@ -475,7 +475,7 @@ def load_instrument(
 def load_instrument_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Any:
     """Auto-detect and load a standalone chip instrument or patch bank from in-memory bytes."""

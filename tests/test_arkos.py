@@ -295,3 +295,40 @@ def test_arkos_copy_pickle_export_midi_ascii_and_cli(capsys: pytest.CaptureFixtu
         rc = cli_main(args)
         assert rc == 0
         assert capsys.readouterr().out.strip() != ""
+
+
+# regression #217
+from pulseroll import ARKOS_DEFAULT_DIGIDRUM_NOTE, ArkosSampleData, load_song_from_bytes  # noqa: E402
+
+
+def test_217_arkos_default_digidrum_note_72() -> None:
+    assert ARKOS_DEFAULT_DIGIDRUM_NOTE == 72
+
+    # Missing <digiNote> loads as 72 and omits <digiNote> on canonical AT3 save
+    aks = ArkosSong(n_rows=16)
+    aks.instruments.append(
+        ArkosInstrument(
+            name="Kick",
+            instrument_type="sample",
+            sample=ArkosSampleData(pcm_u8=b"\x80" * 64),
+        )
+    )
+    assert aks.instruments[1].sample is not None
+    assert aks.instruments[1].sample.digidrum_note == 72
+    xml_bytes = aks.to_bytes(compressed=False)
+    assert b"<digiNote>" not in xml_bytes
+    rt = load_song_from_bytes(xml_bytes, filename="digi.aks")
+    assert isinstance(rt, ArkosSong)
+    assert rt.instruments[1].sample is not None
+    assert rt.instruments[1].sample.digidrum_note == 72
+
+    # Explicit non-default digidrum_note is preserved in XML
+    aks.instruments[1].sample.digidrum_note = 60
+    xml_custom = aks.to_bytes(compressed=False)
+    assert b"<digiNote>60</digiNote>" in xml_custom
+    rt_custom = load_song_from_bytes(xml_custom, filename="digi60.aks")
+    assert isinstance(rt_custom, ArkosSong)
+    assert rt_custom.instruments[1].sample is not None
+    assert rt_custom.instruments[1].sample.digidrum_note == 60
+
+

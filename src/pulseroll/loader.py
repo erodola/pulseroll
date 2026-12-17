@@ -16,7 +16,7 @@ __all__ = ["load_song", "load_song_from_bytes"]
 def load_song(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Song:
     """Detect the module format, instantiate the matching :class:`Song` subclass, and load it.
@@ -66,7 +66,7 @@ def load_song(
 def load_song_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> Song:
     """Load a chip-tracker module (or compressed single-module container) from in-memory bytes."""

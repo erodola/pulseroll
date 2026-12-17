@@ -307,3 +307,26 @@ def test_audit_regressions_furnace_roundtrip_timing_and_validation() -> None:
     bad_macro.instruments = [FurnaceInstrument(name="BadMA", macros=[FurnaceMacro(code=0, data=[0] * 256)])]
     with pytest.raises(FormatError):
         bad_macro.to_bytes()
+
+
+# regression #225
+def test_furnace_preserves_time_base_and_raw_tick_rate_across_roundtrip() -> None:
+    fur = FurnaceSong(n_rows=16, tick_hz=800.0 / 6.0, compressed=False)
+    fur.subsongs[0].time_base = 5
+    fur.subsongs[0]._raw_tick_hz = 800.0
+    fur.subsongs[0]._folded_tick_hz = fur.subsongs[0].tick_hz
+    raw = fur.to_bytes()
+    rt = FurnaceSong.from_bytes(raw)
+    assert rt.subsongs[0].time_base == 5
+    assert rt.subsongs[0].raw_tick_hz == pytest.approx(800.0, rel=1e-6)
+    assert rt.subsongs[0].tick_hz == pytest.approx(800.0 / 6.0, rel=1e-5)
+    raw2 = rt.to_bytes()
+    assert raw2 == raw
+    assert rt.diff(FurnaceSong.from_bytes(raw2)) == []
+
+    # Editing sub.tick_hz updates serialized raw rate accordingly (still preserving time_base)
+    rt.subsongs[0].tick_hz = 50.0
+    rt2 = FurnaceSong.from_bytes(rt.to_bytes())
+    assert rt2.subsongs[0].time_base == 5
+    assert rt2.subsongs[0].raw_tick_hz == pytest.approx(300.0, rel=1e-6)
+    assert rt2.subsongs[0].tick_hz == pytest.approx(50.0, rel=1e-5)

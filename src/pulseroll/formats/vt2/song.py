@@ -396,7 +396,7 @@ class VT2Song(Song):
         return mapping
 
     def remove_unused_instruments(self) -> dict[int, int]:
-        """Remove unreferenced sparse :class:`VT2Sample` slots (1-based ``index``) and renumber cells."""
+        """Compact referenced :class:`VT2Sample` slots into 1..N, clearing remaining slots in the 31-sample bank."""
         used: set[int] = set()
         for idx in range(len(self.subsongs)):
             used.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
@@ -408,6 +408,8 @@ class VT2Song(Song):
         for new_0based, smp in enumerate(kept):
             remap[smp.index - 1] = new_0based
             smp.index = new_0based + 1
+        while len(kept) < self.MAX_INSTRUMENTS:
+            kept.append(VT2Sample(index=len(kept) + 1))
         self.instruments = kept
         self._remap_track_instruments(lambda ins: remap.get(ins) if ins in existing_0based else ins)
         return remap
@@ -1018,7 +1020,7 @@ class VT2Song(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
         load_vt2_into(self, raw)

@@ -4,6 +4,35 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.5] - 2026-12-17
+
+Pre-`v1.7.0` stabilization, `lint/` modularization, pitch/MIDI/codec/HTML polish, and docs/benchmarks refresh (`#224`–`#227`).
+
+### Fixed
+- **Pitch & MIDI parity follow-up (`#224`)**:
+  - Corrected Furnace FDS (`0x8A`) and DefleMask NES+FDS (`0x86` ch 5) sounding-pitch shift to `+12 st` (only FamiTracker `.ftm` FDS is `-12 st`).
+  - Removed Furnace `T6W28` (`0xBF`) from the SN76489 `+24 st` shift (`0 st`, `A-4 = 440.37 Hz = MIDI 69`).
+  - Scoped the SN76489 `+24 st` shift strictly to tone channels (`local_ch < 3` on Furnace; `6..8` on DMF Genesis, `9..11` on DMF Genesis Ext., `0..2` on DMF SMS/SMS+OPLL) so Noise triggers are never pushed above MIDI 127 and dropped.
+  - Added distinct GM percussion key mapping (`Song._gm_percussion_key()`) under `gm_percussion=True` for YM2608/YM2610/YM2610B rhythm (`BD/SD/TOP/HH/TOM/RIM` -> `36/38/49/42/45/37`) and OPL/OPLL/A2M drums (`BD/SD/TOM/TOP/HH` -> `36/38/45/49/42`), and resolved cross-track same-pitch overlaps on shared GM Channel 10 (`midi_ch=9`).
+- **HTML Report, Codec & Mutation fixes (`#225`)**:
+  - Fixed `html_report.py` `selectSubsong()` zoom button `.active` state desync by syncing `[data-zoom]` buttons with `activeZoom`.
+  - Extended `html_report.py` channel labels, piano-roll channel toggle pills (`piano_roll_channels`), and unpitched fallback SVG lane layout to cover virtual channels (Arkos `event_tracks` `"Digidrum"` and VT2 TurboSound `"AY2 A/B/C"`).
+  - Normalized Vortex Tracker II (`VT2Song`) to canonical 15-ornament / 31-sample banks on load and padded cleared slots in `remove_unused_instruments()`, restoring 1st-roundtrip `song.diff(reloaded) == []`.
+  - Fixed pre-v11 (`format_version <= 10`) `LSDJInstrument.from_raw_bytes()` ADSR decoding so cleared slots in `LSDJSong.remove_unused_instruments()` no longer pick up bogus `sustain_level=13` on round-trip.
+  - Skipped non-melodic channels in default `Song.transpose()` for `UGESong` (CH4 Noise) and `LSDJSong` (CH4 Noise and explicit/inherited `kit`/`noise` instrument cells), preventing out-of-range transpose crashes on Noise/KIT notes.
+  - Preserved Furnace `INFO`/`SONG` `time_base` and unfolded `raw_tick_hz` on `FurnaceSubsong` across round-trips while keeping effective `tick_hz` accurate for playback timing.
+
+### Changed & Refactored
+- **Modularized `pulseroll.lint` & centralized chip/system IDs (`#226`)**:
+  - Split `src/pulseroll/lint.py` into the `src/pulseroll/lint/` subpackage (`__init__.py`, `models.py`, `helpers.py`, `general.py`, `nes.py`, `gameboy.py`, `megadrive.py`, `sid.py`, `psg.py`), preserving 100% SemVer compatibility and PEP 562 lazy import; also scoped `_check_ggsound` sequence checks to `seq.chip == "2a03"`.
+  - Centralized Furnace chip IDs/families in `formats/furnace/chips.py` (`FUR_CHIP_*`, `FUR_*_CHIP_IDS`), added `FurnaceSong._resolve_channel_chip()`, and reused canonical `DMF_SYSTEM_*` / `FUR_CHIP_*` constants across `formats/dmf/song.py`, `formats/furnace/song.py`, and `pulseroll/lint/`.
+  - Accepted `filename: str | os.PathLike[str] | None = None` across loader, prober, instrument, and format `from_bytes`/`from_file`/`load` APIs (treating `None` as `""`).
+  - Consolidated `tests/test_v161_hotfix.py`–`tests/test_v164_hotfix.py` into their domain test modules with `# regression #NNN` annotations.
+- **Docs, README & Benchmarks refresh (`#227`)**:
+  - Updated `docs/timing.md` (VT2 default `IntFreq=48828`, GT2 `ad == 2` funktempo, hardware sounding-pitch & GM percussion parity summary), `docs/formats.md`, and `docs/usage.md` (`gm_percussion`, `max_notes`/`--max-notes`, CLI description).
+  - Updated `benchmarks/micro.py` and `benchmarks/README.md` to cover all 13 formats (`lsdj`, `uge`, `arkos` added) and 20 operations (`to_dict`, `to_midi`, `lint`, `to_html` added).
+  - Refreshed `README.md` to highlight the 12-profile Linter and Offline HTML Reports with sample CLI output and streamlined the 13-format capability matrix.
+
 ## [1.6.4] - 2026-12-17
 
 Cross-format native-engine, real-browser, and compiler ground-truth parity fixes (`#217`–`#222`).

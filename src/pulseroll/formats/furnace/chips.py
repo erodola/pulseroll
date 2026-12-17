@@ -6,12 +6,106 @@ from dataclasses import dataclass
 
 __all__ = [
     "CHIP_TABLE",
+    "FUR_CHIP_5E01",
+    "FUR_CHIP_AY8910",
+    "FUR_CHIP_AY8930",
+    "FUR_CHIP_C64_6581",
+    "FUR_CHIP_C64_8580",
+    "FUR_CHIP_C64_PCM",
+    "FUR_CHIP_FDS",
+    "FUR_CHIP_GB",
+    "FUR_CHIP_MMC5",
+    "FUR_CHIP_N163",
+    "FUR_CHIP_NES",
+    "FUR_CHIP_PCE",
+    "FUR_CHIP_SID2",
+    "FUR_CHIP_SID3",
+    "FUR_CHIP_SN76489",
+    "FUR_CHIP_T6W28",
+    "FUR_CHIP_VRC6",
+    "FUR_CHIP_VRC7",
+    "FUR_CHIP_YM2612",
+    "FUR_CHIP_YM2612_CSM",
+    "FUR_CHIP_YM2612_DUALPCM",
+    "FUR_CHIP_YM2612_DUALPCM_EXT",
+    "FUR_CHIP_YM2612_EXT",
+    "FUR_CHIP_YM2612_XGM",
+    "FUR_CHIP_YM2612_XGM_EXT",
+    "FUR_CHIP_ZX_BEEPER",
+    "FUR_NES_BASE_CHIP_IDS",
+    "FUR_NES_CHIP_IDS",
+    "FUR_PSG_CHIP_IDS",
+    "FUR_SID_CHIP_IDS",
+    "FUR_YM2612_CHIP_IDS",
+    "FUR_YM2612_EXT_CHIP_IDS",
     "FurnaceChip",
     "LEGACY_COMPOUND_CHIPS",
     "chip_channel_count",
     "chip_name",
     "expand_legacy_chip",
 ]
+
+# Canonical Furnace sound-chip IDs (shared across FurnaceSong and pulseroll.lint)
+FUR_CHIP_SN76489 = 0x03              # 4 ch: 3 tone + 1 noise
+FUR_CHIP_GB = 0x04                   # 4 ch: PU1, PU2, WAV, NOI
+FUR_CHIP_PCE = 0x05                  # 6 ch: HuC6280
+FUR_CHIP_NES = 0x06                  # 5 ch: PU1, PU2, TRI, NOI, DPCM
+FUR_CHIP_C64_8580 = 0x07             # 3 ch
+FUR_CHIP_C64_6581 = 0x47             # 3 ch
+FUR_CHIP_AY8910 = 0x80               # 3 ch
+FUR_CHIP_YM2612 = 0x83               # 6 ch
+FUR_CHIP_VRC6 = 0x88                 # 3 ch
+FUR_CHIP_FDS = 0x8A                  # 1 ch
+FUR_CHIP_MMC5 = 0x8B                 # 3 ch
+FUR_CHIP_N163 = 0x8C                 # 1..8 ch
+FUR_CHIP_AY8930 = 0x9A               # 3 ch
+FUR_CHIP_VRC7 = 0x9D                 # 6 ch
+FUR_CHIP_ZX_BEEPER = 0x9F            # 6 ch
+FUR_CHIP_YM2612_EXT = 0xA0           # 9 ch (Ch3 ext 4 ops + FM4..6)
+FUR_CHIP_YM2612_DUALPCM_EXT = 0xBD   # 11 ch (Extended Ch3 + DualPCM)
+FUR_CHIP_YM2612_DUALPCM = 0xBE       # 7 ch (standard + DualPCM)
+FUR_CHIP_T6W28 = 0xBF                # 4 ch (Neo Geo Pocket PSG)
+FUR_CHIP_YM2612_CSM = 0xC1           # 10 ch
+FUR_CHIP_YM2612_XGM = 0xDD           # 9 ch
+FUR_CHIP_YM2612_XGM_EXT = 0xDF       # 13 ch
+FUR_CHIP_C64_PCM = 0xE2              # 4 ch (3 SID + 1 PCM)
+FUR_CHIP_SID2 = 0xF0                 # 3 ch
+FUR_CHIP_5E01 = 0xF1                 # 5 ch (NES clone)
+FUR_CHIP_SID3 = 0xF5                 # 7 ch
+
+FUR_NES_BASE_CHIP_IDS: frozenset[int] = frozenset({FUR_CHIP_NES, FUR_CHIP_5E01})
+FUR_NES_CHIP_IDS: frozenset[int] = frozenset({
+    FUR_CHIP_NES,
+    FUR_CHIP_5E01,
+    FUR_CHIP_VRC6,
+    FUR_CHIP_FDS,
+    FUR_CHIP_MMC5,
+    FUR_CHIP_N163,
+    FUR_CHIP_VRC7,
+})
+FUR_YM2612_CHIP_IDS: frozenset[int] = frozenset({
+    FUR_CHIP_YM2612,
+    FUR_CHIP_YM2612_EXT,
+    FUR_CHIP_YM2612_DUALPCM,
+    FUR_CHIP_YM2612_DUALPCM_EXT,
+    FUR_CHIP_YM2612_CSM,
+    FUR_CHIP_YM2612_XGM,
+    FUR_CHIP_YM2612_XGM_EXT,
+})
+FUR_YM2612_EXT_CHIP_IDS: frozenset[int] = frozenset({
+    FUR_CHIP_YM2612_EXT,
+    FUR_CHIP_YM2612_DUALPCM_EXT,
+    FUR_CHIP_YM2612_CSM,
+    FUR_CHIP_YM2612_XGM_EXT,
+})
+FUR_SID_CHIP_IDS: frozenset[int] = frozenset({
+    FUR_CHIP_C64_8580,
+    FUR_CHIP_C64_6581,
+    FUR_CHIP_C64_PCM,
+    FUR_CHIP_SID2,
+    FUR_CHIP_SID3,
+})
+FUR_PSG_CHIP_IDS: frozenset[int] = frozenset({FUR_CHIP_AY8910, FUR_CHIP_AY8930})
 
 # Mapping of Furnace chip ID -> (canonical name, nominal channel count).
 CHIP_TABLE: dict[int, tuple[str, int]] = {

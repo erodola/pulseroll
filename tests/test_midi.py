@@ -150,7 +150,7 @@ def _parse_smf(data: bytes) -> _ParsedSmf:
     return _ParsedSmf(format_type=fmt, n_tracks=n_tracks, ticks_per_beat=division, tracks=tracks)
 
 
-def _assert_valid_note_pairing(smf: _ParsedSmf) -> tuple[int, float]:
+def _assert_valid_note_pairing(smf: _ParsedSmf, *, allow_ch9: bool = False) -> tuple[int, float]:
     """Verify strict Note-On/Note-Off pairing, no channel-9 hijack, and return (n_notes, max_seconds)."""
     assert smf.format_type == 1
     assert smf.n_tracks == len(smf.tracks) >= 1
@@ -178,7 +178,7 @@ def _assert_valid_note_pairing(smf: _ParsedSmf) -> tuple[int, float]:
         assert trk.name is not None and len(trk.name) > 0
         active: dict[tuple[int, int], int] = {}
         for ev in trk.events:
-            if ev.channel is not None:
+            if ev.channel is not None and not allow_ch9:
                 assert ev.channel != 9, "Melodic chip channel should skip GM percussion channel 9"
             if ev.kind == "note_on":
                 assert isinstance(ev.data, tuple) and ev.channel is not None
@@ -560,3 +560,154 @@ def test_all_real_fixtures_to_midi(fixture_path: Path) -> None:
         assert n_notes <= len(expected_events)
         expected_end = max(e.end_seconds for e in expected_events)
         assert abs(end_sec - expected_end) < 0.02
+
+
+# ---------------------------------------------------------------------------
+# Regressions folded from v1.6.4 (#220) + #224 GM percussion & Ch 10 overlap
+# ---------------------------------------------------------------------------
+
+
+from pulseroll import (  # noqa: E402
+    ArkosInstrument,
+    ArkosSampleData,
+    ArkosSong,
+    ArkosSpecialTrack,
+)
+
+
+# regression #220
+def test_220_midi_trailing_silence_noise_digidrums_and_gm_percussion() -> None:
+    # 1. Trailing silence preserved in Track 0 EOT (even on silent/short-note songs)
+    rad = RADSong()
+    rad.set_effect(0, 3, 0, Effect("D", 0))  # 4 rows @ 6 ticks / 50 Hz = 0.48s, NO notes!
+    dur_rad = rad.get_duration()
+    smf_rad = _parse_smf(rad.to_midi(bpm=120.0, ticks_per_beat=480))
+    # Track 0 EOT tick corresponds to dur_rad (0.48s @ 120 BPM * 480 PPQ = 461 ticks)
+    assert smf_rad.tracks[0].end_tick == pytest.approx(round(dur_rad * 960.0), abs=1)
+
+    ftm_tail = FTMSong(n_rows=16, speed=6, tempo=150)
+    ftm_tail.set_note(0, 0, 0, "C-4")
+    ftm_tail.set_note(0, 2, 0, "cut")  # ends at row 2, trailing silence rows 2..15!
+    dur_ftm = ftm_tail.get_duration()
+    smf_tail = _parse_smf(ftm_tail.to_midi(bpm=120.0, ticks_per_beat=480))
+    assert smf_tail.tracks[0].end_tick == pytest.approx(round(dur_ftm * 960.0), abs=1)
+    assert smf_tail.tracks[0].end_tick > smf_tail.tracks[1].end_tick
+
+    # 2. FTM 2A03 Noise notes ('0-#'..'F-#') are preserved in iter_note_events() & to_midi()
+    ftm_n = FTMSong(n_rows=8)
+    ftm_n.set_note(0, 0, 0, "C-4")
+    ftm_n.set_note(0, 0, 3, "0-#")
+    ftm_n.set_note(0, 2, 3, "F-#")
+    noise_evs = [e for e in ftm_n.iter_note_events() if e.channel == 3]
+    assert [(e.note, e.midi_note) for e in noise_evs] == [("0-#", 36), ("F-#", 51)]
+
+    # gm_percussion=True routes Noise track to GM Channel 10 (0-based 9); default False skips ch 9
+    smf_def = _parse_smf(ftm_n.to_midi(gm_percussion=False))
+    _assert_valid_note_pairing(smf_def)
+    assert all(e.channel != 9 for t in smf_def.tracks[1:] for e in t.events if e.channel is not None)
+
+    smf_gm = _parse_smf(ftm_n.to_midi(gm_percussion=True))
+    noise_trk = smf_gm.tracks[2]
+    assert any(e.kind == "note_on" and e.channel == 9 for e in noise_trk.events)
+    assert not any(e.kind == "program" for e in noise_trk.events)
+
+    # BTM Rhythm channels route to GM ch 9 when gm_percussion=True
+    btm = BambooTrackerSong(n_rows=4)
+    btm.set_note(0, 0, 0, "C-4")
+    btm.set_note(0, 0, 9, "C-4")  # Rhythm BD channel
+    smf_btm = _parse_smf(btm.to_midi(gm_percussion=True))
+    assert any(e.kind == "note_on" and e.channel == 9 for e in smf_btm.tracks[2].events)
+
+    # 3. Arkos event_tracks digidrums emitted in iter_note_events() & to_midi()
+    aks = ArkosSong(n_rows=8)
+    aks.instruments.append(
+        ArkosInstrument(name="Kick", instrument_type="sample", sample=ArkosSampleData(pcm_u8=b"\x80" * 32))
+    )
+    aks.subsongs[0].event_tracks[0] = ArkosSpecialTrack(index=0, cells={0: 1, 4: 1})
+    aks.set_note(0, 0, 0, "C-5", instrument=1)
+    digi_evs = [e for e in aks.iter_note_events() if e.chip == "Digidrum"]
+    assert len(digi_evs) == 2
+    assert all(e.midi_note == 72 and e.instrument == 1 and e.channel == 3 for e in digi_evs)
+    smf_aks = _parse_smf(aks.to_midi(gm_percussion=True))
+    assert smf_aks.tracks[-1].name == "Digidrum"
+    assert any(e.kind == "note_on" and e.channel == 9 for e in smf_aks.tracks[-1].events)
+
+
+# regression #224
+def test_224_gm_percussion_voice_keys_and_ch10_overlap_resolution() -> None:
+    # 1. BambooTracker YM2608 Rhythm channels 9..14 map to BD/SD/TOP/HH/TOM/RIM (36, 38, 49, 42, 45, 37)
+    btm = BambooTrackerSong(n_rows=8)
+    for offset in range(6):
+        btm.set_note(0, 0, 9 + offset, "C-4")
+    smf_btm = _parse_smf(btm.to_midi(gm_percussion=True))
+    _assert_valid_note_pairing(smf_btm, allow_ch9=True)
+    btm_keys = [
+        e.data[0]
+        for trk in smf_btm.tracks[1:]
+        for e in trk.events
+        if e.kind == "note_on" and e.channel == 9 and isinstance(e.data, tuple)
+    ]
+    assert btm_keys == [36, 38, 49, 42, 45, 37]
+
+    # 2. Furnace YM2608 (0x8E) rhythm & OPL3 Drums (0xA4) map to distinct GM keys
+    fur_opna = FurnaceSong(chips=[FurnaceChip(0x8E, 16)], n_rows=8)
+    for offset in range(6):
+        fur_opna.set_note(0, 0, 9 + offset, "C-4")
+    smf_opna = _parse_smf(fur_opna.to_midi(gm_percussion=True))
+    _assert_valid_note_pairing(smf_opna, allow_ch9=True)
+    opna_keys = [
+        e.data[0]
+        for trk in smf_opna.tracks[1:]
+        for e in trk.events
+        if e.kind == "note_on" and e.channel == 9 and isinstance(e.data, tuple)
+    ]
+    assert opna_keys == [36, 38, 49, 42, 45, 37]
+
+    fur_opl = FurnaceSong(chips=[FurnaceChip(0xA4, 20)], n_rows=8)
+    for offset in range(5):
+        fur_opl.set_note(0, 0, 15 + offset, "C-4")
+    smf_opl = _parse_smf(fur_opl.to_midi(gm_percussion=True))
+    _assert_valid_note_pairing(smf_opl, allow_ch9=True)
+    opl_keys = [
+        e.data[0]
+        for trk in smf_opl.tracks[1:]
+        for e in trk.events
+        if e.kind == "note_on" and e.channel == 9 and isinstance(e.data, tuple)
+    ]
+    assert opl_keys == [36, 38, 45, 49, 42]
+
+    # 3. A2M percussion mode channels 15..19 map to BD/SD/TOM/TOP/HH (36, 38, 45, 49, 42)
+    a2m = A2MSong(n_rows=8, n_channels=20)
+    a2m.percussion_mode = True
+    for offset in range(5):
+        a2m.set_note(0, 0, 15 + offset, "C-4")
+    smf_a2m = _parse_smf(a2m.to_midi(gm_percussion=True))
+    _assert_valid_note_pairing(smf_a2m, allow_ch9=True)
+    a2m_keys = [
+        e.data[0]
+        for trk in smf_a2m.tracks[1:]
+        for e in trk.events
+        if e.kind == "note_on" and e.channel == 9 and isinstance(e.data, tuple)
+    ]
+    assert a2m_keys == [36, 38, 45, 49, 42]
+
+    # 4. Cross-track same-pitch overlaps on shared GM Channel 10 are resolved cleanly
+    ftm = FTMSong(n_rows=8)
+    ftm.set_note(0, 0, 3, "0-#")  # Noise ch 3 -> MIDI 36, rows 0..8
+    ftm.set_note(0, 2, 4, "C-2")  # DPCM ch 4 -> MIDI 36, rows 2..8 (overlaps ch 3!)
+    smf_ov = _parse_smf(ftm.to_midi(gm_percussion=True))
+    _assert_valid_note_pairing(smf_ov, allow_ch9=True)
+    # Check global channel 9 pitch 36 intervals across ALL tracks never overlap
+    ch9_spans: list[tuple[int, int]] = []
+    for trk in smf_ov.tracks[1:]:
+        active_start: int | None = None
+        for e in trk.events:
+            if e.channel == 9 and isinstance(e.data, tuple) and e.data[0] == 36:
+                if e.kind == "note_on":
+                    active_start = e.tick
+                elif e.kind == "note_off" and active_start is not None:
+                    ch9_spans.append((active_start, e.tick))
+                    active_start = None
+    ch9_spans.sort()
+    assert len(ch9_spans) == 2
+    assert ch9_spans[0][1] <= ch9_spans[1][0]

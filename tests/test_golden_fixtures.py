@@ -452,9 +452,9 @@ def test_golden_vt2_cyrillic_and_turbosound() -> None:
     b_std = s_std.to_bytes()
     r_std = load_song_from_bytes(b_std)
     assert isinstance(r_std, VT2Song)
+    assert len(s_std.ornaments) == 15 and len(s_std.instruments) == 31
     assert len(r_std.ornaments) == 15 and len(r_std.instruments) == 31
-    assert r_std.ornaments[0] == s_std.ornaments[0]
-    assert r_std.instruments[0] == s_std.instruments[0]
+    assert s_std.diff(r_std) == []
     assert b_std == r_std.to_bytes()
 
     # 2. TurboSound dual-chip .vt2 with 48-char envelope-as-note row
@@ -472,6 +472,7 @@ def test_golden_vt2_cyrillic_and_turbosound() -> None:
     assert isinstance(r_ts, VT2Song) and r_ts.second_chip is not None
     assert len(r_ts.ornaments) == 15 and len(r_ts.instruments) == 31
     assert len(r_ts.second_chip.ornaments) == 15 and len(r_ts.second_chip.instruments) == 31
+    assert s_ts.diff(r_ts) == []
     assert b_ts == r_ts.to_bytes()
 
 

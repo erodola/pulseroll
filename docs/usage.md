@@ -270,17 +270,20 @@ writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_mi
 `save_song_midi()`), using pure Python stdlib with zero external dependencies.
 
 MIDI output is built directly on `Song.iter_note_events()`, preserving tempo changes, grooves,
-virtual tempo, transposes, note cuts/delays, and loop horizons. Each chip channel is exported on its
-own named MIDI track (avoiding GM percussion channel 9), with optional Program Change (`0xCn`),
-Volume CC7 (`0xBn 07`), and fine-pitch Pitch Bend (`0xEn`) messages. Dual-chip `VT2Song` TurboSound
-modules export both Chip 1 and Chip 2 by default (`include_second_chip=True`).
+virtual tempo, transposes, note cuts/delays, trailing silence in Track 0 EOT, and loop horizons.
+Each chip channel is exported on its own named MIDI track (avoiding GM percussion channel 9 by
+default), with optional Program Change (`0xCn`), Volume CC7 (`0xBn 07`), fine-pitch Pitch Bend
+(`0xEn`), and `gm_percussion=True` (routing Noise, DPCM, YM2608/YM2610 Rhythm, OPL/OPLL/A2M
+Percussion, and Arkos Digidrums to GM Channel 10 with distinct GM drum keys and cross-track overlap
+resolution). Dual-chip `VT2Song` TurboSound modules export both Chip 1 and Chip 2 by default
+(`include_second_chip=True`).
 
 ```python
 from pulseroll import load_song
 
 song = load_song("demo.fur")
-midi_bytes = song.to_midi(max_loops=2, include_pitch_bend=True)
-song.save_midi("demo.mid", max_loops=2)
+midi_bytes = song.to_midi(max_loops=2, include_pitch_bend=True, gm_percussion=True)
+song.save_midi("demo.mid", max_loops=2, gm_percussion=True)
 ```
 
 ## Hardware & Sound-Driver Constraint Linting
@@ -314,21 +317,24 @@ if not driver_report.ok:
 
 Export any module across all 13 formats to a single portable, offline, XSS-safe `.html` file via
 `Song.to_html()` / `Song.save_html()` (or `song_to_html()` / `export_html_report()`). The generated
-report embeds all CSS, inline SVG piano roll & wavetable sparklines, interactive order/subsong
-navigation, hover/click `decode_effect()` annotations, and instrument/patch cards with zero external
+report embeds all CSS, inline zoomable SVG piano roll (capped at `max_notes=8000` by default, or
+`--max-notes` on the CLI, including virtual channels such as Arkos Digidrums and VT2 TurboSound
+Chip 2) & wavetable sparklines, interactive order/subsong navigation, hover/click `decode_effect()`
+annotations, optional bounded lint diagnostics panel, and instrument/patch cards with zero external
 network requests:
 
 ```python
 from pulseroll import export_html_report, load_song
 
 song = load_song("demo.fur")
-song.save_html("demo_report.html", include_lint="general", theme="dark")
+song.save_html("demo_report.html", include_lint="general", max_notes=8000, theme="dark")
 ```
 
-## Read-Only Inspection CLI
+## Inspection, Linting & Reporting CLI
 
-`pulseroll` ships a lightweight zero-dependency read-only inspection CLI invokable either as
-`pulseroll` (installed console script) or `python -m pulseroll`:
+`pulseroll` ships a lightweight zero-dependency CLI invokable either as `pulseroll` (installed
+console script) or `python -m pulseroll` for non-destructive inspection, structural diffing,
+hardware/driver linting, and offline HTML report export:
 
 ```bash
 # Fast bounded format/chip/header probe across files or directories (-r for recursive)
@@ -355,5 +361,5 @@ pulseroll lint --list-targets
 pulseroll lint stage1.ftm --target famitone2 --strict --json
 
 # Self-contained offline interactive HTML song report
-pulseroll html track.fur -o track_report.html --lint general
+pulseroll html track.fur -o track_report.html --lint general --max-notes 8000
 ```

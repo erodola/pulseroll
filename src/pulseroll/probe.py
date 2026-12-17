@@ -365,7 +365,7 @@ def _detect_format_stream(
 def detect_format(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> str | None:
     """Detect chip-tracker module format from a path or readable binary stream.
@@ -388,12 +388,12 @@ def detect_format(
 def detect_format_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> str | None:
     """Detect chip-tracker module format from raw in-memory bytes (including compressed containers)."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    return _detect_format_from_data(os.fsdecode(filename), _io.as_payload(data), max_decompressed_bytes=limit)
+    return _detect_format_from_data(_io.coerce_filename(filename), _io.as_payload(data), max_decompressed_bytes=limit)
 
 
 def _probe_stream(
@@ -479,7 +479,7 @@ def _probe_stream(
 def probe_file(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> ProbeResult:
     """Inspect a module file or binary stream without performing a full load.
@@ -503,10 +503,10 @@ def probe_file(
 def probe_bytes(
     data: bytes | bytearray | memoryview,
     *,
-    filename: str = "",
+    filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = 64 * 1024 * 1024,
 ) -> ProbeResult:
     """Inspect an in-memory module payload (including compressed containers) without performing a full load."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    name = os.fsdecode(filename)
+    name = _io.coerce_filename(filename)
     return _probe_data(name, _io.as_payload(data), name, max_decompressed_bytes=limit)

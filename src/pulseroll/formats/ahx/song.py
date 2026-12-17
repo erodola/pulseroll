@@ -235,7 +235,7 @@ class AHXSong(_AHXBaseSong):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         load_ahx_or_hvl(self, self._read_source_bytes(source, filename=filename), expect_hvl=False)
 
@@ -276,7 +276,7 @@ class HVLSong(_AHXBaseSong):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         load_ahx_or_hvl(self, self._read_source_bytes(source, filename=filename), expect_hvl=True)
 

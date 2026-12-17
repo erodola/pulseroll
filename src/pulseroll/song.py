@@ -700,6 +700,21 @@ class Song(ABC):
     # Bulk editing & cleanup
     # ------------------------------------------------------------------
 
+    def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
+        """Return default channel indices transposed when ``channels=None``."""
+        return set(range(self.subsongs[subsong_idx].n_channels))
+
+    def _is_transposable_cell(
+        self,
+        subsong_idx: int,
+        channel: int,
+        cell: Cell | CellView,
+        running_inst: int | None,
+    ) -> bool:
+        """Return ``True`` when ``cell`` should be shifted by default ``transpose()``."""
+        del subsong_idx, channel, cell, running_inst
+        return True
+
     def transpose(
         self,
         semitones: int,
@@ -713,9 +728,9 @@ class Song(ABC):
         """Transpose pitch notes by ``semitones`` without double-transposing shared tracks."""
         delta = validate_int(semitones, name="semitones")
         clamp_flag = validate_bool(clamp, name="clamp")
-        _, sub = self._resolve_subsong(subsong)
+        sub_idx, sub = self._resolve_subsong(subsong)
         ch_set = (
-            set(range(sub.n_channels))
+            self._default_transpose_channels(sub_idx)
             if channels is None
             else {validate_int(c, min_value=0, max_value=sub.n_channels - 1, name="channel") for c in channels}
         )
@@ -739,25 +754,40 @@ class Song(ABC):
             return
 
         # Deduplicate Track objects by identity so repeated orders / shared pools transpose once.
-        tracks_to_edit: list[Track] = []
+        tracks_to_edit: list[tuple[int, Track, int | None]] = []
         seen_ids: set[int] = set()
+        ch_running_inst: dict[int, int | None] = {}
         for o in order_set:
             for ch in ch_set:
                 t_idx = self._channel_order_track(sub, o, ch)
                 if t_idx is None or self._is_immutable_track(sub, t_idx):
                     continue
                 track = sub.get_track(ch, t_idx)
-                if track is not None and id(track) not in seen_ids:
+                if track is None:
+                    continue
+                init_inst = ch_running_inst.get(ch)
+                if id(track) not in seen_ids:
                     seen_ids.add(id(track))
-                    tracks_to_edit.append(track)
+                    tracks_to_edit.append((ch, track, init_inst))
+                cur_inst = init_inst
+                for _, cell in track.iter_nonempty():
+                    if cell.instrument is not None:
+                        cur_inst = cell.instrument
+                ch_running_inst[ch] = cur_inst
 
         # Two-pass validate then mutate so failures leave the song unchanged.
         planned: list[tuple[Track, int, str]] = []
-        for track in tracks_to_edit:
+        for ch, track, init_inst in tracks_to_edit:
+            cur_inst = init_inst
             for r, cell in track.iter_nonempty():
+                if cell.instrument is not None:
+                    cur_inst = cell.instrument
                 if not cell.note or parse_note(cell.note) is None:
                     continue
-                if ins_set is not None and cell.instrument not in ins_set:
+                if ins_set is not None:
+                    if cell.instrument not in ins_set:
+                        continue
+                elif not self._is_transposable_cell(sub_idx, ch, cell, cur_inst):
                     continue
                 shifted = note_to_semitone(cell.note) + delta
                 if shifted < self.MIN_SEMITONE or shifted > self.MAX_SEMITONE:
@@ -1206,6 +1236,11 @@ class Song(ABC):
         """Return ``True`` if ``channel`` is a noise, rhythm, DPCM, or digidrum channel."""
         del subsong_idx, channel
         return False
+
+    def _gm_percussion_key(self, subsong_idx: int, channel: int, pitch: int) -> int:
+        """Map a percussion channel note to a GM Channel 10 drum key when ``gm_percussion=True``."""
+        del subsong_idx, channel
+        return pitch
 
     def _midi_stream_source(
         self,
@@ -2191,7 +2226,7 @@ class Song(ABC):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int | None = None,
     ) -> bytes:
         if self._preloaded is not None and self._preloaded[0] is source:
@@ -2216,7 +2251,7 @@ class Song(ABC):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         """Load module data from a path or readable binary stream into this song."""
 
@@ -2236,7 +2271,7 @@ class Song(ABC):
         cls: type[TSong],
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> TSong:
         """Instantiate and load a song from a path or readable binary stream."""
@@ -2256,7 +2291,7 @@ class Song(ABC):
         cls: type[TSong],
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> TSong:
         """Instantiate and load a song from in-memory bytes."""
