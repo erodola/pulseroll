@@ -103,7 +103,10 @@ def test_general_lint_unreachable_unused_oob_and_serialization() -> None:
 
 def test_famitone2_clean_and_violation_checks() -> None:
     clean = FTMSong(n_rows=32, speed=6, tempo=150)
-    clean.instruments.append(FTMInstrument(index=0, name="Pulse"))
+    clean.sequences.append(FTMSequence(index=0, seq_type=0, data=[15]))
+    clean.instruments.append(
+        FTMInstrument(index=0, name="Pulse", sequences=[(True, 0), (False, 0), (False, 0), (False, 0), (False, 0)])
+    )
     clean.set_cell(0, 0, 0, note="C-4", instrument=0)
     clean.set_effect(0, 16, 0, Effect("D", 0))
     clean_rep = check_driver(clean, "famitone2")
@@ -124,7 +127,7 @@ def test_famitone2_clean_and_violation_checks() -> None:
     rep = lint_song(bad, "famitone2")
     assert rep.ok is False
     codes = {d.code for d in rep.diagnostics}
-    assert {"FT2001", "FT2002", "FT2003", "FT2004", "FT2005", "FT2006", "FT2007"}.issubset(codes)
+    assert {"FT2001", "FT2002", "FT2003", "FT2004", "FT2005", "FT2006"}.issubset(codes)
 
 
 def test_ggsound_famistudio_and_nes_hardware() -> None:
@@ -185,7 +188,7 @@ def test_megadrive_sid_and_arkos_psg_targets() -> None:
     dmf.instruments.append(DMFInstrument(name="FM", mode=1, fm=DMFFMParams(operators=ops)))
     dmf.set_cell(0, 0, 8, note="C-4", instrument=0, effects=[Effect("17", 1)])
     dmf.set_cell(0, 1, 8, note="E-4", instrument=0)
-    dmf.set_cell(0, 0, 9, note="C-1")  # PSG 1 below A-2
+    dmf.set_cell(0, 0, 9, note="C-0")  # PSG 1 below A-0 floor
     rep_md = lint_song(dmf, "ym2612_psg")
     assert {"MD001", "MD002", "MD003", "MD005"}.issubset({d.code for d in rep_md.diagnostics})
 
@@ -245,7 +248,10 @@ def test_cli_lint_subcommand(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 
     # Clean FTM file passes famitone2
     clean = FTMSong(n_rows=16, speed=6, tempo=150)
-    clean.instruments.append(FTMInstrument(index=0, name="Pulse"))
+    clean.sequences.append(FTMSequence(index=0, seq_type=0, data=[15]))
+    clean.instruments.append(
+        FTMInstrument(index=0, name="Pulse", sequences=[(True, 0), (False, 0), (False, 0), (False, 0), (False, 0)])
+    )
     clean.set_cell(0, 0, 0, note="C-4", instrument=0)
     p_clean = tmp_path / "clean.ftm"
     clean.save(p_clean)

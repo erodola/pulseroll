@@ -22,6 +22,7 @@ from pulseroll import (
     Effect,
     FTMDPCMSample,
     FTMInstrument,
+    FTMSequence,
     FTMSong,
     FurnaceChip,
     FurnaceInstrument,
@@ -126,7 +127,7 @@ def test_201_gen003_arkos_and_gen002_vt2_a2m_multisubsong() -> None:
 
     # Fixed-slot blank VT2 / A2M instruments must NOT trigger GEN002
     vt2 = VT2Song(n_rows=16)
-    vt2.samples = [VT2Sample(index=i) for i in range(1, 32)]
+    vt2.instruments = [VT2Sample(index=i) for i in range(1, 32)]
     vt2.set_cell(0, 0, 0, note="C-4", instrument=1)
     assert not any(d.code == "GEN002" for d in lint_song(vt2, "general").diagnostics)
 
@@ -260,7 +261,10 @@ def test_203_hugedriver_and_dmg_hardware_accuracy() -> None:
 def test_204_cli_comma_targets_sid_gt2_fst004_psg001_and_validation(tmp_path: Path) -> None:
     # Comma-separated --target and --lint in CLI
     ftm = FTMSong(n_rows=16)
-    ftm.instruments.append(FTMInstrument(index=0, name="Pulse"))
+    ftm.sequences.append(FTMSequence(index=0, seq_type=0, data=[15]))
+    ftm.instruments.append(
+        FTMInstrument(index=0, name="Pulse", sequences=[(True, 0), (False, 0), (False, 0), (False, 0), (False, 0)])
+    )
     ftm.set_cell(0, 0, 0, note="C-4", instrument=0)
     p = tmp_path / "ok.ftm"
     ftm.save(p)
