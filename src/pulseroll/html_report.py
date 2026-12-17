@@ -32,6 +32,8 @@ __all__ = [
 
 HTMLTheme = Literal["dark", "light", "auto"]
 
+_SVG_NS = "http://www.w3.org/2000/svg"
+
 _CHANNEL_PALETTE: tuple[str, ...] = (
     "#58a6ff",
     "#f78166",
@@ -48,7 +50,7 @@ _CHANNEL_PALETTE: tuple[str, ...] = (
 )
 
 
-_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def _esc(val: Any) -> str:
@@ -65,6 +67,8 @@ def _safe_json_for_script(obj: Any) -> str:
         .replace(">", "\\u003e")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
+        .replace("\ufffe", "\\ufffe")
+        .replace("\uffff", "\\uffff")
     )
 
 
@@ -75,6 +79,20 @@ def _fmt_dur(seconds: float) -> str:
     mins, rem_ms = divmod(total_ms, 60_000)
     secs = rem_ms / 1000.0
     return f"{mins}:{secs:05.2f}"
+
+
+def _fmt_tick_label(seconds: float) -> str:
+    if not math.isfinite(seconds) or seconds < 0.0:
+        return "0:00"
+    mins, secs = divmod(round(seconds), 60)
+    return f"{mins}:{secs:02d}"
+
+
+def _choose_time_tick_step(duration: float) -> float:
+    for cand in (1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0):
+        if duration / cand <= 14.0:
+            return cand
+    return max(3600.0, math.ceil((duration / 12.0) / 600.0) * 600.0)
 
 
 def _channel_color(ch: int) -> str:
@@ -103,14 +121,28 @@ def _build_piano_roll_svg(
     events: Sequence[NoteEvent],
     *,
     total_seconds: float,
+    max_seconds: float | None,
     loop_intro_seconds: float | None,
     labels: Sequence[str],
     max_notes: int = 8000,
-) -> tuple[str, bool]:
-    """Render an inline SVG piano roll (or row-grid fallback) and return ``(svg_html, is_fallback)``."""
+) -> tuple[str, bool, int, int]:
+    """Render an inline SVG piano roll (or row-grid fallback).
+
+    Returns ``(svg_html, is_fallback, rendered_count, total_count)``.
+    """
     sub = song.subsongs[sub_idx]
-    pitched = [ev for ev in events if ev.midi_note is not None][:max_notes]
-    duration = max(total_seconds, max((ev.end_seconds for ev in events), default=0.0), 0.1)
+    all_pitched = [ev for ev in events if ev.midi_note is not None]
+    pitched = all_pitched[:max_notes]
+
+    base_dur = max(total_seconds, max((ev.end_seconds for ev in events), default=0.0))
+    if max_seconds is not None:
+        if max_seconds > 0.0:
+            duration = min(base_dur, max_seconds) if base_dur > 0.0 else max_seconds
+        else:
+            duration = 0.1
+    else:
+        duration = base_dur
+    duration = max(duration, 0.1)
 
     svg_w = max(720, min(2800, int(duration * 42.0) + 96))
     left_pad = 54
@@ -132,15 +164,13 @@ def _build_piano_roll_svg(
         svg_h = int(top_pad + plot_h + bot_pad)
 
         parts: list[str] = [
-            f'<svg class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
-            f'role="img" aria-label="Piano roll timeline">'
+            f'<svg xmlns="{_SVG_NS}" class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" '
+            f'width="{svg_w}" height="{svg_h}" role="img" aria-label="Piano roll timeline">'
         ]
-        # Background
         parts.append(
             f'<rect x="{left_pad}" y="{top_pad}" width="{plot_w}" height="{plot_h:.1f}" '
             f'class="pr-bg" rx="4"/>'
         )
-        # Octave gridlines (C notes)
         for m in range(min_midi, max_midi + 1):
             if m % 12 == 0:
                 y = top_pad + (max_midi - m) * row_h
@@ -153,12 +183,7 @@ def _build_piano_roll_svg(
                     f'text-anchor="end">C-{oct_num}</text>'
                 )
 
-        # Time axis ticks
-        tick_step = 1.0
-        for cand in (1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0):
-            if duration / cand <= 14.0:
-                tick_step = cand
-                break
+        tick_step = _choose_time_tick_step(duration)
         t = 0.0
         while t <= duration + 1e-6:
             x = left_pad + (t / duration) * plot_w
@@ -167,11 +192,10 @@ def _build_piano_roll_svg(
             )
             parts.append(
                 f'<text x="{x:.1f}" y="{top_pad + plot_h + 15:.1f}" class="pr-axis-label" '
-                f'text-anchor="middle">{_esc(_fmt_dur(t)[:5])}</text>'
+                f'text-anchor="middle">{_esc(_fmt_tick_label(t))}</text>'
             )
             t += tick_step
 
-        # Loop marker
         if loop_intro_seconds is not None and 0.0 < loop_intro_seconds < duration:
             lx = left_pad + (loop_intro_seconds / duration) * plot_w
             parts.append(
@@ -181,11 +205,11 @@ def _build_piano_roll_svg(
                 f'<text x="{lx + 4:.1f}" y="{top_pad - 6}" class="pr-loop-label">LOOP</text>'
             )
 
-        # Note rectangles
         for ev in pitched:
             assert ev.midi_note is not None
-            x = left_pad + (ev.start_seconds / duration) * plot_w
-            w = max(2.0, (ev.duration_seconds / duration) * plot_w)
+            x = left_pad + (min(ev.start_seconds, duration) / duration) * plot_w
+            eff_dur = max(0.0, min(ev.end_seconds, duration) - min(ev.start_seconds, duration))
+            w = max(2.0, (eff_dur / duration) * plot_w)
             y = top_pad + (max_midi - ev.midi_note) * row_h
             h = max(2.2, row_h - 1.0)
             color = _channel_color(ev.channel)
@@ -197,12 +221,12 @@ def _build_piano_roll_svg(
                 f"ord={ev.order_idx} row={ev.row} ({ev.end_reason})"
             )
             parts.append(
-                f'<rect class="pr-note" data-ch="{ev.channel}" data-tip="{_esc(tip)}" '
+                f'<rect class="pr-note" data-ch="{ev.channel}" '
                 f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="1.5" '
                 f'fill="{color}"><title>{_esc(tip)}</title></rect>'
             )
         parts.append("</svg>")
-        return "".join(parts), False
+        return "".join(parts), False, len(pitched), len(all_pitched)
 
     # Fallback: Row-activity / channel strip timeline SVG (for unpitched/percussion/empty songs)
     n_ch = max(1, sub.n_channels)
@@ -210,8 +234,8 @@ def _build_piano_roll_svg(
     plot_h = n_ch * lane_h
     svg_h = int(top_pad + plot_h + bot_pad)
     parts = [
-        f'<svg class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
-        f'role="img" aria-label="Channel activity timeline">'
+        f'<svg xmlns="{_SVG_NS}" class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" '
+        f'width="{svg_w}" height="{svg_h}" role="img" aria-label="Channel activity timeline">'
     ]
     parts.append(
         f'<rect x="{left_pad}" y="{top_pad}" width="{plot_w}" height="{plot_h:.1f}" class="pr-bg" rx="4"/>'
@@ -227,23 +251,26 @@ def _build_piano_roll_svg(
             f'text-anchor="end">{_esc(ch_lbl[:8])}</text>'
         )
 
-    # Plot any unpitched NoteEvents if present, otherwise non-empty order cells
+    rendered = 0
+    total_count = 0
     if events:
+        total_count = len(events)
         for ev in events[:max_notes]:
-            x = left_pad + (ev.start_seconds / duration) * plot_w
-            w = max(3.0, (ev.duration_seconds / duration) * plot_w)
+            rendered += 1
+            x = left_pad + (min(ev.start_seconds, duration) / duration) * plot_w
+            eff_dur = max(0.0, min(ev.end_seconds, duration) - min(ev.start_seconds, duration))
+            w = max(3.0, (eff_dur / duration) * plot_w)
             y = top_pad + ev.channel * lane_h + 3.0
             h = lane_h - 6.0
             tip = f"{ev.note or 'event'} | ch={ev.channel} | t={ev.start_seconds:.2f}s | ord={ev.order_idx} row={ev.row}"
             parts.append(
-                f'<rect class="pr-note" data-ch="{ev.channel}" data-tip="{_esc(tip)}" '
+                f'<rect class="pr-note" data-ch="{ev.channel}" '
                 f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
                 f'fill="{_channel_color(ev.channel)}"><title>{_esc(tip)}</title></rect>'
             )
     else:
         n_ord = max(1, song._effective_n_orders(sub))
         total_slots = max(1, n_ord * max(1, sub.n_rows))
-        plotted = 0
         for o in range(n_ord):
             for ch in range(sub.n_channels):
                 tid = song._channel_order_track(sub, o, ch)
@@ -253,20 +280,21 @@ def _build_piano_roll_svg(
                 if tr is None:
                     continue
                 for r, cell in tr.iter_nonempty():
-                    if plotted >= max_notes:
-                        break
-                    plotted += 1
+                    total_count += 1
+                    if rendered >= max_notes:
+                        continue
+                    rendered += 1
                     pos = o * max(1, sub.n_rows) + r
                     x = left_pad + (pos / total_slots) * plot_w
                     y = top_pad + ch * lane_h + 4.0
                     tip = f"{cell.note or 'cell'} | ch={ch} | ord={o} row={r}"
                     parts.append(
-                        f'<rect class="pr-note" data-ch="{ch}" data-tip="{_esc(tip)}" '
+                        f'<rect class="pr-note" data-ch="{ch}" '
                         f'x="{x:.1f}" y="{y:.1f}" width="3.5" height="{lane_h - 8.0:.1f}" rx="1.5" '
                         f'fill="{_channel_color(ch)}"><title>{_esc(tip)}</title></rect>'
                     )
     parts.append("</svg>")
-    return "".join(parts), True
+    return "".join(parts), True, rendered, total_count
 
 
 def _build_wavetable_sparkline(values: Sequence[int]) -> str:
@@ -284,10 +312,31 @@ def _build_wavetable_sparkline(values: Sequence[int]) -> str:
         y = h - 3.0 - ((v - lo) / span) * (h - 6.0)
         pts.append(f"{x:.1f},{y:.1f}")
     return (
-        f'<svg class="wt-spark" viewBox="0 0 {int(w)} {int(h)}" width="{int(w)}" height="{int(h)}" '
-        f'aria-label="Wavetable preview"><polyline fill="none" stroke="currentColor" '
-        f'stroke-width="1.5" points="{" ".join(pts)}"/></svg>'
+        f'<svg xmlns="{_SVG_NS}" class="wt-spark" viewBox="0 0 {int(w)} {int(h)}" '
+        f'width="{int(w)}" height="{int(h)}" aria-label="Wavetable preview">'
+        f'<polyline fill="none" stroke="currentColor" stroke-width="1.5" points="{" ".join(pts)}"/></svg>'
     )
+
+
+def _read_wavetable_samples_non_mutating(wt_obj: Any) -> list[int]:
+    """Read wavetable samples without triggering lazy ``_pending`` mutation."""
+    dec_view = getattr(wt_obj, "_decoded_view", None)
+    if callable(dec_view):
+        try:
+            vals = dec_view()
+            return [int(x) for x in vals]
+        except Exception:
+            pass
+    to_list = getattr(wt_obj, "to_list", None)
+    if callable(to_list):
+        try:
+            return [int(x) for x in to_list()]
+        except Exception:
+            pass
+    data = getattr(wt_obj, "data", None)
+    if data is not None:
+        return [int(x) for x in data]
+    return []
 
 
 def _summarize_value(val: Any, *, max_len: int = 80) -> str:
@@ -322,6 +371,7 @@ def _extract_subsong_payload(
     max_loops: int,
     max_seconds: float | None,
     max_steps: int,
+    max_notes: int,
     include_piano_roll: bool,
     include_patterns: bool,
 ) -> dict[str, Any]:
@@ -336,6 +386,8 @@ def _extract_subsong_payload(
     pr_svg = ""
     pr_fallback = False
     n_note_events = 0
+    rendered_notes = 0
+    total_notes = 0
     if include_piano_roll:
         events = list(
             song.iter_note_events(
@@ -347,13 +399,15 @@ def _extract_subsong_payload(
             )
         )
         n_note_events = len(events)
-        pr_svg, pr_fallback = _build_piano_roll_svg(
+        pr_svg, pr_fallback, rendered_notes, total_notes = _build_piano_roll_svg(
             song,
             sub_idx,
             events,
             total_seconds=loop_info.total_seconds,
+            max_seconds=max_seconds,
             loop_intro_seconds=loop_info.intro_seconds if loop_info.loops else None,
             labels=labels,
+            max_notes=max_notes,
         )
 
     orders_data: list[dict[str, Any]] = []
@@ -397,9 +451,7 @@ def _extract_subsong_payload(
                             desc_bits.append(f"param=0x{info.param:02X}")
                             if info.x is not None and info.y is not None:
                                 desc_bits.append(f"x={info.x}, y={info.y}")
-                        eff_desc = (
-                            f"{eff_name} ({', '.join(desc_bits)})" if desc_bits else eff_name
-                        )
+                        eff_desc = f"{eff_name} ({', '.join(desc_bits)})" if desc_bits else eff_name
                         fx_list.append(
                             {
                                 "raw": raw_fx,
@@ -458,6 +510,8 @@ def _extract_subsong_payload(
         },
         "piano_roll_svg": pr_svg,
         "piano_roll_fallback": pr_fallback,
+        "piano_roll_rendered": rendered_notes,
+        "piano_roll_total": total_notes,
         "orders": orders_data,
     }
 
@@ -522,44 +576,24 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _render_instrument_cards(
+def _render_asset_block(
     song: Song,
-    sub_indices: Sequence[int],
+    inst_dicts: Sequence[dict[str, Any]],
+    wave_dicts: Sequence[dict[str, Any]],
+    wave_objs: Sequence[Any],
+    sample_dicts: Sequence[dict[str, Any]],
+    used_set: set[int],
+    *,
+    inst_objs: Sequence[Any] | None = None,
 ) -> str:
-    used_set: set[int] = set()
-    for s_idx in sub_indices:
-        used_set.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
-
-    meta_dict = song_to_dict(
-        song,
-        include_tracks=False,
-        include_timing=False,
-        include_buffers=False,
-    )
-    inst_dicts: list[dict[str, Any]] = list(meta_dict.get("instruments", ()))
-    wave_dicts: list[dict[str, Any]] = list(meta_dict.get("wavetables", ()))
-    sample_dicts: list[dict[str, Any]] = list(meta_dict.get("samples", ()))
-
-    # UGE stores instruments in 3 format-specific banks rather than song.instruments
-    if not inst_dicts and song.FORMAT_NAME == "uge":
-        fm = meta_dict.get("format_metadata", {})
-        slot = 0
-        for bank_key in ("duty_instruments", "wave_instruments", "noise_instruments"):
-            for item in fm.get(bank_key, ()):
-                if isinstance(item, dict):
-                    copy_item = dict(item)
-                    copy_item.setdefault("_slot", slot)
-                    inst_dicts.append(copy_item)
-                slot += 1
-
     parts: list[str] = []
     if inst_dicts:
-        parts.append('<div class="card-grid" id="inst-grid">')
+        parts.append('<div class="card-grid inst-grid">')
         for idx, idict in enumerate(inst_dicts):
             if "_slot" in idict:
                 slot = int(idict["_slot"])
-            elif idx < len(song.instruments):
-                slot = song._instrument_slot(idx, song.instruments[idx])
+            elif inst_objs is not None and idx < len(inst_objs):
+                slot = song._instrument_slot(idx, inst_objs[idx])
             else:
                 slot = idx
             name = str(idict.get("name") or f"Instrument {slot}")
@@ -600,20 +634,16 @@ def _render_instrument_cards(
     else:
         parts.append('<p class="muted">No instruments defined in this module.</p>')
 
-    # Wavetables section (with inline SVG waveform sparklines!)
-    if wave_dicts or song.wavetables:
+    # Wavetables section (non-mutating lazy reads for inline SVG sparklines)
+    if wave_dicts or wave_objs:
         parts.append('<h3 class="sub-heading">Wavetables</h3><div class="card-grid">')
-        count = max(len(wave_dicts), len(song.wavetables))
+        count = max(len(wave_dicts), len(wave_objs))
         for i in range(min(count, 128)):
             spark = ""
-            if i < len(song.wavetables):
-                wt_obj = song.wavetables[i]
-                try:
-                    raw_vals = list(wt_obj.to_list()) if hasattr(wt_obj, "to_list") else list(getattr(wt_obj, "data", ()))
-                    if raw_vals and all(isinstance(x, int) for x in raw_vals):
-                        spark = _build_wavetable_sparkline(raw_vals)
-                except Exception:
-                    spark = ""
+            if i < len(wave_objs):
+                raw_vals = _read_wavetable_samples_non_mutating(wave_objs[i])
+                if raw_vals:
+                    spark = _build_wavetable_sparkline(raw_vals)
             wdict = wave_dicts[i] if i < len(wave_dicts) else {}
             wname = str(wdict.get("name") or f"Wave {i:02X}")
             wlen = wdict.get("length") or wdict.get("width") or ""
@@ -646,6 +676,80 @@ def _render_instrument_cards(
         parts.append("</div>")
 
     return "".join(parts)
+
+
+def _render_instrument_cards(
+    song: Song,
+    sub_indices: Sequence[int],
+    *,
+    single_subsong: int | None,
+) -> str:
+    # Multi-project LSDJ (.sav): each subsong owns its own independent instruments & wavetables.
+    projects: Sequence[Any] | None = getattr(song, "_projects", None) if song.FORMAT_NAME == "lsdj" else None
+    if projects is not None and len(projects) > 1:
+        blocks: list[str] = []
+        for pos, s_idx in enumerate(sub_indices):
+            sub_dict = song_to_dict(
+                song,
+                subsong=s_idx,
+                include_tracks=False,
+                include_timing=False,
+                include_buffers=False,
+            )
+            proj = projects[s_idx] if s_idx < len(projects) else None
+            used_sub = set(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+            inst_dicts = list(sub_dict.get("instruments", ()))
+            wave_dicts = list(sub_dict.get("wavetables", ()))
+            wave_objs = list(getattr(proj, "wavetables", ())) if proj is not None else []
+            inst_objs = list(getattr(proj, "instruments", ())) if proj is not None else None
+            inner = _render_asset_block(
+                song,
+                inst_dicts,
+                wave_dicts,
+                wave_objs,
+                [],
+                used_sub,
+                inst_objs=inst_objs,
+            )
+            hidden_cls = " hidden" if pos > 0 else ""
+            blocks.append(f'<div class="sub-assets{hidden_cls}" data-sub-pos="{pos}">{inner}</div>')
+        return "".join(blocks)
+
+    used_set: set[int] = set()
+    for s_idx in sub_indices:
+        used_set.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+
+    meta_dict = song_to_dict(
+        song,
+        subsong=single_subsong,
+        include_tracks=False,
+        include_timing=False,
+        include_buffers=False,
+    )
+    inst_dicts = list(meta_dict.get("instruments", ()))
+    wave_dicts = list(meta_dict.get("wavetables", ()))
+    sample_dicts = list(meta_dict.get("samples", ()))
+
+    if not inst_dicts and song.FORMAT_NAME == "uge":
+        fm = meta_dict.get("format_metadata", {})
+        slot = 0
+        for bank_key in ("duty_instruments", "wave_instruments", "noise_instruments"):
+            for item in fm.get(bank_key, ()):
+                if isinstance(item, dict):
+                    copy_item = dict(item)
+                    copy_item.setdefault("_slot", slot)
+                    inst_dicts.append(copy_item)
+                slot += 1
+
+    return _render_asset_block(
+        song,
+        inst_dicts,
+        wave_dicts,
+        song.wavetables,
+        sample_dicts,
+        used_set,
+        inst_objs=song.instruments,
+    )
 
 
 def _render_lint_panel(report: LintReport) -> str:
@@ -713,8 +817,9 @@ body {
 .badge-fmt { background: var(--accent); color: #fff; border-color: transparent; text-transform: uppercase; }
 .badge-used { background: #23863633; color: var(--ok); border-color: var(--ok); }
 .badge-unused { color: var(--muted); }
-.badge-err { background: #f8514933; color: var(--err); border-color: var(--err); }
-.badge-warn { background: #d2992233; color: var(--warn); border-color: var(--warn); }
+.badge-err, .badge.sev-err { background: #f8514933; color: var(--err); border-color: var(--err); }
+.badge-warn, .badge.sev-warn { background: #d2992233; color: var(--warn); border-color: var(--warn); }
+.badge.sev-info { background: #388bfd22; color: var(--accent); border-color: var(--accent); }
 .badge-kind { color: var(--accent); }
 .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
 .stat {
@@ -733,6 +838,10 @@ body {
 .panel h2 { margin: 0; font-size: 1.1rem; }
 .sub-heading { margin: 18px 0 10px 0; font-size: 0.98rem; color: var(--muted); }
 .muted { color: var(--muted); font-size: 0.85rem; }
+.notice-banner {
+  margin-bottom: 10px; padding: 7px 12px; border-radius: 6px; font-size: 0.82rem;
+  background: #d2992222; border: 1px solid var(--warn); color: var(--warn);
+}
 .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 select, input[type="search"], button {
   background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
@@ -800,7 +909,7 @@ button.active { border-color: var(--accent); color: var(--accent); font-weight: 
 .asset-card {
   background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
 }
-.asset-card.hidden { display: none; }
+.asset-card.hidden, .sub-assets.hidden, .notice-banner.hidden { display: none; }
 .asset-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
 .asset-idx { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; color: var(--muted); }
 .asset-name { flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.9rem; }
@@ -831,6 +940,7 @@ _EMBEDDED_JS = """
   const subSel = document.getElementById("subsong-select");
   const themeBtn = document.getElementById("theme-toggle");
   const prTip = document.getElementById("pr-tip");
+  const prWarn = document.getElementById("pr-warn");
   const prHost = document.getElementById("pr-host");
   const chToggles = document.getElementById("ch-toggles");
   const ordStrip = document.getElementById("order-strip");
@@ -838,12 +948,19 @@ _EMBEDDED_JS = """
   const fxBar = document.getElementById("fx-bar");
   const statsHost = document.getElementById("stats-grid");
 
+  function effectiveTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    if (cur === "auto") {
+      return (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+    }
+    return cur;
+  }
+
   if (themeBtn) {
+    themeBtn.textContent = effectiveTheme() === "light" ? "Dark theme" : "Light theme";
     themeBtn.addEventListener("click", function () {
-      const root = document.documentElement;
-      const cur = root.getAttribute("data-theme") || "dark";
-      const next = cur === "light" ? "dark" : "light";
-      root.setAttribute("data-theme", next);
+      const next = effectiveTheme() === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", next);
       themeBtn.textContent = next === "light" ? "Dark theme" : "Light theme";
     });
   }
@@ -874,14 +991,19 @@ _EMBEDDED_JS = """
     });
   }
 
+  function rectTipText(rect) {
+    const t = rect.querySelector("title");
+    return t ? (t.textContent || "") : "";
+  }
+
   function bindPianoRoll() {
     if (!prHost) return;
     prHost.querySelectorAll(".pr-note").forEach(function (rect) {
       rect.addEventListener("mouseenter", function () {
-        if (prTip) prTip.textContent = rect.getAttribute("data-tip") || "";
+        if (prTip) prTip.textContent = rectTipText(rect);
       });
       rect.addEventListener("click", function () {
-        if (prTip) prTip.textContent = rect.getAttribute("data-tip") || "";
+        if (prTip) prTip.textContent = rectTipText(rect);
       });
     });
     applyChannelFilter();
@@ -892,6 +1014,12 @@ _EMBEDDED_JS = """
     prHost.querySelectorAll(".pr-note").forEach(function (rect) {
       const ch = Number(rect.getAttribute("data-ch"));
       rect.classList.toggle("hidden", hiddenCh.has(ch));
+    });
+  }
+
+  function resetZoomButtons() {
+    document.querySelectorAll("[data-zoom]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-zoom") === "1");
     });
   }
 
@@ -1084,15 +1212,39 @@ _EMBEDDED_JS = """
     const sub = subsongs[idx];
     renderStats(sub);
     renderChannelPills(sub);
-    if (prHost) {
+    resetZoomButtons();
+    if (prTip) {
+      prTip.textContent = sub.piano_roll_fallback
+        ? "Channel activity timeline (no pitched MIDI notes)"
+        : "Hover or click notes to inspect; click channel pills to toggle";
+    }
+    if (prWarn) {
+      if (sub.piano_roll_total > sub.piano_roll_rendered) {
+        prWarn.textContent = "Showing first " + sub.piano_roll_rendered.toLocaleString()
+          + " of " + sub.piano_roll_total.toLocaleString()
+          + " note events (increase max_notes to show all).";
+        prWarn.classList.remove("hidden");
+      } else {
+        prWarn.textContent = "";
+        prWarn.classList.add("hidden");
+      }
+    }
+    if (fxBar) {
+      fxBar.textContent = "Hover or click a highlighted effect badge in the grid below to inspect it.";
+    }
+    if (prHost && typeof sub.piano_roll_svg === "string") {
       const parser = new DOMParser();
-      const doc = parser.parseFromString(sub.piano_roll_svg || "", "image/svg+xml");
+      const doc = parser.parseFromString(sub.piano_roll_svg, "image/svg+xml");
       clearNode(prHost);
       if (doc.documentElement && doc.documentElement.tagName.toLowerCase() === "svg") {
         prHost.appendChild(document.importNode(doc.documentElement, true));
       }
       bindPianoRoll();
     }
+    document.querySelectorAll(".sub-assets").forEach(function (blk) {
+      blk.classList.toggle("hidden", Number(blk.getAttribute("data-sub-pos")) !== idx);
+    });
+    filterInsts();
     renderOrderStrip(sub);
     renderOrderTable(sub, 0);
   }
@@ -1103,27 +1255,24 @@ _EMBEDDED_JS = """
     });
   }
 
-  // Zoom controls for piano roll
   document.querySelectorAll("[data-zoom]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       const z = Number(btn.getAttribute("data-zoom")) || 1;
       const svg = prHost ? prHost.querySelector("svg") : null;
-      if (svg) {
-        const vb = svg.viewBox.baseVal;
-        if (vb && vb.width) svg.setAttribute("width", String(Math.round(vb.width * z)));
+      if (svg && svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) {
+        svg.setAttribute("width", String(Math.round(svg.viewBox.baseVal.width * z)));
       }
       document.querySelectorAll("[data-zoom]").forEach(function (b) { b.classList.remove("active"); });
       btn.classList.add("active");
     });
   });
 
-  // Instrument filter
   const instSearch = document.getElementById("inst-search");
   const instUsedOnly = document.getElementById("inst-used-only");
   function filterInsts() {
     const q = (instSearch ? instSearch.value : "").trim().toLowerCase();
     const onlyUsed = Boolean(instUsedOnly && instUsedOnly.checked);
-    document.querySelectorAll("#inst-grid .asset-card").forEach(function (card) {
+    document.querySelectorAll(".inst-grid .asset-card").forEach(function (card) {
       const blob = card.getAttribute("data-search") || "";
       const used = card.getAttribute("data-used") === "1";
       const ok = (!q || blob.indexOf(q) !== -1) && (!onlyUsed || used);
@@ -1133,7 +1282,6 @@ _EMBEDDED_JS = """
   if (instSearch) instSearch.addEventListener("input", filterInsts);
   if (instUsedOnly) instUsedOnly.addEventListener("change", filterInsts);
 
-  // Initial bindings for static SSR content
   if (subsongs.length > 0) {
     renderChannelPills(subsongs[0]);
     renderOrderStrip(subsongs[0]);
@@ -1152,6 +1300,7 @@ def song_to_html(
     max_loops: int = 1,
     max_seconds: float | None = None,
     max_steps: int = 250_000,
+    max_notes: int = 8000,
     include_piano_roll: bool = True,
     include_patterns: bool = True,
     include_instruments: bool = True,
@@ -1175,6 +1324,9 @@ def song_to_html(
         Optional maximum timeline length in seconds for the piano roll.
     max_steps:
         Maximum simulated playback rows safety bound (default ``250_000``).
+    max_notes:
+        Maximum note rectangles rendered in the SVG piano roll (default ``8000``).
+        When exceeded, a visible truncation notice is shown.
     include_piano_roll:
         Include the interactive inline SVG piano roll section.
     include_patterns:
@@ -1187,10 +1339,17 @@ def song_to_html(
     theme:
         Initial color theme: ``"dark"`` (default), ``"light"``, or ``"auto"``.
     """
+    from .song import Song as _SongBase
+
+    if not isinstance(song, _SongBase):
+        raise TypeError(f"Expected a pulseroll Song instance, got {type(song).__name__}.")
+    if title is not None and not isinstance(title, str):
+        raise TypeError(f"Expected str or None for title, got {type(title).__name__}.")
     validate_int(max_loops, min_value=1, max_value=16, name="max_loops")
     if max_seconds is not None:
         validate_float(max_seconds, min_value=0.0, name="max_seconds")
     validate_int(max_steps, min_value=1, name="max_steps")
+    validate_int(max_notes, min_value=1, name="max_notes")
     validate_bool(include_piano_roll, name="include_piano_roll")
     validate_bool(include_patterns, name="include_patterns")
     validate_bool(include_instruments, name="include_instruments")
@@ -1210,6 +1369,7 @@ def song_to_html(
             max_loops=max_loops,
             max_seconds=max_seconds,
             max_steps=max_steps,
+            max_notes=max_notes,
             include_piano_roll=include_piano_roll,
             include_patterns=include_patterns,
         )
@@ -1226,11 +1386,9 @@ def song_to_html(
     chips = song._song_chips(sub_indices)
     first_sub = sub_payloads[0] if sub_payloads else None
 
-    # Hero chip badges
     chip_badges = "".join(f'<span class="badge">{_esc(c)}</span>' for c in chips)
     tracker_badge = f'<span class="badge">{_esc(song.tracker)}</span>' if song.tracker else ""
 
-    # Subsong selector (when > 1 subsong)
     sub_select_html = ""
     if len(sub_payloads) > 1:
         opts = "".join(
@@ -1239,7 +1397,6 @@ def song_to_html(
         )
         sub_select_html = f'<label class="muted">Subsong <select id="subsong-select">{opts}</select></label>'
 
-    # Initial stats grid
     stats_html = ""
     if first_sub is not None:
         t = first_sub["timing"]
@@ -1266,7 +1423,6 @@ def song_to_html(
             for k, v in stat_pairs
         )
 
-    # Piano roll panel
     pr_panel_html = ""
     if include_piano_roll and first_sub is not None:
         pr_note = (
@@ -1274,6 +1430,15 @@ def song_to_html(
             if first_sub["piano_roll_fallback"]
             else '<span class="muted">Hover or click notes to inspect; click channel pills to toggle</span>'
         )
+        trunc_html = ""
+        if first_sub["piano_roll_total"] > first_sub["piano_roll_rendered"]:
+            trunc_msg = (
+                f"Showing first {first_sub['piano_roll_rendered']:,} of "
+                f"{first_sub['piano_roll_total']:,} note events (increase max_notes to show all)."
+            )
+            trunc_html = f'<div class="notice-banner" id="pr-warn">{_esc(trunc_msg)}</div>'
+        else:
+            trunc_html = '<div class="notice-banner hidden" id="pr-warn"></div>'
         pr_panel_html = (
             '<section class="panel" id="piano-roll-panel">'
             '<div class="panel-head"><h2>Piano Roll Timeline</h2>'
@@ -1283,13 +1448,13 @@ def song_to_html(
             '<button type="button" data-zoom="2">2×</button>'
             '<button type="button" data-zoom="3">3×</button>'
             "</div></div>"
+            f"{trunc_html}"
             '<div class="ch-toggles" id="ch-toggles"></div>'
             f'<div class="pr-scroll" id="pr-host">{first_sub["piano_roll_svg"]}</div>'
             f'<div class="pr-tip-bar" id="pr-tip">{pr_note}</div>'
             "</section>"
         )
 
-    # Pattern & order inspector panel
     pat_panel_html = ""
     if include_patterns and first_sub is not None:
         static_grid = _render_static_order_table(first_sub)
@@ -1303,10 +1468,13 @@ def song_to_html(
             "</section>"
         )
 
-    # Instruments / wavetables / samples panel
     inst_panel_html = ""
     if include_instruments:
-        cards_html = _render_instrument_cards(song, sub_indices)
+        cards_html = _render_instrument_cards(
+            song,
+            sub_indices,
+            single_subsong=sub_indices[0] if subsong is not None else None,
+        )
         inst_panel_html = (
             '<section class="panel" id="instruments-panel">'
             '<div class="panel-head"><h2>Instruments, Wavetables &amp; Samples</h2>'
@@ -1319,16 +1487,26 @@ def song_to_html(
 
     from . import __version__
 
+    # Avoid duplicating the SSR piano roll SVG inside JSON on single-subsong reports
+    json_subsongs: list[dict[str, Any]] = []
+    single_sub_mode = len(sub_payloads) <= 1
+    for sp in sub_payloads:
+        if single_sub_mode:
+            sp_json = {k: v for k, v in sp.items() if k != "piano_roll_svg"}
+        else:
+            sp_json = sp
+        json_subsongs.append(sp_json)
+
     payload_json = _safe_json_for_script(
         {
             "format": song.FORMAT_NAME,
             "title": doc_title,
             "author": author,
-            "subsongs": sub_payloads,
+            "subsongs": json_subsongs,
         }
     )
 
-    toggle_label = "Dark theme" if theme == "light" else "Light theme"
+    toggle_label = "Dark theme" if theme == "light" else ("Toggle theme" if theme == "auto" else "Light theme")
     author_line = f'<div class="muted">by {_esc(author)}</div>' if author else ""
 
     return (
@@ -1374,6 +1552,7 @@ def export_html_report(
     max_loops: int = 1,
     max_seconds: float | None = None,
     max_steps: int = 250_000,
+    max_notes: int = 8000,
     include_piano_roll: bool = True,
     include_patterns: bool = True,
     include_instruments: bool = True,
@@ -1392,6 +1571,7 @@ def export_html_report(
         max_loops=max_loops,
         max_seconds=max_seconds,
         max_steps=max_steps,
+        max_notes=max_notes,
         include_piano_roll=include_piano_roll,
         include_patterns=include_patterns,
         include_instruments=include_instruments,

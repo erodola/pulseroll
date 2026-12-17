@@ -4,7 +4,7 @@
 
 It models chip-tracker structures natively — per-channel order matrices, lazy sparse tracks, variable multi-effect columns, multi-subsong containers, frame/tick/groove playback timing, and format-native synthesis structs — with zero mandatory dependencies outside the Python standard library (NumPy is optional) and PEP 561 `py.typed` typing annotations.
 
-- [Usage guide](usage.md): probing, loading, inspection, ASCII dumps, uniform editing, per-format quick reference, lazy PCM, and diffing.
+- [Usage guide](usage.md): probing, loading, inspection, ASCII dumps, uniform editing, per-format quick reference, lazy PCM, diffing, hardware/driver linting, and interactive HTML reports.
 - [Supported formats](formats.md): format scope, 13-format summary table, and specification notes.
 - [Timing model](timing.md): frame-clock, groove, polyrhythmic tempo, and playback simulation rules.
 - [API reference](api/index.rst): all public exports, format subpackages, and the `v1.x` SemVer stability policy.

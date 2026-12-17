@@ -101,6 +101,7 @@ class ArkosSong(Song):
             supports_transposes=True,
         )
         for ch in range(n_channels):
+            sub.tracks[ch].clear()
             sub.tracks[ch][ch] = Track(n_rows)
 
         super().__init__(title=title, author=author, system="YM2149F")
@@ -545,6 +546,7 @@ class ArkosSong(Song):
             supports_transposes=True,
         )
         for ch in range(n_ch):
+            sub.tracks[ch].clear()
             sub.tracks[ch][ch] = Track(n_rows)
         self.subsongs.append(sub)
         self._refresh_system_label()

@@ -754,6 +754,7 @@ def _cmd_html(args: argparse.Namespace) -> int:
             max_loops=args.max_loops,
             max_seconds=args.max_seconds,
             max_steps=args.max_steps,
+            max_notes=args.max_notes,
             include_piano_roll=not args.no_piano_roll,
             include_patterns=not args.no_patterns,
             include_instruments=not args.no_instruments,
@@ -768,6 +769,7 @@ def _cmd_html(args: argparse.Namespace) -> int:
             max_loops=args.max_loops,
             max_seconds=args.max_seconds,
             max_steps=args.max_steps,
+            max_notes=args.max_notes,
             include_piano_roll=not args.no_piano_roll,
             include_patterns=not args.no_patterns,
             include_instruments=not args.no_instruments,
@@ -911,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_html.add_argument("--max-loops", type=int, default=1, help="Loop count rendered in piano roll (default: 1).")
     p_html.add_argument("--max-seconds", type=float, default=None, help="Maximum piano-roll timeline duration in seconds.")
     p_html.add_argument("--max-steps", type=int, default=250_000, help="Maximum simulated rows safety bound.")
+    p_html.add_argument("--max-notes", type=int, default=8000, help="Maximum SVG piano-roll note rectangles (default: 8000).")
     p_html.add_argument(
         "--theme",
         choices=("dark", "light", "auto"),

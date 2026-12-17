@@ -160,9 +160,10 @@ def test_game_boy_hugedriver_dmg_and_lsdj_sram() -> None:
     rep_huge = lint_song(uge, "hugedriver")
     assert {"HUGE003", "HUGE004", "HUGE005"}.issubset({d.code for d in rep_huge.diagnostics})
 
-    # Furnace GB with C-2 (< DMG C-3 floor) triggers DMG001 and 32 rows triggers HUGE001
+    # Furnace GB with B-1 (< DMG C-2 floor in Furnace octave convention) triggers DMG001,
+    # while C-2 is the valid 65.41 Hz hardware floor; 32 rows triggers HUGE001
     fur_gb = FurnaceSong(chips=[FurnaceChip(chip_id=0x04, channels=4)], n_rows=32)
-    fur_gb.set_cell(0, 0, 0, note="C-2")
+    fur_gb.set_cell(0, 0, 0, note="B-1")
     rep_dmg = lint_song(fur_gb, "dmg_hardware")
     assert "DMG001" in {d.code for d in rep_dmg.diagnostics}
     assert not lint_song(fur_gb, "hugedriver").ok
@@ -182,9 +183,9 @@ def test_megadrive_sid_and_arkos_psg_targets() -> None:
     dmf = DMFSong(system_id=DMF_SYSTEM_GENESIS_EXT, n_rows=16)
     ops = [DMFFMOperator(ssg_eg=0x08) for _ in range(4)]
     dmf.instruments.append(DMFInstrument(name="FM", mode=1, fm=DMFFMParams(operators=ops)))
-    dmf.set_cell(0, 0, 5, note="C-4", instrument=0, effects=[Effect("17", 1)])
-    dmf.set_cell(0, 1, 5, note="E-4", instrument=0)
-    dmf.set_cell(0, 0, 9, note="C-1")  # PSG below A-2
+    dmf.set_cell(0, 0, 8, note="C-4", instrument=0, effects=[Effect("17", 1)])
+    dmf.set_cell(0, 1, 8, note="E-4", instrument=0)
+    dmf.set_cell(0, 0, 9, note="C-1")  # PSG 1 below A-2
     rep_md = lint_song(dmf, "ym2612_psg")
     assert {"MD001", "MD002", "MD003", "MD005"}.issubset({d.code for d in rep_md.diagnostics})
 
