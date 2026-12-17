@@ -47,6 +47,9 @@ print("Orders:", len(song.orders), "Subsongs:", len(song.subsongs))
 
 # Render the active (or specified) subsong as compact tracker-style ASCII
 ascii_text = song.to_ascii(subsong=0, order_only=True, include_headers=True)
+
+# Filter to specific orders, row slices, and channels
+excerpt = song.to_ascii(orders=0, rows=slice(0, 16), channels=[0, 1])
 ```
 
 `SongView` provides `format`, `title`, `author`, `system`, `tracker`, `n_subsongs`, `n_channels`, `n_instruments`, `n_used_instruments`, `n_wavetables`, `n_samples`, and `subsongs` (a tuple of `SubsongView` objects).
@@ -90,19 +93,30 @@ All 13 `Song` subclasses can be constructed directly from scratch with format-na
 
 | Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
 |---|---|---|---|---|---|
-| `FurnaceSong` | `chips`, `n_rows`, `title`, `author`, `tick_hz`, `speeds`, `compressed` | 4 chars (`"0481"`, `"0B00"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..8` FX cols; supports `FREQ:<u32>` notes |
-| `FTMSong` | `expansion`, `n163_channels`, `n_rows`, `title`, `author`, `machine`, `speed`, `tempo`, `variant` | 3 chars (`"F06"`, `"442"`) | `"cut"`, `"release"`, `"echo"`, `"^1"`–`"^3"` | `0..15` | `1..4` FX cols; noise ch uses `"0-#"`..`"F-#"` |
-| `AHXSong` | `n_rows`, `title`, `speed_multiplier` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Shared `track_pool`; track `0` is immutable empty track; assign non-zero track first; no wire `author` |
-| `HVLSong` | `n_channels` (`4..16`), `n_rows`, `title`, `speed_multiplier`, `mixgain`, `stereo_mode` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Same shared-pool & track-`0` rules as `AHXSong`; 2 FX cols |
-| `DMFSong` | `system_id`, `n_rows`, `title`, `author`, `time_base`, `tick_time_1`, `tick_time_2`, `compressed` | 4 chars (`"0481"`, `"0906"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..4` FX cols; single subsong |
-| `VT2Song` | `n_rows`, `title`, `author`, `note_table`, `chip_freq`, `int_freq`, `speed` | 4 chars (`"1020"`, `"B006"`) | `"off"` | `1..15` | Whole-pattern orders: every order row must repeat `[p, p, p]` across all 3 channels; attach `second_chip` for 6-ch TurboSound |
-| `GoatTrackerSong` | `n_channels` (`3` or `6`), `n_rows`, `pal`, `speed_multiplier` | 3 chars (`"110"`, `"F06"`) | `"off"`, `"keyon"` | `None` (unsupported) | Shared pattern pool + native `GoatOrderList` (`order_lists`) repeats (`1..17`) & sticky transposes |
-| `BambooTrackerSong` | `song_type`, `n_rows`, `tick_frequency`, `tempo`, `speed`, `title`, `author` | 4 chars (`"0037"`, `"0F06"`) | `"off"`, `"cut"`, `"^0"`–`"^3"` | `0..255` | `1..4` FX cols; 16 (Standard) or 19 (FM3 Exp.) ch |
-| `RADSong` | `speed`, `bpm`, `slow_timer`, `description` | 3 chars (`"F06"`, `"D00"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*9`); `order_jumps` for `0x80\|target` jumps; no wire `title`/`author` |
-| `A2MSong` | `n_channels` (`1..20`), `n_rows`, `tempo`, `speed`, `flag_4op`, `title`, `author` | 3 chars (`"F06"`, `"ZC2"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*n_ch`); 2 FX cols; `order_jumps` synced across order edits |
-| `LSDJSong` | `name`, `tempo`, `format_version`, `container_format` (`"lsdsng"` / `"sav"`) | 3 chars (`"G01"`, `"H00"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`PU1`/`PU2`/`WAV`/`NOI`); Song -> Chain -> Phrase hierarchy; 64 fixed instruments, 256 4-bit waves, 32 tables/grooves; `.sav` banks hold working RAM (`subsongs[0]`) + up to 32 archived slots |
-| `UGESong` | `title`, `author`, `comment`, `ticks_per_row`, `timer_enabled`, `timer_divider` | 3 chars (`"C0F"`, `"B01"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`Duty 1`, `Duty 2`, `Wave`, `Noise`); shared 64-row pattern pool; 3×15 bank-typed `UGEInstrument` slots (`0..14` per bank; `0..44` across `song.instruments`) + v6 subpatterns; 16×32-nibble `UGEWave` wavetables; 16 routines |
-| `ArkosSong` | `title`, `author`, `composer`, `comment`, `psgs`, `initial_speed`, `replay_frequency_hz`, `n_rows` | 4 chars (`"V00F"`, `"G240"`) | `"off"` | `None` (unsupported) | Multi-PSG (`3×N` AY-3-8912 / YM2149F ch); 1–4 FX cols (lossless 12-bit via `arkos_effect()`); slot `0` reserved for RST (`"off"`), playable instruments `>= 1`; per-position variable heights, transposes, and `speed_tracks` / `event_tracks` |
+| `FurnaceSong` | `chips` (default: 5-ch NES 2A03 `[0x06]`), `n_rows`, `title`, `author`, `tick_hz`, `speeds`, `compressed` | 4 chars (`"0481"`, `"0B00"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..8` FX cols; supports `FREQ:<u32>` notes; chip IDs live in `pulseroll.formats.furnace.chips` (`FUR_CHIP_*`, `CHIP_TABLE`); starts with `instruments=[]` |
+| `FTMSong` | `expansion` (`EXP_*` bitmask from `pulseroll`), `n163_channels`, `n_rows`, `title`, `author`, `machine`, `speed`, `tempo`, `variant` | 3 chars (`"F06"`, `"442"`) | `"cut"`, `"release"`, `"echo"`, `"^1"`–`"^3"` | `0..15` | `1..4` FX cols; noise ch uses `"0-#"`..`"F-#"`; starts with `instruments=[]` |
+| `AHXSong` | `n_rows`, `title`, `speed_multiplier` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Shared `track_pool`; track `0` is immutable empty track; assign non-zero track first; no wire `author`; starts with `instruments=[]` |
+| `HVLSong` | `n_channels` (`4..16`), `n_rows`, `title`, `speed_multiplier`, `mixgain`, `stereo_mode` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Same shared-pool & track-`0` rules as `AHXSong`; 2 FX cols; starts with `instruments=[]` |
+| `DMFSong` | `system_id` (`DMF_SYSTEM_*` from `pulseroll`), `n_rows`, `title`, `author`, `time_base`, `tick_time_1`, `tick_time_2`, `compressed` | 4 chars (`"0481"`, `"0906"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..4` FX cols; single subsong; starts with `instruments=[]` |
+| `VT2Song` | `n_rows`, `title`, `author`, `note_table`, `chip_freq`, `int_freq`, `speed` | 4 chars (`"1020"`, `"B006"`) | `"off"` | `1..15` | Whole-pattern orders (`[p, p, p]`); pre-populates 31 fixed `VT2Sample` slots; attach `second_chip` for 6-ch TurboSound |
+| `GoatTrackerSong` | `n_channels` (`3` or `6`), `n_rows`, `pal`, `speed_multiplier` | 3 chars (`"110"`, `"F06"`) | `"off"`, `"keyon"` | `None` (unsupported) | Shared pattern pool + native `GoatOrderList` (`order_lists`) repeats (`1..17`) & sticky transposes; starts with `instruments=[]` |
+| `BambooTrackerSong` | `song_type`, `n_rows`, `tick_frequency`, `tempo`, `speed`, `title`, `author` | 4 chars (`"0037"`, `"0F06"`) | `"off"`, `"cut"`, `"^0"`–`"^3"` | `0..255` | `1..4` FX cols; 16 (Standard) or 19 (FM3 Exp.) ch; starts with `instruments=[]` |
+| `RADSong` | `speed`, `bpm`, `slow_timer`, `description` | 3 chars (`"F06"`, `"D00"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*9`); `order_jumps` for `0x80\|target` jumps; no wire `title`/`author`; starts with `instruments=[]` |
+| `A2MSong` | `n_channels` (`1..20`), `n_rows`, `tempo`, `speed`, `flag_4op`, `title`, `author` | 3 chars (`"F06"`, `"ZC2"`) | `"off"` | `None` (unsupported) | Whole-pattern orders (`[p]*n_ch`); 2 FX cols; `order_jumps` synced across order edits; starts with `instruments=[]` |
+| `LSDJSong` | `name`, `tempo`, `format_version`, `container_format` (`"lsdsng"` / `"sav"`) | 3 chars (`"G01"`, `"H00"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`PU1`/`PU2`/`WAV`/`NOI`); Song -> Chain -> Phrase hierarchy; pre-populates 64 fixed instruments, 256 4-bit waves, 32 tables/grooves; `.sav` banks hold working RAM (`subsongs[0]`) + up to 32 archived slots |
+| `UGESong` | `title`, `author`, `comment`, `ticks_per_row`, `timer_enabled`, `timer_divider` | 3 chars (`"C0F"`, `"B01"`) | *(none)* | `None` (unsupported) | 4 DMG ch (`Duty 1`, `Duty 2`, `Wave`, `Noise`); shared 64-row pattern pool; pre-populates 45 fixed `UGEInstrument` slots (3×15 banks) — **`set_note(..., instrument=...)` expects bank-local `0..14`** (not flat `0..44` across `song.instruments`); 16×32-nibble `UGEWave` wavetables; 16 routines |
+| `ArkosSong` | `title`, `author`, `composer`, `comment`, `psgs`, `initial_speed`, `replay_frequency_hz`, `n_rows` | 4 chars (`"V00F"`, `"G240"`) | `"off"` | `None` (unsupported) | Multi-PSG (`3×N` AY-3-8912 / YM2149F ch); 1–4 FX cols (lossless 12-bit via `arkos_effect()`); pre-populates 1 reserved RST slot at index `0` (`"off"`), playable instruments `>= 1`; per-position variable heights, transposes, and `speed_tracks` / `event_tracks` |
+
+> **Pre-populated vs empty instrument banks:** `VT2Song` (31 fixed slots), `LSDJSong` (64 fixed slots), `UGESong` (45 fixed slots: 3 banks × 15, indexed bank-locally `0..14` in `set_note()`), and `ArkosSong` (1 reserved RST slot at index `0`) pre-populate `song.instruments` on construction. All other formats start with `instruments=[]` and expect you to append instruments before referencing them.
+
+### Concert A4 (`440 Hz`) & Octave Conventions by Format
+
+Because `pulseroll` preserves each tracker's native note labels on cells while resolving **true acoustic sounding pitch** in `NoteEvent.midi_note` and `to_midi()`, concert `A4 = 440 Hz` (`MIDI 69`) maps to different tracker octaves across formats (see [Hardware Sounding-Pitch & Percussion Parity](timing.md#hardware-sounding-pitch--percussion-parity) for the full chip table):
+
+- **FamiTracker (`.ftm`/`.0cc`/`.dnm`) & Furnace (`.fur`) / DefleMask (`.dmf`) NES / VRC6 / MMC5 / HuC6280:** `A-3` = `440 Hz` (`MIDI 69`), `A-4` = `880 Hz` (`MIDI 81`) on 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280. 2A03 Triangle sounds one octave lower (`A-4` = `440 Hz`, `MIDI 69`), and FamiTracker FDS sounds two octaves lower (`A-5` = `440 Hz`, `MIDI 69`).
+- **Furnace (`.fur`) / DefleMask (`.dmf`) SN76489 (Sega PSG):** `A-2` = `440 Hz` (`MIDI 69`), `A-0` = `110 Hz` on tone channels (`+24` semitones relative to tracker notation; Noise and Neo Geo Pocket `T6W28` use `0` offset).
+- **hUGETracker (`.uge`), Little Sound DJ (`.lsdsng`/`.sav`), Arkos Tracker (`.aks`), and AdLib Tracker II (`.a2m`):** `A-5` = `440 Hz` (`MIDI 69`), `C-5` = Middle C (`MIDI 60`). On Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`), the Wave channel (`CH3`) additionally sounds 1 octave below the Pulse channels (`-12` semitones relative to tracker notation).
+- **Standard (`A-4 = 440 Hz`, `MIDI 69`):** AHX/HVL, GoatTracker 2, BambooTracker, RAD, and most non-SN76489/non-NES-Pulse Furnace/DMF chips (`YM2612`, `AY-3-8910`, `SID`, etc.). `VT2Song` depends on `note_table` and `chip_freq`.
 
 ## Multi-Subsong & Shared Track Pools
 

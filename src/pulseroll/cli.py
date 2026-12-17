@@ -620,22 +620,16 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
 
 
 def _render_song_tracks(song: Song, args: argparse.Namespace) -> str:
-    sub_idx, sub = song._resolve_subsong(args.subsong)
+    sub_idx, _sub = song._resolve_subsong(args.subsong)
     include_headers = not args.no_headers
-    if args.order is None and args.channel is None:
-        return song.to_ascii(
-            order_only=not args.all_tracks,
-            include_headers=include_headers,
-            subsong=sub_idx,
-        )
-    if args.all_tracks:
+    if args.all_tracks and (args.order is not None or args.channel is not None):
         raise ValueError("--all-tracks cannot be combined with --order or --channel.")
-    return song._render_ascii_orders(
-        sub_idx,
-        sub,
-        order=args.order,
-        channel=args.channel,
+    return song.to_ascii(
+        order_only=not args.all_tracks,
         include_headers=include_headers,
+        subsong=sub_idx,
+        orders=args.order,
+        channels=args.channel,
     )
 
 

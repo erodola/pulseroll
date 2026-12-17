@@ -1885,6 +1885,107 @@ class Song(ABC):
                         y=fx_y,
                     )
 
+    @staticmethod
+    def _normalize_ascii_orders(
+        orders: int | Sequence[int] | None,
+        eff_orders: int,
+    ) -> tuple[int, ...] | None:
+        if orders is None:
+            return None
+        if isinstance(orders, bool):
+            raise TypeError("orders must be an int or sequence of ints, not bool.")
+        if isinstance(orders, int):
+            if eff_orders == 0 or orders < 0 or orders >= eff_orders:
+                raise ValueError(f"order {orders} out of range (subsong has {eff_orders} orders).")
+            return (orders,)
+        if isinstance(orders, (str, bytes, bytearray)) or not isinstance(orders, Sequence):
+            raise TypeError(f"orders must be an int or sequence of ints, got {type(orders).__name__}.")
+        result: list[int] = []
+        for item in orders:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError(f"orders entries must be ints, got {type(item).__name__}.")
+            if eff_orders == 0 or item < 0 or item >= eff_orders:
+                raise ValueError(f"order {item} out of range (subsong has {eff_orders} orders).")
+            result.append(item)
+        return tuple(result)
+
+    @staticmethod
+    def _normalize_ascii_channels(
+        channels: int | Sequence[int] | None,
+        n_channels: int,
+    ) -> tuple[int, ...] | None:
+        if channels is None:
+            return None
+        if isinstance(channels, bool):
+            raise TypeError("channels must be an int or sequence of ints, not bool.")
+        if isinstance(channels, int):
+            if n_channels == 0 or channels < 0 or channels >= n_channels:
+                raise ValueError(f"channel {channels} out of range 0..{n_channels - 1}.")
+            return (channels,)
+        if isinstance(channels, (str, bytes, bytearray)) or not isinstance(channels, Sequence):
+            raise TypeError(f"channels must be an int or sequence of ints, got {type(channels).__name__}.")
+        result: list[int] = []
+        for item in channels:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError(f"channels entries must be ints, got {type(item).__name__}.")
+            if n_channels == 0 or item < 0 or item >= n_channels:
+                raise ValueError(f"channel {item} out of range 0..{n_channels - 1}.")
+            result.append(item)
+        if not result:
+            raise ValueError("channels must not be empty.")
+        return tuple(result)
+
+    @staticmethod
+    def _validate_ascii_rows(
+        rows: slice | Sequence[int] | None,
+    ) -> slice | tuple[int, ...] | None:
+        if rows is None:
+            return None
+        if isinstance(rows, slice):
+            if rows.step == 0:
+                raise ValueError("rows slice step cannot be zero.")
+            for part_name, part in (("start", rows.start), ("stop", rows.stop), ("step", rows.step)):
+                if part is not None and (isinstance(part, bool) or not isinstance(part, int)):
+                    raise TypeError(
+                        f"rows slice {part_name} must be int or None, got {type(part).__name__}."
+                    )
+            return rows
+        if isinstance(rows, (bool, int, str, bytes, bytearray)) or not isinstance(rows, Sequence):
+            raise TypeError(f"rows must be a slice or sequence of ints, got {type(rows).__name__}.")
+        result: list[int] = []
+        for item in rows:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise TypeError(f"rows entries must be ints, got {type(item).__name__}.")
+            if item < 0:
+                raise ValueError(f"row {item} out of range (must be >= 0).")
+            result.append(item)
+        return tuple(result)
+
+    @staticmethod
+    def _select_ascii_rows(
+        rows_spec: slice | tuple[int, ...] | None,
+        n_rows: int,
+    ) -> Sequence[int]:
+        if rows_spec is None:
+            return range(n_rows)
+        if isinstance(rows_spec, slice):
+            return range(*rows_spec.indices(n_rows))
+        for r in rows_spec:
+            if r >= n_rows:
+                raise ValueError(f"row {r} out of range 0..{n_rows - 1}.")
+        return rows_spec
+
+    @staticmethod
+    def _format_ascii_rows_desc(rows_spec: slice | tuple[int, ...]) -> str:
+        if isinstance(rows_spec, slice):
+            start_s = "" if rows_spec.start is None else str(rows_spec.start)
+            stop_s = "" if rows_spec.stop is None else str(rows_spec.stop)
+            step_s = "" if rows_spec.step is None else f":{rows_spec.step}"
+            return f"{start_s}:{stop_s}{step_s}"
+        if len(rows_spec) <= 8:
+            return ",".join(str(r) for r in rows_spec)
+        return f"{len(rows_spec)} selected"
+
     def _render_ascii_orders(
         self,
         sub_idx: int,
@@ -1892,23 +1993,22 @@ class Song(ABC):
         *,
         order: int | None = None,
         channel: int | None = None,
+        orders: int | Sequence[int] | None = None,
+        rows: slice | Sequence[int] | None = None,
+        channels: int | Sequence[int] | None = None,
         include_headers: bool = True,
     ) -> str:
-        """Render full or order/channel-filtered ASCII pattern rows without materializing sparse tracks."""
+        """Render full or order/row/channel-filtered ASCII pattern rows without materializing sparse tracks."""
         eff_orders = self._effective_n_orders(sub)
-        if order is not None:
-            if eff_orders == 0 or order < 0 or order >= eff_orders:
-                raise ValueError(f"order {order} out of range (subsong has {eff_orders} orders).")
-            order_indices: Sequence[int] = (order,)
-        else:
-            order_indices = range(eff_orders)
+        eff_orders_arg = orders if orders is not None else order
+        eff_channels_arg = channels if channels is not None else channel
 
-        if channel is not None:
-            if channel < 0 or channel >= sub.n_channels:
-                raise ValueError(f"channel {channel} out of range 0..{sub.n_channels - 1}.")
-            channels: Sequence[int] = (channel,)
-        else:
-            channels = range(sub.n_channels)
+        orders_sel = self._normalize_ascii_orders(eff_orders_arg, eff_orders)
+        channels_sel = self._normalize_ascii_channels(eff_channels_arg, sub.n_channels)
+        rows_spec = self._validate_ascii_rows(rows)
+
+        order_indices: Sequence[int] = range(eff_orders) if orders_sel is None else orders_sel
+        ch_indices: Sequence[int] = range(sub.n_channels) if channels_sel is None else channels_sel
 
         fmt_cell = self._format_cell_ascii
         empty_str = fmt_cell(_EMPTY_CELL)
@@ -1918,23 +2018,33 @@ class Song(ABC):
             title_part = f" - {self.title}" if self.title else ""
             sub_part = f" [{sub_idx}: {sub.name}]" if sub.name else f" [subsong {sub_idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
-            if order is None and channel is None:
+            if orders_sel is None and channels_sel is None and rows_spec is None:
                 lines.append(
                     f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
                     f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
                 )
             else:
-                ch_desc = f"ch {channel}" if channel is not None else f"0..{sub.n_channels - 1}"
+                if channels_sel is None:
+                    ch_desc = f"0..{sub.n_channels - 1}"
+                elif len(channels_sel) == 1:
+                    ch_desc = f"ch {channels_sel[0]}"
+                else:
+                    ch_desc = "ch " + ",".join(str(c) for c in channels_sel)
+                rows_part = (
+                    f" | Rows: {self._format_ascii_rows_desc(rows_spec)}"
+                    if rows_spec is not None
+                    else ""
+                )
                 lines.append(
-                    f"Channels: {ch_desc} | Orders: {len(order_indices)}/{eff_orders} | "
+                    f"Channels: {ch_desc} | Orders: {len(order_indices)}/{eff_orders}{rows_part} | "
                     f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
                 )
 
-        n_sel = len(channels)
-        ch_headers = self._ascii_channel_headers(sub, channels) if include_headers else None
+        n_sel = len(ch_indices)
+        ch_headers = self._ascii_channel_headers(sub, ch_indices) if include_headers else None
         tracks_banks = sub.tracks
         for o in order_indices:
-            row_tids = [self._channel_order_track(sub, o, ch) for ch in channels]
+            row_tids = [self._channel_order_track(sub, o, ch) for ch in ch_indices]
             tracks_spec = " ".join("--" if tid is None else f"{tid:02X}" for tid in row_tids)
             lines.append(f"=== Order {o:02X} [{tracks_spec}] ===")
             if all(tid is None for tid in row_tids):
@@ -1942,8 +2052,9 @@ class Song(ABC):
             row_tracks: list[Track | None] = []
             for i in range(n_sel):
                 tid = row_tids[i]
-                row_tracks.append(None if tid is None else tracks_banks[channels[i]].get(tid))
+                row_tracks.append(None if tid is None else tracks_banks[ch_indices[i]].get(tid))
             n_rows = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+            row_indices = self._select_ascii_rows(rows_spec, n_rows)
             ch_info = [
                 (
                     0 if tr is None else tr.n_rows,
@@ -1952,13 +2063,13 @@ class Song(ABC):
                 )
                 for tr in row_tracks
             ]
-            rendered_rows: list[list[str]] = []
+            rendered_rows: list[tuple[int, list[str]]] = []
             col_widths = [empty_len] * n_sel
             if ch_headers is not None:
                 for i in range(n_sel):
                     if len(ch_headers[i]) > col_widths[i]:
                         col_widths[i] = len(ch_headers[i])
-            for r in range(n_rows):
+            for r in row_indices:
                 cols: list[str] = []
                 for i in range(n_sel):
                     tr_rows, dense, sparse = ch_info[i]
@@ -1975,11 +2086,11 @@ class Song(ABC):
                     tlen = len(text)
                     if tlen > col_widths[i]:
                         col_widths[i] = tlen
-                rendered_rows.append(cols)
+                rendered_rows.append((r, cols))
             if ch_headers is not None:
                 hdr_padded = [ch_headers[i].ljust(col_widths[i]) for i in range(n_sel)]
                 lines.append("   | " + " | ".join(hdr_padded).rstrip())
-            for r, cols in enumerate(rendered_rows):
+            for r, cols in rendered_rows:
                 padded = [cols[i].ljust(col_widths[i]) for i in range(n_sel)]
                 lines.append(f"{r:02X} | " + " | ".join(padded))
         return "\n".join(lines) + "\n"
@@ -1990,13 +2101,49 @@ class Song(ABC):
         order_only: bool = True,
         include_headers: bool = True,
         subsong: int | None = None,
+        orders: int | Sequence[int] | None = None,
+        rows: slice | Sequence[int] | None = None,
+        channels: int | Sequence[int] | None = None,
     ) -> str:
-        """Render the subsong as a compact human-readable tracker ASCII table."""
+        """Render the subsong as a compact human-readable tracker ASCII table.
+
+        Parameters
+        ----------
+        order_only:
+            When ``True`` (default), render patterns in order-matrix sequence.
+            When ``False``, dump unique track definitions.
+        include_headers:
+            Include song/subsong summary and channel-header lines.
+        subsong:
+            Optional 0-based subsong index (defaults to ``current_subsong``).
+        orders:
+            Optional order index or sequence/``range`` of 0-based order indices
+            (valid when ``order_only=True``).
+        rows:
+            Optional row ``slice`` (clamped per order/track length) or explicit
+            sequence/``range`` of 0-based row indices.
+        channels:
+            Optional channel index or sequence/``range`` of 0-based channel
+            indices to include.
+        """
         order_only_flag = validate_bool(order_only, name="order_only")
         include_headers_flag = validate_bool(include_headers, name="include_headers")
         idx, sub = self._resolve_subsong(subsong)
         if order_only_flag:
-            return self._render_ascii_orders(idx, sub, include_headers=include_headers_flag)
+            return self._render_ascii_orders(
+                idx,
+                sub,
+                orders=orders,
+                rows=rows,
+                channels=channels,
+                include_headers=include_headers_flag,
+            )
+
+        if orders is not None:
+            raise ValueError("orders cannot be combined with order_only=False.")
+        channels_sel = self._normalize_ascii_channels(channels, sub.n_channels)
+        rows_spec = self._validate_ascii_rows(rows)
+        ch_set = set(channels_sel) if channels_sel is not None else None
 
         lines: list[str] = []
         fmt_cell = self._format_cell_ascii
@@ -2005,21 +2152,42 @@ class Song(ABC):
             title_part = f" - {self.title}" if self.title else ""
             sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
-            lines.append(
-                f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
-                f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
-            )
+            if channels_sel is None and rows_spec is None:
+                lines.append(
+                    f"Channels: {sub.n_channels} | Orders: {sub.n_orders} | Rows: {sub.n_rows} | "
+                    f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+                )
+            else:
+                if channels_sel is None:
+                    ch_desc = f"0..{sub.n_channels - 1}"
+                elif len(channels_sel) == 1:
+                    ch_desc = f"ch {channels_sel[0]}"
+                else:
+                    ch_desc = "ch " + ",".join(str(c) for c in channels_sel)
+                rows_part = (
+                    f" | Rows: {self._format_ascii_rows_desc(rows_spec)}"
+                    if rows_spec is not None
+                    else f" | Rows: {sub.n_rows}"
+                )
+                lines.append(
+                    f"Channels: {ch_desc} | Orders: {sub.n_orders}{rows_part} | "
+                    f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
+                )
         for ch_u, tid, tr_u in sub.iter_unique_tracks():
+            if ch_set is not None and ch_u is not None and ch_u not in ch_set:
+                continue
             ch_label = "pool" if ch_u is None else f"ch{ch_u}"
+            row_indices = self._select_ascii_rows(rows_spec, tr_u._n_rows)
             lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
             dense = tr_u._cells
             if dense is not None:
-                for r, cell in enumerate(dense):
+                for r in row_indices:
+                    cell = dense[r]
                     lines.append(f"{r:02X} | {empty_str if cell.is_empty() else fmt_cell(cell)}")
             else:
                 sparse = tr_u._sparse
                 assert sparse is not None
-                for r in range(tr_u._n_rows):
+                for r in row_indices:
                     cell_opt = sparse.get(r)
                     lines.append(f"{r:02X} | {empty_str if cell_opt is None else fmt_cell(cell_opt)}")
         return "\n".join(lines) + "\n"
