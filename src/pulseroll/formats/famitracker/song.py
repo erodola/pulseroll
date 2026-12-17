@@ -6,7 +6,7 @@ import os
 from typing import Any, BinaryIO, Literal
 
 from ... import _io
-from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
+from ..._validation import HEX_DIGITS_UPPER, parse_note, semitone_to_note, validate_int, validate_note
 from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
@@ -336,6 +336,42 @@ class FTMSong(Song):
 
     def _sample_slot(self, list_idx: int, sample: Any) -> int:
         return sample.index if isinstance(sample, FTMDPCMSample) else list_idx
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        del subsong_idx, instrument
+        # 2A03 Noise channel ('0-#'..'F-#' or '0-#1'..'F-#5'): preserve all 16 LFSR periods in MIDI 36..51
+        if len(raw_note) in (3, 4) and raw_note[1:3] == "-#" and raw_note[0].upper() in HEX_DIGITS_UPPER:
+            period = int(raw_note[0], 16)
+            return raw_note, 36 + period
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        cid = self.channel_ids[channel] if 0 <= channel < len(self.channel_ids) else channel
+        if cid in (0, 1, 5, 6, 7, 8, 9):
+            # 2A03 Pulse 1/2, VRC6 Pulse 1/2/Saw, MMC5 Pulse 1/2 sound +1 octave above tracker octave label
+            shift = 12
+        elif cid == 19:
+            # FDS sounds -1 octave below tracker octave label (A-4 = 219.7 Hz = MIDI 57)
+            shift = -12
+        else:
+            shift = 0
+        midi = abs_semi + 12 + shift
+        return eff_note, midi if 0 <= midi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        cid = self.channel_ids[channel] if 0 <= channel < len(self.channel_ids) else channel
+        return cid in (3, 4)  # 2A03 Noise, DPCM
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):

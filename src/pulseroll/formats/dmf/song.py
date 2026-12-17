@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import BinaryIO
 
-from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
+from ..._validation import HEX_DIGITS_UPPER, parse_note, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
@@ -263,6 +263,50 @@ class DMFSong(Song):
             ceiling = 127 if channel < 7 else (15 if channel < 10 else 31)
         eff_scale = scale if ceiling is None else ceiling
         return super()._normalize_midi_volume(0, channel, volume, eff_scale)
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        del subsong_idx, instrument
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        sid = self.system_id
+        shift = 0
+        if (
+            (sid == 0x02 and channel >= 6)
+            or (sid == 0x42 and channel >= 9)
+            or sid == 0x03
+            or (sid == 0x43 and channel < 4)
+        ):
+            shift = 24  # SN76489 PSG
+        elif (sid in (0x06, 0x46, 0x86) and channel in (0, 1)) or sid == 0x05:
+            shift = 12  # NES 2A03 Pulse 1 & 2 or PC Engine HuC6280
+        elif (sid == 0x86 and channel == 5) or (sid == 0x04 and channel == 2):
+            shift = -12  # NES FDS or Game Boy Wave CH3
+        midi = abs_semi + 12 + shift
+        return eff_note, midi if 0 <= midi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        sid = self.system_id
+        if sid == 0x02:
+            return channel == 9
+        if sid == 0x42:
+            return channel == 12
+        if sid in (0x03, 0x43, 0x04):
+            return channel == 3
+        if sid in (0x06, 0x46, 0x86):
+            return channel in (3, 4)
+        return False
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):

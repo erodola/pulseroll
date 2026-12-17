@@ -525,16 +525,16 @@ def test_goattracker_v093_wave2_audit_regressions() -> None:
     rt_ord = load_song_from_bytes(s_ord.to_bytes())
     assert s_ord.diff(rt_ord) == []
 
-    # 4. Instrument 63 ad == 2 initial-tempo override uses 3 ticks (no funktempo!) matching subsong.speeds
+    # 4. Instrument 63 ad == 2 initial-tempo override sets tempo = ad - 1 = 1 (funktempo 6/9 ticks per gplay.c:220-221)
     s_ad2 = GoatTrackerSong(n_rows=4, pal=True)
     s_ad2.instruments = [GoatInstrument() for _ in range(63)]
     s_ad2.instruments[62].ad = 2
     s_ad2.instruments[62].wave_ptr = 0
     rt_ad2 = load_song_from_bytes(s_ad2.to_bytes())
     assert isinstance(rt_ad2, GoatTrackerSong)
-    assert rt_ad2.subsong.speeds == [3]
-    assert [r.ticks for r in rt_ad2.iter_playback_rows()] == [3, 3, 3, 3]
-    assert rt_ad2.get_duration() == pytest.approx(12 / 50.0)
+    assert rt_ad2.subsong.speeds == [6]
+    assert [r.ticks for r in rt_ad2.iter_playback_rows()] == [6, 9, 6, 9]
+    assert rt_ad2.get_duration() == pytest.approx(30 / 50.0)
 
     # 5. Truncated headers raise TruncatedDataError; corrupt 6-ch file surfaces 6-ch error
     with pytest.raises(TruncatedDataError):

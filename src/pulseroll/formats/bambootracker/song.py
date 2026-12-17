@@ -262,6 +262,11 @@ class BambooTrackerSong(Song):
     def _sample_slot(self, list_idx: int, sample: Any) -> int:
         return sample.index if isinstance(sample, BTMADPCMSample) else list_idx
 
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        sub = self.subsongs[subsong_idx]
+        n_fm = 9 if (isinstance(sub, BTMSubsong) and sub.song_type == BTM_SONG_FM3_EXPANDED) else 6
+        return n_fm + 3 <= channel < n_fm + 9
+
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):
             if fx.code.upper() == "0P" and fx.param is not None and 0 <= fx.param <= 0xFF:

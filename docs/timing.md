@@ -52,7 +52,7 @@ song.set_note(0, 4, 0, "off")
 
 events = list(song.iter_note_events(max_loops=1))
 assert len(events) == 1
-assert events[0].note == "C-4" and events[0].midi_note == 60
+assert events[0].note == "C-4" and events[0].midi_note == 72  # NES 2A03 Pulse sounds +1 octave above tracker label
 assert events[0].end_reason == "key_off"
 ```
 

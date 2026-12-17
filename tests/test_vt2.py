@@ -135,7 +135,12 @@ def test_vt2_roundtrip_samples_ornaments_patterns_and_helpers() -> None:
     assert reloaded.get_row_noise(0, 0) == 19
     assert reloaded.get_cell_envelope(0, 0, 0) == 0x0E
     assert reloaded.get_cell_ornament(0, 0, 0) == 5
-    assert song.diff(reloaded) == []
+    assert len(reloaded.ornaments) == 15
+    assert reloaded.ornaments[0] == song.ornaments[0]
+    assert reloaded.ornaments[4] == song.ornaments[1]
+    assert len(reloaded.instruments) == 31
+    assert reloaded.instruments[0] == song.instruments[0]
+    assert reloaded.instruments[30] == song.instruments[1]
     assert raw1 == reloaded.to_bytes()
 
 
@@ -404,7 +409,8 @@ def test_vt2_spec_bounds_metadata_and_second_chip_info() -> None:
     rt = load_song_from_bytes(song.to_bytes())
     assert isinstance(rt, VT2Song)
     assert rt.order_colors == song.order_colors
-    assert rt.ornaments == song.ornaments
+    assert len(rt.ornaments) == 15
+    assert rt.ornaments[0] == song.ornaments[0]
 
     # 2. Edit-time bounds on VT2SampleLine / VT2Sample / VT2Ornament
     with pytest.raises(TypeError):
@@ -505,7 +511,11 @@ def test_vt2_bulk_editing_and_variable_pattern_lengths() -> None:
     assert [s.index for s in song.instruments] == [1, 2]
     assert song.get_cell(0, 0, 0).instrument == 0
     assert song.get_cell(0, 1, 1).instrument == 1
-    assert load_song_from_bytes(song.to_bytes()).diff(song) == []
+    rt_comp = load_song_from_bytes(song.to_bytes())
+    assert isinstance(rt_comp, VT2Song)
+    assert len(rt_comp.instruments) == 31
+    assert rt_comp.instruments[:2] == song.instruments
+    assert rt_comp.to_bytes() == song.to_bytes()
 
     # 2. remove_unused_tracks() remaps/prunes pattern_env_noise and cell_env_orn
     s_trk = VT2Song(n_rows=4)
@@ -606,7 +616,9 @@ def test_vt2_v092_wave1_audit_regressions() -> None:
     assert isinstance(s_inline, VT2Song)
     assert s_inline.info == "See tag [/Info] in text"
     rt_inline = load_song_from_bytes(s_inline.to_bytes())
-    assert s_inline.diff(rt_inline) == []
+    assert isinstance(rt_inline, VT2Song)
+    assert rt_inline.info == s_inline.info
+    assert rt_inline.to_bytes() == s_inline.to_bytes()
 
     # 2. Pattern Ornament=0 ('..0.' / '1F0F') preserved distinctly from unset '.' ('....')
     raw_orn0 = (
@@ -621,7 +633,12 @@ def test_vt2_v092_wave1_audit_regressions() -> None:
     assert s_orn0.get_cell_ornament(0, 0, 2) is None
     saved_orn0 = s_orn0.to_bytes().decode("utf-8")
     assert "C-4 1F0F ....|--- ..0. ....|--- .... ...." in saved_orn0
-    assert s_orn0.diff(load_song_from_bytes(saved_orn0.encode("utf-8"))) == []
+    rt_orn0 = load_song_from_bytes(saved_orn0.encode("utf-8"))
+    assert isinstance(rt_orn0, VT2Song)
+    assert rt_orn0.get_cell_ornament(0, 0, 0) == 0
+    assert rt_orn0.get_cell_ornament(0, 0, 1) == 0
+    assert rt_orn0.get_cell_ornament(0, 0, 2) is None
+    assert rt_orn0.to_bytes() == saved_orn0.encode("utf-8")
 
     # 3. Canonical Tne/tne sample flags emitted on save
     s_flags = VT2Song(n_rows=2)

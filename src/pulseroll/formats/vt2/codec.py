@@ -1261,18 +1261,29 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
     out.append("")
     out.append("")
 
-    # Ornaments
-    for orn in orn_list:
-        out.append(f"[Ornament{orn.index}]")
-        o_tokens = [f"L{v}" if i == orn.loop else str(v) for i, v in enumerate(orn.values)]
-        out.append(",".join(o_tokens))
+    # Ornaments (always emit canonical [Ornament1]..[Ornament15] per VT2 trfuncs.pas:2803-2815)
+    orn_by_idx = {o.index: o for o in orn_list}
+    for orn_idx in range(1, 16):
+        orn_opt = orn_by_idx.get(orn_idx)
+        out.append(f"[Ornament{orn_idx}]")
+        if orn_opt is not None:
+            o_tokens = [f"L{v}" if i == orn_opt.loop else str(v) for i, v in enumerate(orn_opt.values)]
+            out.append(",".join(o_tokens))
+        else:
+            out.append("L0")
         out.append("")
 
-    # Samples (AY synth instruments)
-    for smp in smp_list:
-        out.append(f"[Sample{smp.index}]")
-        for line_idx, line in enumerate(smp.lines):
-            out.append(_fmt_sample_line(line, is_loop=(line_idx == smp.loop)))
+    # Samples (always emit canonical [Sample1]..[Sample31] per VT2 trfuncs.pas & Arkos Tracker 3)
+    smp_by_idx = {s.index: s for s in smp_list}
+    _empty_smp_line = _fmt_sample_line(VT2SampleLine(), is_loop=True)
+    for smp_idx in range(1, 32):
+        smp_opt = smp_by_idx.get(smp_idx)
+        out.append(f"[Sample{smp_idx}]")
+        if smp_opt is not None:
+            for line_idx, line in enumerate(smp_opt.lines):
+                out.append(_fmt_sample_line(line, is_loop=(line_idx == smp_opt.loop)))
+        else:
+            out.append(_empty_smp_line)
         out.append("")
 
     # Patterns
@@ -1357,7 +1368,7 @@ def _serialize_single_vt2_module(song: VT2Song) -> str:
 
     if song.info:
         out.append("[Info]")
-        out.append(song.info)
+        out.extend(song.info.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
         out.append("[/Info]")
         out.append("")
 

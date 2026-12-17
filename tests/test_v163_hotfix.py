@@ -175,7 +175,8 @@ def test_214_gt2_packed_pattern_deduplicates_repeated_effects() -> None:
 
 
 def test_214_ggsound_compact_256b_instrument_block() -> None:
-    # vol(250, loop=-1): 5 header + 251 vol + 2*3 defaults = 262B (> 256) -> error
+    # Unattached arpeggio default is 1 byte (ENV_STOP); default vol/pitch/duty are 2 bytes ([0, ENV_STOP]).
+    # vol(250, loop=-1): 5 header + 251 vol + 2 pitch + 2 duty + 1 arp = 261B (> 256) -> error
     s1 = FTMSong(n_rows=16)
     s1.sequences.append(FTMSequence(index=0, seq_type=0, data=[15] * 250))
     s1.instruments.append(
@@ -183,9 +184,9 @@ def test_214_ggsound_compact_256b_instrument_block() -> None:
     )
     rep1 = check_driver(s1, "ggsound")
     assert rep1.ok is False
-    assert any(d.code == "GGS006" and "262 bytes" in d.message for d in rep1.errors)
+    assert any(d.code == "GGS006" and "261 bytes" in d.message for d in rep1.errors)
 
-    # vol(130) + pitch(130): 5 header + 131 + 131 + 2*2 defaults = 271B (> 256) -> error
+    # vol(130) + pitch(130): 5 header + 131 + 131 + 2 duty + 1 arp = 270B (> 256) -> error
     s2 = FTMSong(n_rows=16)
     s2.sequences.append(FTMSequence(index=0, seq_type=0, data=[15] * 130))
     s2.sequences.append(FTMSequence(index=0, seq_type=2, data=[1] * 130))
@@ -194,11 +195,11 @@ def test_214_ggsound_compact_256b_instrument_block() -> None:
     )
     rep2 = check_driver(s2, "ggsound")
     assert rep2.ok is False
-    assert any(d.code == "GGS006" and "271 bytes" in d.message for d in rep2.errors)
+    assert any(d.code == "GGS006" and "270 bytes" in d.message for d in rep2.errors)
 
-    # vol(244, loop=-1): 5 + 245 + 6 = 256B -> fits! Adding loop=0 makes 257B -> error!
+    # vol(245, loop=-1): 5 + 246 + 2 + 2 + 1 = 256B -> fits! Adding loop=0 makes 257B -> error!
     s3 = FTMSong(n_rows=16)
-    s3.sequences.append(FTMSequence(index=0, seq_type=0, data=[15] * 244, loop=-1))
+    s3.sequences.append(FTMSequence(index=0, seq_type=0, data=[15] * 245, loop=-1))
     s3.instruments.append(
         FTMInstrument(index=0, name="Exact256", sequences=[(True, 0), (False, 0), (False, 0), (False, 0), (False, 0)])
     )

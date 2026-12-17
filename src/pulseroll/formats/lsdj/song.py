@@ -1393,16 +1393,17 @@ class LSDJSong(Song):
         eff_note = semitone_to_note(abs_semi)
 
         # LSDJ note numbering: C-3 (0x01) = 65.41 Hz = MIDI 36, C-5 = MIDI 60, A-5 = MIDI 69.
-        # parse_note("C-3") gives octave*12 + semi == 36, so MIDI pitch == abs_semi (no +12 shift).
-        if 0 <= abs_semi <= 127:
-            midi: int | None = abs_semi
+        # DMG Wave CH3 (non-KIT) divides by 65,536 instead of Pulse's 131,072 (-1 octave on 1-cycle waves).
+        midi_base = (abs_semi - 12) if (channel == 2 and not is_kit) else abs_semi
+        if 0 <= midi_base <= 127:
+            midi: int | None = midi_base
         elif is_kit or is_noise:
             # Fold high KIT sample triggers / NOISE LFSR pitches into MIDI 36..83 so no hits are dropped.
-            midi = 36 + ((abs_semi - 36) % 48)
-        elif abs_semi > 127:
+            midi = 36 + ((midi_base - 36) % 48)
+        elif midi_base > 127:
             # Fold extreme high-octave melodic/WAVE kick notes (e.g. F-B / MIDI 137) down by octaves
             # into 116..127 preserving pitch class so hits are not silently dropped from MIDI export.
-            midi = abs_semi - 12 * ((abs_semi - 127 + 11) // 12)
+            midi = midi_base - 12 * ((midi_base - 127 + 11) // 12)
         else:
             midi = None
         return eff_note, midi
@@ -1440,12 +1441,9 @@ class LSDJSong(Song):
                 return max(1, round(level * 127 / 15)) if level > 0 else 1
         return default_velocity
 
-    def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
-        for fx in reversed(ev.effects):
-            if fx.code.upper() == "P" and fx.param is not None and fx.param != 0:
-                signed = fx.param - 256 if fx.param >= 0x80 else fx.param
-                return max(0, min(16383, 8192 + round((signed / 128.0) * 8191)))
-        return None
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        return channel == 3
 
     def _effective_n_orders(self, sub: Subsong) -> int:
         for i, cand in enumerate(self.subsongs):

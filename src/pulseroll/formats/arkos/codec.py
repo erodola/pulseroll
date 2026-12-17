@@ -1760,7 +1760,8 @@ def dump_aks_bytes(song: ArkosSong, *, compressed: bool = False) -> bytes:
             _sub_text(i_el, "loopStartIndex", smp.loop_start_index)
             _sub_text(i_el, "endIndex", smp.end_index)
             _sub_text(i_el, "isLooping", _bool_str(smp.is_looping))
-            _sub_text(i_el, "digiNote", smp.digidrum_note)
+            if smp.digidrum_note != ARKOS_DEFAULT_DIGIDRUM_NOTE:
+                _sub_text(i_el, "digiNote", smp.digidrum_note)
             _sub_text(i_el, "sampleUnsigned8BitsBase64", base64.b64encode(smp.pcm_u8).decode("ascii"))
         else:
             _sub_text(i_el, "speed", inst.speed)

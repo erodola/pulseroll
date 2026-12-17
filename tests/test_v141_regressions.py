@@ -133,12 +133,10 @@ def test_177_lsdj_midi_pitch_transpose_kit_noise_velocity_tempo_and_bend() -> No
     wav_vels = [e.data[1] for e in wav_trk.events if e.kind == "note_on" and isinstance(e.data, tuple)]
     assert wav_vels == [127, 64, 32, 1, 127]
 
-    # PU1 track pitch bend: non-center bend on row 0 (P10), then reset to center 8192 = (0, 64) on row 2
+    # PU1 Pxx is continuous portamento speed (not a static detune) and must NOT emit static pitch bend
     pu1_trk = smf.tracks[1]
     bends = [e.data for e in pu1_trk.events if e.kind == "pitch_bend"]
-    assert len(bends) == 2
-    assert bends[0] != (0, 64)
-    assert bends[1] == (0, 64)
+    assert bends == []
 
     # Explicit bpm=... overrides tempo map with a single fixed tempo
     mid_fixed = s.to_midi(max_loops=1, bpm=120.0)
