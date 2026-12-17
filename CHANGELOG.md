@@ -4,6 +4,29 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-17
+
+Real driver-compiler & emulator ground-truth parity release for the hardware/driver linter (`#208`–`#210`) and HTML/CLI polish (`#211`).
+
+### Fixed
+- **Linter v1.6.1 regressions & corpus FPs (`#208`)**:
+  - Narrowed GoatTracker `SID003` waveform range to `$10..$DF` so `$E0..$EF` (`WAVESILENT`) and `$F0..$FE` (`WAVECMD`) are no longer false-flagged as LFSR noise lockups.
+  - Corrected Furnace chip IDs: `SID2` (`0xF0`, not `0xCC` K053260), added `C64 + PCM` (`0xE2`), `SID3` (`0xF5`), `5E01` (`0xF1`), `YM2612 XGM` (`0xDD`), `YM2612 XGM Extended` (`0xDF`), and fixed swapped `YM2612 DualPCM Extended` (`0xBD`) vs `DualPCM` (`0xBE`).
+  - Lowered `MD005` SN76489 PSG tone floor from `A-2` to `A-0` (matching Furnace/DefleMask VGM ground truth), scoped `MD001` `17xx` scanning strictly to YM2612 channels, and tracked FM6 continuation notes when `cell.instrument is None`.
+  - Fixed `GEN004` on BambooTracker (`.btm`: `inst_type == BTM_INST_ADPCM` -> `adpcm_sample_idx`, `BTM_INST_DRUMKIT` -> `drumkit[].sample_idx`) and Furnace (`.fur`: implicit sample `0` on INS2 sample-based instruments with omitted `SM`, opaque `legacy_raw` skip, removed `NESFeature.dpcm_map` `delta` misread).
+  - Fixed `VT2SampleLine` attribute names (`noise_or_env_shift`, `volume_slide`) in `GEN002`.
+- **NES driver compiler ground-truth parity (`#209`)**:
+  - Aligned `famitone2` against compiled `text2data`: removed false `FT2005` tempo warning, updated `FT2007` row cap to `256` and added `MAX_SUB_SONGS = 17`, caught missing volume envelopes, forward `Bxx` jumps, `===` releases, DPCM channel notes & `KEYDPCM` outside `C-1..D-6`, `KEYDPCM` on `inst > 0`, and multi-step duty warnings.
+  - Aligned `ggsound` against `ft_txt_to_asm.py`: expanded note range to `C-0..B-7` and instrument cap to `127`, rejected unsupported `Fxx` effects, `===` releases, Hi-Pitch macros (`KeyError: 3`), `> 256`-byte envelopes, and missing volume envelopes.
+  - Aligned `famistudio` & `nes_hardware`: stopped mapping Furnace `0Cxx` (Note Retrigger) to FTM `Cxx` (Halt), allowed FTM `Cxx` halt while warning on `7xy` tremolo and 2A03 Pulse `Hxy`/`Ixy` sweep, fixed DPCM bank filtering (`depth == 1` only, skipped DMF PCM, unpadded final sample, `$C000-$FFF0` 16,369-byte / `$FFC0` start address limits), and split `NES004` Pulse (`A-1`) vs Triangle (`A-0`) floors.
+- **Game Boy, GoatTracker & Arkos ground-truth parity (`#210`)**:
+  - Updated `hugedriver` (`D01`/`B00` suggestion, 2-char Furnace/DMF GB effect normalization, `D00` no-op, `Dxx > 64`, `Bxx > n_orders`, Wave `Axy` Wave-RAM corruption, Wave `9xx >= 16` ROM OOB error, `7xx >= speed` skip, CH4 `NR43` clock shift 14 silence & `note_code >= 64` underflow).
+  - Aligned `gt2_standard` against `gt2reloc` (illegal `$F0`/`$F8`/`$FE` wavecmds, pointers targeting `$FF` jumps, missing `$FF` table terminators, upgraded `GT2005` OOB pointers to `error`, `> 256`-byte packed patterns, and `MAX_INSTR`/`MAX_PATTROWS`/`MAX_SONGLEN`/`MAX_SONGS` caps) and `sid_hardware` (multi-chip SID channel scoping, PAL `B-7` 16-bit overflow, Furnace `C64Feature` & DMF `DMFC64Params` `SID003` checks).
+  - Aligned `arkos_psg` against `AkgExporter`/`AkmExporter` (checked both `"digi"` and `"sample"`, `> 65,535`-byte single-sample error, `> 255` total + inline arpeggios error `PSG004`, and same-PSG shared R6 noise / R11-R13 hardware envelope conflict warnings `PSG005`).
+- **HTML Report & CLI polish (`#211`)**:
+  - Skipped the full-song row-activity fallback when `max_seconds=0.0` in `song_to_html()`, rendering an empty 0-second timeline.
+  - Updated `pulseroll html --help` `--lint` wording to `(repeatable or comma-separated)`.
+
 ## [1.6.1] - 2026-12-17
 
 Post-`v1.6.0` hardware/driver linter accuracy fixes (verified across 891 real compositions) and interactive HTML report functional, lazy-storage, and scalability fixes (`#201`–`#206`).

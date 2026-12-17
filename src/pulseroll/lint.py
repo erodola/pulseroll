@@ -4,15 +4,15 @@ Provides pluggable rule profiles for real-world chiptune hardware and homebrew
 sound drivers:
 
 - ``general`` — universal structural hygiene (all 13 formats)
-- ``famitone2`` — Shiru's FamiTone2 NES driver
-- ``ggsound`` — Gradual Games Sound Engine (NESmaker)
+- ``famitone2`` — Shiru's FamiTone2 NES driver (``text2data`` parity)
+- ``ggsound`` — Gradual Games Sound Engine / NESmaker (``ft_txt_to_asm.py`` parity)
 - ``famistudio`` — FamiStudio Sound Engine (NES)
 - ``nes_hardware`` — NES 2A03 / DPCM hardware constraints
 - ``hugedriver`` — SuperDisk's hUGEDriver / GB Studio (Game Boy)
 - ``lsdj_sram`` — Little Sound DJ 128 KiB SRAM / flashcart budgets
 - ``dmg_hardware`` — Game Boy DMG hardware limits
 - ``ym2612_psg`` — Mega Drive / Genesis YM2612 + SN76489 constraints
-- ``gt2_standard`` — GoatTracker 2 C64 playroutine constraints
+- ``gt2_standard`` — GoatTracker 2 C64 playroutine (``gt2reloc`` parity)
 - ``sid_hardware`` — Commodore 64 MOS 6581 / 8580 SID constraints
 - ``arkos_psg`` — Arkos Tracker / AY-3-8912 / YM2149F multi-PSG budgets
 
@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ._validation import NON_TRIGGER_SPECIAL_NOTES, note_to_semitone, validate_bool, validate_int
 from .analysis import find_unreachable_orders, get_loop_info
-from .types import Cell
+from .types import Cell, Track
 
 if TYPE_CHECKING:
     from .song import Song
@@ -51,7 +51,7 @@ LintSeverity = Literal["error", "warning", "info"]
 _SEVERITY_RANK: dict[str, int] = {"error": 0, "warning": 1, "info": 2}
 _NON_TRIGGER = frozenset({""}) | NON_TRIGGER_SPECIAL_NOTES
 
-# Furnace chip IDs (see pulseroll.formats.furnace.chips.CHIP_TABLE)
+# Furnace chip IDs (verified against pulseroll.formats.furnace.chips.CHIP_TABLE)
 _FUR_CHIP_SN76489 = 0x03
 _FUR_CHIP_GB = 0x04
 _FUR_CHIP_NES = 0x06
@@ -66,13 +66,20 @@ _FUR_CHIP_N163 = 0x8C
 _FUR_CHIP_AY8930 = 0x9A
 _FUR_CHIP_VRC7 = 0x9D
 _FUR_CHIP_YM2612_EXT = 0xA0
-_FUR_CHIP_YM2612_DUALPCM = 0xBD
-_FUR_CHIP_YM2612_DUALPCM_EXT = 0xBE
-_FUR_CHIP_YM2612_CSM = 0xC1
-_FUR_CHIP_SID2 = 0xCC
+_FUR_CHIP_YM2612_DUALPCM_EXT = 0xBD  # 11 ch
+_FUR_CHIP_YM2612_DUALPCM = 0xBE      # 7 ch
+_FUR_CHIP_YM2612_CSM = 0xC1          # 10 ch
+_FUR_CHIP_YM2612_XGM = 0xDD          # 9 ch
+_FUR_CHIP_YM2612_XGM_EXT = 0xDF      # 13 ch
+_FUR_CHIP_C64_PCM = 0xE2             # 4 ch (3 SID + 1 PCM)
+_FUR_CHIP_SID2 = 0xF0                # 3 ch
+_FUR_CHIP_5E01 = 0xF1                # 5 ch (NES clone)
+_FUR_CHIP_SID3 = 0xF5                # 7 ch
 
+_FUR_NES_BASE_CHIP_IDS = frozenset({_FUR_CHIP_NES, _FUR_CHIP_5E01})
 _FUR_NES_CHIP_IDS = frozenset({
     _FUR_CHIP_NES,
+    _FUR_CHIP_5E01,
     _FUR_CHIP_VRC6,
     _FUR_CHIP_FDS,
     _FUR_CHIP_MMC5,
@@ -85,9 +92,53 @@ _FUR_YM2612_CHIP_IDS = frozenset({
     _FUR_CHIP_YM2612_DUALPCM,
     _FUR_CHIP_YM2612_DUALPCM_EXT,
     _FUR_CHIP_YM2612_CSM,
+    _FUR_CHIP_YM2612_XGM,
+    _FUR_CHIP_YM2612_XGM_EXT,
 })
-_FUR_SID_CHIP_IDS = frozenset({_FUR_CHIP_C64_8580, _FUR_CHIP_C64_6581, _FUR_CHIP_SID2})
+_FUR_YM2612_EXT_CHIP_IDS = frozenset({
+    _FUR_CHIP_YM2612_EXT,
+    _FUR_CHIP_YM2612_DUALPCM_EXT,
+    _FUR_CHIP_YM2612_CSM,
+    _FUR_CHIP_YM2612_XGM_EXT,
+})
+_FUR_SID_CHIP_IDS = frozenset({
+    _FUR_CHIP_C64_8580,
+    _FUR_CHIP_C64_6581,
+    _FUR_CHIP_C64_PCM,
+    _FUR_CHIP_SID2,
+    _FUR_CHIP_SID3,
+})
 _FUR_PSG_CHIP_IDS = frozenset({_FUR_CHIP_AY8910, _FUR_CHIP_AY8930})
+
+# Furnace INS2 instrument types that default to sample 0 when `SM` block is omitted
+_FUR_SAMPLE_INST_TYPES = frozenset({
+    4,   # AMIGA / Generic PCM
+    19,  # YMZ280B
+    25,  # X1-010
+    29,  # SNES
+    31,  # K007232
+    33,  # MULTIPCM / GA20
+    35,  # ES5506
+    39,  # SEGAPCM
+    40,  # QSOUND
+    41,  # MSM6295
+    44,  # RF5C68
+    46,  # MSM5232 / C140
+    47,  # C219 / C352
+    50,  # NDS
+    51,  # GBA_DMA
+    52,  # GBA_MINMOD
+    53,  # SCSP
+    55,  # PS1
+    56,  # K053260
+    57,  # ES5503
+    58,  # ADPCM_A
+    60,  # ADPCM_B
+    61,  # PCM_DAC
+    63,  # POLE_POS
+    64,  # YMF271
+    65,  # RF5C400
+})
 
 # DefleMask system IDs (see pulseroll.formats.dmf.systems)
 _DMF_SYS_GENESIS = 0x02
@@ -499,27 +550,62 @@ def _parse_semitone_safe(note: str) -> int | None:
         return None
 
 
-def _is_nes_2a03_melodic_channel(song: Song, sub_idx: int, ch: int) -> bool:
-    """Return True iff ``ch`` is a stock NES 2A03 Pulse 1/2 or Triangle melodic channel."""
+def _nes_2a03_channel_kind(song: Song, sub_idx: int, ch: int) -> str | None:
+    """Return ``'pulse'``, ``'triangle'``, ``'noise'``, ``'dpcm'``, or ``None`` for stock NES 2A03 channels."""
     if song.FORMAT_NAME == "ftm":
         sub = song.subsongs[sub_idx]
         ch_names = getattr(sub, "channel_names", None)
         if ch_names and 0 <= ch < len(ch_names):
             name_l = str(ch_names[ch]).lower()
-            return ("pulse" in name_l or "triangle" in name_l) and not any(
-                exp in name_l for exp in ("vrc6", "vrc7", "fds", "mmc5", "n163", "s5b")
-            )
-        return 0 <= ch <= 2
+            if any(exp in name_l for exp in ("vrc6", "vrc7", "fds", "mmc5", "n163", "s5b")):
+                return None
+            if "pulse" in name_l:
+                return "pulse"
+            if "triangle" in name_l:
+                return "triangle"
+            if "noise" in name_l:
+                return "noise"
+            if "dpcm" in name_l:
+                return "dpcm"
+            return None
+        return ("pulse", "pulse", "triangle", "noise", "dpcm")[ch] if 0 <= ch <= 4 else None
     if song.FORMAT_NAME == "fur":
         info = _fur_chip_at_channel(song, ch)
-        return info is not None and info[0] == _FUR_CHIP_NES and info[1] in (0, 1, 2)
+        if info is not None and info[0] in _FUR_NES_BASE_CHIP_IDS and 0 <= info[1] <= 4:
+            return ("pulse", "pulse", "triangle", "noise", "dpcm")[info[1]]
+        return None
     if song.FORMAT_NAME == "dmf":
-        return 0 <= ch <= 2
-    return False
+        return ("pulse", "pulse", "triangle", "noise", "dpcm")[ch] if 0 <= ch <= 4 else None
+    return None
+
+
+# Furnace/DMF 2-char effects whose semantics align with 1-char FTM NES effects.
+# Explicitly excludes `0C` (Furnace Note Retrigger != FTM `Cxx` Halt; Furnace Halt is `FF`).
+_FUR_TO_FTM_EFFECT_MAP: dict[str, str] = {
+    "00": "0",
+    "01": "1",
+    "02": "2",
+    "03": "3",
+    "04": "4",
+    "07": "7",
+    "0A": "A",
+    "0B": "B",
+    "0D": "D",
+    "0F": "F",
+    "FF": "C",
+}
 
 
 def _normalize_nes_effect_code(song: Song, raw_code: str) -> str:
-    """Normalize Furnace/DMF 2-char standard effects (``0B``, ``0D``, ``0F``) to 1-char NES equivalents."""
+    """Normalize Furnace/DMF 2-char standard effects to 1-char NES equivalents without mis-mapping ``0C``."""
+    code_u = raw_code.upper()
+    if song.FORMAT_NAME in ("fur", "dmf"):
+        return _FUR_TO_FTM_EFFECT_MAP.get(code_u, code_u)
+    return code_u
+
+
+def _normalize_gb_effect_code(song: Song, raw_code: str) -> str:
+    """Normalize Furnace/DMF 2-char GB effects (``07``, ``09``, ``0A``, ``0B``, ``0C``, ``0D``, ``0F``) to 1-char."""
     code_u = raw_code.upper()
     if song.FORMAT_NAME in ("fur", "dmf") and len(code_u) == 2 and code_u.startswith("0"):
         return code_u[1]
@@ -586,8 +672,8 @@ def _is_nonempty_fixed_slot_instrument(song: Song, inst: Any, slot: int) -> bool
                 or getattr(ln, "envelope", False)
                 or getattr(ln, "volume", 0)
                 or getattr(ln, "tone_shift", 0)
-                or getattr(ln, "noise_shift", 0)
-                or getattr(ln, "vol_slide", 0)
+                or getattr(ln, "noise_or_env_shift", 0)
+                or getattr(ln, "volume_slide", 0)
             )
         return False
     if fmt == "a2m":
@@ -616,10 +702,20 @@ def _is_nonempty_fixed_slot_instrument(song: Song, inst: Any, slot: int) -> bool
     return True
 
 
-def _collect_referenced_samples(song: Song) -> set[int]:
-    """Collect 0-based sample slots referenced across instruments for GEN004."""
+def _collect_referenced_samples(song: Song) -> tuple[set[int], bool]:
+    """Collect 0-based sample slots referenced across instruments for GEN004.
+
+    Returns ``(used_slots, has_opaque_legacy_instruments)``.
+    """
     used: set[int] = set()
+    has_opaque_legacy = False
+    fmt = song.FORMAT_NAME
     for inst in song.instruments:
+        # Legacy pre-INS2 Furnace instruments preserve opaque raw bytes
+        if fmt == "fur" and getattr(inst, "legacy_raw", None) is not None:
+            has_opaque_legacy = True
+            continue
+
         # FTM 2A03 DPCM keymap: note -> (sample_idx_1based, pitch_and_loop, delta)
         dpcm_km = getattr(inst, "dpcm_keymap", None)
         if isinstance(dpcm_km, dict):
@@ -627,56 +723,55 @@ def _collect_referenced_samples(song: Song) -> set[int]:
                 if isinstance(entry, tuple) and len(entry) >= 1 and isinstance(entry[0], int) and entry[0] > 0:
                     used.add(entry[0] - 1)
 
-        # Furnace SampleMapFeature (`inst.sample_map`)
-        sm = getattr(inst, "sample_map", None)
-        if sm is not None:
-            init_s = getattr(sm, "init_sample", 0xFFFF)
-            if isinstance(init_s, int) and 0 <= init_s < 0xFFFF:
-                used.add(init_s)
-            smap = getattr(sm, "sample_map", None)
-            if isinstance(smap, list):
-                for item in smap:
-                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], int) and 0 <= item[1] < 0xFFFF:
-                        used.add(item[1])
-            elif isinstance(smap, dict):
-                for item in smap.values():
-                    if isinstance(item, int) and 0 <= item < 0xFFFF:
-                        used.add(item)
+        # Furnace SampleMapFeature (`inst.sample_map`) & omitted-SM implicit sample 0
+        if fmt == "fur":
+            sm = getattr(inst, "sample_map", None)
+            if sm is not None:
+                init_s = getattr(sm, "init_sample", 0xFFFF)
+                if isinstance(init_s, int) and 0 <= init_s < 0xFFFF:
+                    used.add(init_s)
+                smap = getattr(sm, "sample_map", None)
+                if isinstance(smap, list):
+                    for item in smap:
+                        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], int) and 0 <= item[1] < 0xFFFF:
+                            used.add(item[1])
+                elif isinstance(smap, dict):
+                    for item in smap.values():
+                        if isinstance(item, int) and 0 <= item < 0xFFFF:
+                            used.add(item)
+            else:
+                # Furnace INS2 elides the SM block when a sample-based instrument uses init_sample == 0
+                inst_type = int(getattr(inst, "type", -1))
+                if inst_type in _FUR_SAMPLE_INST_TYPES and song.samples:
+                    used.add(0)
 
-        # Furnace NESFeature (`inst.nes_dpcm`)
-        nd = getattr(inst, "nes_dpcm", None)
-        if nd is not None:
-            nmap = getattr(nd, "dpcm_map", None)
-            if isinstance(nmap, list):
-                for item in nmap:
-                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], int) and 0 <= item[1] < 0xFFFF:
-                        used.add(item[1])
+            # Furnace sample macros (macro code 10)
+            macros = getattr(inst, "macros", None)
+            if isinstance(macros, list):
+                for mac in macros:
+                    if getattr(mac, "code", None) == 10:
+                        for v in getattr(mac, "data", ()):
+                            if isinstance(v, int) and 0 <= v < 0xFFFF:
+                                used.add(v)
 
-        # Furnace sample macros (macro code 10)
-        macros = getattr(inst, "macros", None)
-        if isinstance(macros, list):
-            for mac in macros:
-                if getattr(mac, "code", None) == 10:
-                    for v in getattr(mac, "data", ()):
-                        if isinstance(v, int) and 0 <= v < 0xFFFF:
-                            used.add(v)
-
-        # BambooTracker ADPCM / Drumkit instruments
-        adpcm_s = getattr(inst, "adpcm_sample", None)
-        if isinstance(adpcm_s, int) and adpcm_s >= 0:
-            used.add(adpcm_s)
-        dk = getattr(inst, "drumkit_entries", None)
-        if isinstance(dk, list):
-            for entry in dk:
-                si = getattr(entry, "sample_index", -1)
+        # BambooTracker ADPCM (inst_type == 2) & Drumkit (inst_type == 3)
+        if fmt == "btm":
+            itype = getattr(inst, "inst_type", None)
+            if itype == 2:  # BTM_INST_ADPCM
+                si = getattr(inst, "adpcm_sample_idx", -1)
                 if isinstance(si, int) and si >= 0:
                     used.add(si)
+            elif itype == 3:  # BTM_INST_DRUMKIT
+                for entry in getattr(inst, "drumkit", ()):
+                    si = getattr(entry, "sample_idx", -1)
+                    if isinstance(si, int) and si >= 0:
+                        used.add(si)
 
-        # Generic fallback attributes
+        # Generic fallback attribute
         si_direct = getattr(inst, "sample_index", None)
         if isinstance(si_direct, int) and si_direct >= 0:
             used.add(si_direct)
-    return used
+    return used, has_opaque_legacy
 
 
 def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -708,7 +803,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
         sub = song.subsongs[sub_idx]
         n_ord = song._effective_n_orders(sub)
 
-        # GEN007: Empty subsong
         if n_ord == 0:
             diags.append(
                 LintDiagnostic(
@@ -721,7 +815,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
             )
             continue
 
-        # GEN006: Speed 0 / zero-tick hazard
         if any(s <= 0 for s in sub.speeds):
             diags.append(
                 LintDiagnostic(
@@ -744,7 +837,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                 )
             )
 
-        # Timing & reachability
         loop_info = get_loop_info(song, subsong=sub_idx)
         if loop_info.visited_rows >= 250_000:
             diags.append(
@@ -761,7 +853,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                 )
             )
 
-        # GEN001: Unreachable orders
         unreachable = find_unreachable_orders(song, subsong=sub_idx)
         for span in unreachable:
             note_hint = " (contains note triggers)" if span.has_notes else ""
@@ -779,7 +870,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                 )
             )
 
-        # GEN003: Unused tracks in banks
         unused_tracks = 0
         if sub.shared_track_pool:
             pool = sub.tracks[0]
@@ -816,7 +906,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                 )
             )
 
-        # GEN005 & GEN007: Out-of-range instrument references & note presence
         has_any_note = False
         reported_oob_insts: set[tuple[int, int]] = set()
         hold_val = getattr(song, "_HOLD_INSTRUMENT_VALUE", None)
@@ -855,9 +944,6 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
             )
 
     # GEN002: Unused instruments
-    # On LSDJ (.sav), each subsong is an independent project with its own 64-slot bank;
-    # on all other formats instruments are song-wide, so scan ALL subsongs to avoid false
-    # positives when linting a single subsong.
     if song.FORMAT_NAME == "lsdj":
         projects: Sequence[Any] = getattr(song, "_projects", ()) or ()
         for sub_idx in subsongs:
@@ -922,23 +1008,24 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
 
     # GEN004: Unused samples on sample-bearing formats
     if song.samples:
-        used_samples = _collect_referenced_samples(song)
-        unused_smp = [
-            song._sample_slot(i, smp)
-            for i, smp in enumerate(song.samples)
-            if song._sample_slot(i, smp) not in used_samples
-        ]
-        if unused_smp and (used_samples or song.FORMAT_NAME in ("ftm", "fur")):
-            diags.append(
-                LintDiagnostic(
-                    severity="info",
-                    code="GEN004",
-                    target="general",
-                    message=f"{len(unused_smp)} sample(s) appear unreferenced by instruments.",
-                    location=LintLocation(section="samples", sample=unused_smp[0]),
-                    suggestion="Remove unused PCM/DPCM samples to save ROM/RAM.",
+        used_samples, has_opaque_legacy = _collect_referenced_samples(song)
+        if not has_opaque_legacy:
+            unused_smp = [
+                song._sample_slot(i, smp)
+                for i, smp in enumerate(song.samples)
+                if song._sample_slot(i, smp) not in used_samples
+            ]
+            if unused_smp and (used_samples or song.FORMAT_NAME in ("ftm", "fur", "btm")):
+                diags.append(
+                    LintDiagnostic(
+                        severity="info",
+                        code="GEN004",
+                        target="general",
+                        message=f"{len(unused_smp)} sample(s) appear unreferenced by instruments.",
+                        location=LintLocation(section="samples", sample=unused_smp[0]),
+                        suggestion="Remove unused PCM/DPCM samples to save ROM/RAM.",
+                    )
                 )
-            )
 
     return diags
 
@@ -956,7 +1043,11 @@ def _nes_expansion_summary(song: Song) -> tuple[int, str]:
     if song.FORMAT_NAME == "fur":
         from .formats.furnace.chips import chip_name
 
-        exp_names = [chip_name(int(c.chip_id)) for c in _fur_chips(song) if int(c.chip_id) != _FUR_CHIP_NES]
+        exp_names = [
+            chip_name(int(c.chip_id))
+            for c in _fur_chips(song)
+            if int(c.chip_id) not in _FUR_NES_BASE_CHIP_IDS
+        ]
         return len(exp_names), ", ".join(exp_names)
     if song.FORMAT_NAME == "dmf":
         sid = int(getattr(song, "system_id", 0))
@@ -967,7 +1058,9 @@ def _nes_expansion_summary(song: Song) -> tuple[int, str]:
     return 0, ""
 
 
-_NES_DPCM_SINGLE_MAX_BYTES = 4081  # NES $4013 register max: 16 * 255 + 1
+_NES_DPCM_SINGLE_MAX_BYTES = 4081   # NES $4013 register max: 16 * 255 + 1
+_NES_DPCM_MAX_START_OFFSET = 16320  # $FFC0 - $C000 (max $4012 start address)
+_NES_DPCM_UNBANKED_MAX = 16369      # $C000..$FFF0 respecting 6502 vectors at $FFFA-$FFFF
 
 
 def _check_nes_dpcm_bank(
@@ -975,35 +1068,57 @@ def _check_nes_dpcm_bank(
     target: str,
     code_size: str,
     *,
-    hard_limit: int = 16384,
+    hard_limit: int = _NES_DPCM_UNBANKED_MAX,
     warn_limit: int = 12288,
     max_samples: int = 63,
+    check_unbanked_start_addr: bool = True,
 ) -> list[LintDiagnostic]:
     diags: list[LintDiagnostic] = []
-    if song.FORMAT_NAME not in ("ftm", "fur", "dmf"):
+    # DefleMask stores 8/16-bit PCM wire bytes (not 1-bit DPCM), so skip DMF sample wire checks
+    if song.FORMAT_NAME not in ("ftm", "fur"):
         return diags
-    samples = song.samples
-    if len(samples) > max_samples:
+
+    dpcm_items: list[tuple[int, Any]] = []
+    for i, smp in enumerate(song.samples):
+        if song.FORMAT_NAME == "fur":
+            # Strictly require depth == 1 (never coerce depth == 0 into 1)
+            raw_depth = getattr(smp, "depth", None)
+            if raw_depth != 1:
+                continue
+        dpcm_items.append((song._sample_slot(i, smp), smp))
+
+    if len(dpcm_items) > max_samples:
         diags.append(
             LintDiagnostic(
                 severity="error",
                 code=code_size,
                 target=target,
-                message=f"DPCM sample count ({len(samples)}) exceeds limit of {max_samples}.",
+                message=f"DPCM sample count ({len(dpcm_items)}) exceeds limit of {max_samples}.",
                 location=LintLocation(section="samples"),
             )
         )
-    total_bytes = 0
-    for i, smp in enumerate(samples):
-        # On Furnace/DMF, only treat 1-bit DPCM (depth==1) or FTM samples as DPCM bank members
-        if song.FORMAT_NAME == "fur":
-            depth = int(getattr(smp, "depth", 1) or 1)
-            if depth != 1:
-                continue
+
+    offset = 0
+    for idx, (slot, smp) in enumerate(dpcm_items):
         sz = _dpcm_sample_bytes(smp)
-        slot = song._sample_slot(i, smp)
-        aligned = ((sz + 63) // 64) * 64 if sz > 0 else 0
-        total_bytes += aligned
+        if sz <= 0:
+            continue
+        # Align start address of each subsequent sample to 64-byte $4012 boundary (no trailing padding after final sample)
+        if idx > 0 and offset % 64 != 0:
+            offset = ((offset + 63) // 64) * 64
+        if check_unbanked_start_addr and offset > _NES_DPCM_MAX_START_OFFSET:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code=code_size,
+                    target=target,
+                    message=(
+                        f"DPCM sample {slot} start offset ({offset} bytes) exceeds NES $4012 "
+                        f"maximum start address $FFC0 ({_NES_DPCM_MAX_START_OFFSET} bytes)."
+                    ),
+                    location=LintLocation(section="samples", sample=slot),
+                )
+            )
         if sz > _NES_DPCM_SINGLE_MAX_BYTES:
             diags.append(
                 LintDiagnostic(
@@ -1018,7 +1133,7 @@ def _check_nes_dpcm_bank(
                     suggestion="Trim or split the DPCM sample into <= 4,081-byte chunks.",
                 )
             )
-        elif sz > 0 and (sz - 1) % 16 != 0:
+        elif (sz - 1) % 16 != 0:
             diags.append(
                 LintDiagnostic(
                     severity="warning",
@@ -1029,27 +1144,29 @@ def _check_nes_dpcm_bank(
                     suggestion="Pad DPCM samples to (16 * n + 1) bytes for exact NES DMC register length.",
                 )
             )
-    if total_bytes > hard_limit:
+        offset += sz
+
+    if offset > hard_limit:
         diags.append(
             LintDiagnostic(
                 severity="error",
                 code=code_size,
                 target=target,
                 message=(
-                    f"Aligned DPCM sample bank ({total_bytes} bytes) exceeds the "
-                    f"{hard_limit}-byte ({hard_limit // 1024} KiB) NES $C000-$FFFF window."
+                    f"Aligned DPCM sample bank ({offset} bytes) exceeds the "
+                    f"{hard_limit}-byte NES unbanked DPCM window ($C000-$FFF0)."
                 ),
                 location=LintLocation(section="samples"),
                 suggestion="Shorten or downsample DPCM samples, or use bankswitched DPCM.",
             )
         )
-    elif total_bytes > warn_limit:
+    elif offset > warn_limit:
         diags.append(
             LintDiagnostic(
                 severity="warning",
                 code=code_size,
                 target=target,
-                message=f"Aligned DPCM sample bank uses {total_bytes}/{hard_limit} bytes ({total_bytes * 100 // hard_limit}%).",
+                message=f"Aligned DPCM sample bank uses {offset}/{hard_limit} bytes ({offset * 100 // hard_limit}%).",
                 location=LintLocation(section="samples"),
             )
         )
@@ -1090,16 +1207,23 @@ def _check_nes_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     )
                 )
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
-            if not _is_nes_2a03_melodic_channel(song, sub_idx, ch):
+            kind = _nes_2a03_channel_kind(song, sub_idx, ch)
+            if kind not in ("pulse", "triangle"):
                 continue
             semi = _parse_semitone_safe(cell.note)
-            if semi is not None and (semi < 9 or semi > 95):
+            if semi is None:
+                continue
+            # NTSC 2A03 11-bit period t <= 2047:
+            # Pulse floor = A-1 (semi 21, 54.62 Hz); Triangle floor = A-0 (semi 9, 27.31 Hz)
+            min_semi = 21 if kind == "pulse" else 9
+            floor_lbl = "A-1" if kind == "pulse" else "A-0"
+            if semi < min_semi or semi > 95:
                 diags.append(
                     LintDiagnostic(
                         severity="warning",
                         code="NES004",
                         target="nes_hardware",
-                        message=f"Note {cell.note} is outside stock NES 2A03 11-bit period range (A-0..B-7).",
+                        message=f"Note {cell.note} on 2A03 {kind} is outside stock 11-bit period range ({floor_lbl}..B-7).",
                         location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                     )
                 )
@@ -1127,6 +1251,17 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
             )
         )
 
+    if len(song.subsongs) > 17:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="FT2007",
+                target="famitone2",
+                message=f"Subsong count ({len(song.subsongs)}) exceeds FamiTone2 text2data limit of 17 (MAX_SUB_SONGS = 17).",
+                location=LintLocation(section="header"),
+            )
+        )
+
     if len(song.instruments) > 64:
         diags.append(
             LintDiagnostic(
@@ -1141,6 +1276,47 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
     diags.extend(_check_nes_dpcm_bank(song, "famitone2", "FT2006"))
 
     if song.FORMAT_NAME == "ftm":
+        for inst in song.instruments:
+            inst_idx = int(getattr(inst, "index", 0))
+            dpcm_km = getattr(inst, "dpcm_keymap", {}) or {}
+            seqs = getattr(inst, "sequences", ())
+            has_vol_env = bool(seqs and len(seqs) >= 1 and seqs[0][0])
+            # text2data.cpp:969-973: melodic/noise instruments must have a volume envelope
+            if not has_vol_env and not dpcm_km:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="FT2006",
+                        target="famitone2",
+                        message=f"Instrument {inst_idx} ({getattr(inst, 'name', '')!r}) has no volume envelope (required by FamiTone2 text2data).",
+                        location=LintLocation(section="instruments", instrument=inst_idx),
+                        suggestion="Attach a volume sequence (seq_type=0) to every melodic/noise instrument.",
+                    )
+                )
+            # text2data.cpp:1008,1018: KEYDPCM must be in C-1..D-6 (12..74) and on instrument 0
+            if dpcm_km:
+                if inst_idx > 0:
+                    diags.append(
+                        LintDiagnostic(
+                            severity="warning",
+                            code="FT2006",
+                            target="famitone2",
+                            message=f"Instrument {inst_idx} defines DPCM keymap entries; FamiTone2 text2data only reads KEYDPCM from instrument 0.",
+                            location=LintLocation(section="instruments", instrument=inst_idx),
+                        )
+                    )
+                for note_idx in sorted(dpcm_km):
+                    if note_idx < 12 or note_idx > 74:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="FT2004",
+                                target="famitone2",
+                                message=f"KEYDPCM note index {note_idx} on instrument {inst_idx} is outside FamiTone2 range C-1..D-6 (12..74).",
+                                location=LintLocation(section="instruments", instrument=inst_idx),
+                            )
+                        )
+
         for seq in getattr(song, "sequences", ()):
             if getattr(seq, "release", -1) >= 0:
                 diags.append(
@@ -1162,29 +1338,27 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                         location=LintLocation(section="sequences"),
                     )
                 )
+            if getattr(seq, "seq_type", 0) == 4 and len(set(getattr(seq, "data", ()))) > 1:
+                diags.append(
+                    LintDiagnostic(
+                        severity="warning",
+                        code="FT2006",
+                        target="famitone2",
+                        message=f"Duty sequence idx={seq.index} has multiple steps; FamiTone2 only uses step 0.",
+                        location=LintLocation(section="sequences"),
+                    )
+                )
 
     for sub_idx in subsongs:
         sub = song.subsongs[sub_idx]
-        if sub.n_rows > 64:
+        if sub.n_rows > 256:
             diags.append(
                 LintDiagnostic(
-                    severity="warning",
+                    severity="error",
                     code="FT2007",
                     target="famitone2",
-                    message=f"Subsong {sub_idx} pattern length ({sub.n_rows} rows) exceeds typical FamiTone2 64-row layout.",
+                    message=f"Subsong {sub_idx} pattern length ({sub.n_rows} rows) exceeds FamiTone2 MAX_ROWS (256).",
                     location=LintLocation(subsong=sub_idx),
-                )
-            )
-        tempo = getattr(sub, "tempo", None)
-        if isinstance(tempo, int) and tempo not in (0, 150, 125):
-            diags.append(
-                LintDiagnostic(
-                    severity="warning",
-                    code="FT2005",
-                    target="famitone2",
-                    message=f"Subsong {sub_idx} uses tempo={tempo}; FamiTone2 ignores tracker tempo (assumes 150 NTSC / 125 PAL).",
-                    location=LintLocation(subsong=sub_idx),
-                    suggestion="Encode timing strictly via Fxx speed (1..31) with tempo=150 (NTSC) or 125 (PAL).",
                 )
             )
 
@@ -1202,7 +1376,20 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                         suggestion="Express volume changes via instrument volume envelopes instead.",
                     )
                 )
-            if _is_nes_2a03_melodic_channel(song, sub_idx, ch):
+            if cell.note == "release":
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="FT2003",
+                        target="famitone2",
+                        message="Note release ('===') is rejected by FamiTone2 text2data.",
+                        location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                        suggestion="Replace with note cut ('---') or envelope fade.",
+                    )
+                )
+            kind = _nes_2a03_channel_kind(song, sub_idx, ch)
+            # text2data.cpp:1251,1273: Pulse, Triangle, AND DPCM notes must lie in C-1..D-6 (12..74)
+            if kind in ("pulse", "triangle", "dpcm"):
                 semi = _parse_semitone_safe(cell.note)
                 if semi is not None and (semi < 12 or semi > 74):
                     diags.append(
@@ -1210,7 +1397,7 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                             severity="error",
                             code="FT2004",
                             target="famitone2",
-                            message=f"Note {cell.note} is outside FamiTone2 supported range C-1..D-6.",
+                            message=f"Note {cell.note} on {kind} is outside FamiTone2 supported range C-1..D-6.",
                             location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                             suggestion="Transpose note into C-1..D-6.",
                         )
@@ -1238,7 +1425,18 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                             target="famitone2",
                             message=f"Effect '{fx.raw()}' is not supported by FamiTone2.",
                             location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
-                            suggestion="Only Bxx, D00, and F01..F1F are supported by FamiTone2.",
+                            suggestion="Only backward/self Bxx, D00, and F01..F1F are supported by FamiTone2.",
+                        )
+                    )
+                elif code_u == "B" and param > o:
+                    diags.append(
+                        LintDiagnostic(
+                            severity="error",
+                            code="FT2003",
+                            target="famitone2",
+                            message=f"Forward jump '{fx.raw()}' (target order {param} > current order {o}) is rejected by FamiTone2 text2data.",
+                            location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                            suggestion="Reorder patterns so Bxx only jumps backward or to the current order.",
                         )
                     )
                 elif code_u == "D" and param != 0:
@@ -1265,7 +1463,8 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
     return diags
 
 
-_GGSOUND_ALLOWED_EFFECTS = frozenset({"B", "F"})
+# Stock gradualgames/ggsound ft_txt_to_asm.py supports ONLY Bxx (Fxx is silently ignored)
+_GGSOUND_ALLOWED_EFFECTS = frozenset({"B"})
 
 
 def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -1287,19 +1486,58 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
 
     diags.extend(_check_nes_dpcm_bank(song, "ggsound", "GGS004", max_samples=64))
 
-    if len(song.instruments) > 64:
+    # ggsound.inc / README: up to 127 user instruments (128 slots total)
+    if len(song.instruments) > 127:
         diags.append(
             LintDiagnostic(
-                severity="warning",
+                severity="error",
                 code="GGS005",
                 target="ggsound",
-                message=f"Instrument count ({len(song.instruments)}) exceeds GGSound's 64-instrument table.",
+                message=f"Instrument count ({len(song.instruments)}) exceeds GGSound's 127-instrument limit.",
                 location=LintLocation(section="instruments"),
             )
         )
 
     if song.FORMAT_NAME == "ftm":
+        for inst in song.instruments:
+            inst_idx = int(getattr(inst, "index", 0))
+            dpcm_km = getattr(inst, "dpcm_keymap", {}) or {}
+            seqs = getattr(inst, "sequences", ())
+            has_vol_env = bool(seqs and len(seqs) >= 1 and seqs[0][0])
+            if not has_vol_env and not dpcm_km:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="GGS006",
+                        target="ggsound",
+                        message=f"Instrument {inst_idx} ({getattr(inst, 'name', '')!r}) is missing a mandatory volume envelope for GGSound.",
+                        location=LintLocation(section="instruments", instrument=inst_idx),
+                        suggestion="Attach a volume sequence (seq_type=0) to every melodic/noise instrument.",
+                    )
+                )
         for seq in getattr(song, "sequences", ()):
+            seq_data = getattr(seq, "data", ())
+            if getattr(seq, "seq_type", 0) == 3 and seq_data:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="GGS006",
+                        target="ggsound",
+                        message=f"Hi-Pitch sequence idx={seq.index} crashes GGSound ft_txt_to_asm.py (KeyError: 3).",
+                        location=LintLocation(section="sequences"),
+                        suggestion="Remove Hi-Pitch macros and use standard Pitch macros (seq_type=2).",
+                    )
+                )
+            if len(seq_data) > 256:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="GGS006",
+                        target="ggsound",
+                        message=f"FTM sequence type={seq.seq_type} idx={seq.index} length ({len(seq_data)}) exceeds GGSound's 256-byte envelope limit.",
+                        location=LintLocation(section="sequences"),
+                    )
+                )
             if getattr(seq, "release", -1) >= 0:
                 diags.append(
                     LintDiagnostic(
@@ -1324,15 +1562,27 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                         suggestion="Use instrument volume envelopes instead.",
                     )
                 )
-            if _is_nes_2a03_melodic_channel(song, sub_idx, ch):
+            if cell.note == "release":
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="GGS003",
+                        target="ggsound",
+                        message="Note release ('===') emits invalid assembler syntax in GGSound ft_txt_to_asm.py.",
+                        location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                        suggestion="Replace with note cut ('---').",
+                    )
+                )
+            kind = _nes_2a03_channel_kind(song, sub_idx, ch)
+            if kind in ("pulse", "triangle"):
                 semi = _parse_semitone_safe(cell.note)
-                if semi is not None and (semi < 12 or semi > 83):
+                if semi is not None and (semi < 0 or semi > 95):
                     diags.append(
                         LintDiagnostic(
                             severity="warning",
                             code="GGS005",
                             target="ggsound",
-                            message=f"Note {cell.note} is outside typical GGSound note table (C-1..B-6).",
+                            message=f"Note {cell.note} is outside GGSound's 96-note table (C-0..B-7).",
                             location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                         )
                     )
@@ -1346,14 +1596,15 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                             severity="error",
                             code="GGS003",
                             target="ggsound",
-                            message=f"Effect '{fx.raw()}' is not supported by GGSound (only Bxx and Fxx are supported).",
+                            message=f"Effect '{fx.raw()}' is not supported by GGSound ft_txt_to_asm.py (only Bxx is supported).",
                             location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                         )
                     )
     return diags
 
 
-_FAMISTUDIO_WARN_EFFECTS = frozenset({"C", "W", "X", "Y"})
+# Per official FamiStudio docs: Cxx (Halt) IS supported; 7xy (tremolo), W/X/Y DPCM, and 2A03 Pulse H/I sweep are not
+_FAMISTUDIO_WARN_EFFECTS = frozenset({"7", "W", "X", "Y"})
 
 
 def _check_famistudio(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -1380,8 +1631,9 @@ def _check_famistudio(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
             "famistudio",
             "FST002",
             hard_limit=262_144,
-            warn_limit=16_384,
+            warn_limit=_NES_DPCM_UNBANKED_MAX,
             max_samples=64,
+            check_unbanked_start_addr=False,
         )
     )
 
@@ -1398,17 +1650,18 @@ def _check_famistudio(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                 )
             )
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
+            ch_kind = _nes_2a03_channel_kind(song, sub_idx, ch)
             for fx in cell.effects:
                 if fx is None:
                     continue
                 code_u = _normalize_nes_effect_code(song, fx.code)
-                if code_u in _FAMISTUDIO_WARN_EFFECTS:
+                if code_u in _FAMISTUDIO_WARN_EFFECTS or (ch_kind == "pulse" and code_u in ("H", "I")):
                     diags.append(
                         LintDiagnostic(
                             severity="warning",
                             code="FST001",
                             target="famistudio",
-                            message=f"Effect '{fx.raw()}' has limited or no support in FamiStudio Sound Engine.",
+                            message=f"Effect '{fx.raw()}' is not supported by FamiStudio Sound Engine.",
                             location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                         )
                     )
@@ -1448,10 +1701,9 @@ def _check_hugedriver(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                     target="hugedriver",
                     message=f"hUGEDriver requires 64-row patterns, got {sub.n_rows} rows.",
                     location=LintLocation(subsong=sub_idx),
-                    suggestion="Resize patterns to 64 rows (or terminate early with D00/B00).",
+                    suggestion="Resize patterns to 64 rows (or terminate early with D01/B00).",
                 )
             )
-        # hUGEDriver.asm:38,172,1846-1851: 8-bit order_cnt = 2 * n_orders wraps to 0 at n_orders == 128
         if sub.n_orders >= 128:
             diags.append(
                 LintDiagnostic(
@@ -1467,64 +1719,178 @@ def _check_hugedriver(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                 )
             )
 
-        for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
-            for fx in cell.effects:
-                if fx is None:
-                    continue
-                code_u = fx.code.upper()
-                param = fx.param or 0
-                if song.FORMAT_NAME == "uge" and code_u not in _HUGE_VALID_CODES:
-                    diags.append(
-                        LintDiagnostic(
-                            severity="error",
-                            code="HUGE002",
-                            target="hugedriver",
-                            message=f"Unknown hUGEDriver effect '{fx.raw()}'.",
-                            location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+        n_orders = song._effective_n_orders(sub)
+        cur_speed = int(sub.speeds[0]) if sub.speeds else int(getattr(song, "ticks_per_row", 6) or 6)
+
+        for o, r, row_cells in _iter_order_rows(song, sub_idx):
+            # Update current row speed from any Fxx on this row first
+            for _ch, cell in row_cells:
+                for fx in cell.effects:
+                    if fx is None:
+                        continue
+                    code_u = _normalize_gb_effect_code(song, fx.code)
+                    if code_u == "F":
+                        p = fx.param or 0
+                        cur_speed = 256 if p == 0 else p
+
+            for ch, cell in row_cells:
+                # CH4 Noise hardware checks (UGE note codes 0..71 = C-3..B-8)
+                if ch == 3 and song.FORMAT_NAME == "uge":
+                    semi = _parse_semitone_safe(cell.note)
+                    if semi is not None:
+                        note_code = semi - 36  # C-3 == 0
+                        if 0 <= note_code <= 3:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message=(
+                                        f"CH4 noise note {cell.note} maps to NR43 clock shift 14 "
+                                        "(unclocked silent LFSR on DMG hardware)."
+                                    ),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Use E-3 or higher on CH4 noise.",
+                                )
+                            )
+                        elif note_code >= 64:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message=f"CH4 noise note {cell.note} (code {note_code} >= 64) underflows hUGEDriver get_note_poly.",
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                )
+                            )
+
+                for fx in cell.effects:
+                    if fx is None:
+                        continue
+                    code_u = _normalize_gb_effect_code(song, fx.code)
+                    param = fx.param or 0
+                    if code_u not in _HUGE_VALID_CODES:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="HUGE002",
+                                target="hugedriver",
+                                message=f"Effect '{fx.raw()}' is not supported by hUGEDriver.",
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                            )
                         )
-                    )
-                if code_u == "7" and param == 0:
-                    diags.append(
-                        LintDiagnostic(
-                            severity="warning",
-                            code="HUGE005",
-                            target="hugedriver",
-                            message="Effect 700 (note delay 0) suppresses the note in hUGEDriver.",
-                            location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
-                            suggestion="Remove 700 or use a delay >= 1 tick.",
+                        continue
+                    if code_u == "7":
+                        if param == 0:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message="Effect 700 (note delay 0) suppresses the note in hUGEDriver.",
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Remove 700 or use a delay >= 1 tick.",
+                                )
+                            )
+                        elif param >= cur_speed:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message=(
+                                        f"Effect {fx.raw()} note delay ({param}) >= current speed "
+                                        f"({cur_speed} ticks/row) silently skips the note in hUGEDriver."
+                                    ),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                )
+                            )
+                    elif code_u == "F" and param == 0:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="HUGE005",
+                                target="hugedriver",
+                                message="Effect F00 wraps to 256 ticks/row in hUGEDriver.",
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                suggestion="Use F01..FFF for explicit row speed.",
+                            )
                         )
-                    )
-                elif code_u == "F" and param == 0:
-                    diags.append(
-                        LintDiagnostic(
-                            severity="warning",
-                            code="HUGE005",
-                            target="hugedriver",
-                            message="Effect F00 wraps to 256 ticks/row in hUGEDriver.",
-                            location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
-                            suggestion="Use F01..FFF for explicit row speed.",
+                    elif code_u == "D":
+                        if param == 0:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message="Effect D00 is a no-op in hUGEDriver (row_break is 1-based; D01 breaks to row 0).",
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Use D01 (next order row 0) or B00.",
+                                )
+                            )
+                        elif param > 64:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE005",
+                                    target="hugedriver",
+                                    message=f"Effect {fx.raw()} breaks to 1-based row {param} (> 64).",
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                )
+                            )
+                    elif code_u == "B" and param > n_orders:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="HUGE005",
+                                target="hugedriver",
+                                message=f"Effect {fx.raw()} jumps to 1-based order {param}, exceeding order count ({n_orders}).",
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                            )
                         )
-                    )
-                elif code_u == "C" and ch == 2 and song.FORMAT_NAME == "uge":
-                    # hUGEDriver.asm:945-995 (.set_chn_3_vol): `swap c` moves low nibble into high nibble
-                    # and quantizes 0x00 -> 0%, 0x01..0x4F -> 25%, 0x50..0x9F -> 50%, 0xA0..0xFF -> 100%.
-                    hi = (param >> 4) & 0x0F
-                    if hi != 0:
-                        swapped = ((param & 0x0F) << 4) | hi
-                        pct = 100 if swapped >= 0xA0 else (50 if swapped >= 0x50 else (25 if swapped > 0 else 0))
+                    elif code_u == "A" and ch == 2:
                         diags.append(
                             LintDiagnostic(
                                 severity="warning",
                                 code="HUGE003",
                                 target="hugedriver",
                                 message=(
-                                    f"Wave channel C{param:02X} has non-zero high nibble; hUGEDriver swaps "
-                                    f"nibbles (low nibble sets NR32 volume), evaluating to 0x{swapped:02X} ({pct}%)."
+                                    f"Effect {fx.raw()} (volume slide) on CH3 Wave is unsupported in hUGEDriver "
+                                    "and corrupts DMG Wave RAM (writes NR34|$80 without disabling NR30)."
                                 ),
                                 location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
-                                suggestion="Use C00 (0%), C01..C04 (25%), C05..C09 (50%), or C0A..C0F (100%).",
+                                suggestion="Use discrete C00..C0F wave volume commands instead of Axy.",
                             )
                         )
+                    elif code_u == "9" and ch == 2 and param >= 16:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="HUGE002",
+                                target="hugedriver",
+                                message=f"Effect {fx.raw()} on CH3 Wave indexes wave {param} (>= 16), reading past the 16-entry waves table into ROM.",
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                suggestion="Use wave index 900..90F.",
+                            )
+                        )
+                    elif code_u == "C" and ch == 2:
+                        hi = (param >> 4) & 0x0F
+                        if hi != 0:
+                            swapped = ((param & 0x0F) << 4) | hi
+                            pct = 100 if swapped >= 0xA0 else (50 if swapped >= 0x50 else (25 if swapped > 0 else 0))
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="HUGE003",
+                                    target="hugedriver",
+                                    message=(
+                                        f"Wave channel C{param:02X} has non-zero high nibble; hUGEDriver swaps "
+                                        f"nibbles (low nibble sets NR32 volume), evaluating to 0x{swapped:02X} ({pct}%)."
+                                    ),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Use C00 (0%), C01..C04 (25%), C05..C09 (50%), or C0A..C0F (100%).",
+                                )
+                            )
 
     if song.FORMAT_NAME == "uge":
         pool = getattr(song, "track_pool", {})
@@ -1671,7 +2037,6 @@ def _check_lsdj_sram(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                     )
                 )
 
-        # Unknown future command bytes `#XX`
         unknown_reported = False
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
             for fx in cell.effects:
@@ -1708,9 +2073,6 @@ def _check_dmg_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         return _incompatible_diag("dmg_hardware", song, "a Game Boy DMG module (.uge, .lsdsng/.sav, Furnace GB, or DMF GB)")
     diags: list[LintDiagnostic] = []
 
-    # Pitch octave conventions:
-    # - UGE / LSDJ: C-3 = MIDI 36 = 65.41 Hz (Pulse floor = 36, Wave CH3 floor = 24 / C-2 = 32.70 Hz)
-    # - Furnace / DMF: C-2 = MIDI 36 = 65.41 Hz (Pulse floor = 24, Wave CH3 floor = 12 / C-1 = 32.70 Hz)
     if song.FORMAT_NAME in ("uge", "lsdj"):
         pulse_floor, pulse_name = 36, "C-3"
         wave_floor, wave_name = 24, "C-2"
@@ -1734,7 +2096,7 @@ def _check_dmg_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
             gb_ch = _gb_local_channel(song, ch)
             if gb_ch is None or gb_ch == 3:
-                continue  # Skip non-GB chips and Noise channel (LFSR polynomial)
+                continue
             semi = _parse_semitone_safe(cell.note)
             if semi is None:
                 continue
@@ -1764,33 +2126,39 @@ def _check_dmg_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
 # ---------------------------------------------------------------------------
 
 
-def _md_channel_roles(song: Song) -> tuple[set[int], set[int]]:
-    """Return ``(fm6_channels, sn76489_tone_channels)`` for a Mega Drive / Genesis song."""
+def _md_channel_roles(song: Song) -> tuple[set[int], set[int], set[int]]:
+    """Return ``(ym2612_all_channels, fm6_channels, sn76489_tone_channels)`` for a Mega Drive song."""
+    ym_all: set[int] = set()
     fm6: set[int] = set()
     psg_tone: set[int] = set()
     if song.FORMAT_NAME == "dmf":
         sid = int(getattr(song, "system_id", 0))
         if sid == _DMF_SYS_GENESIS:
+            ym_all.update(range(6))
             fm6.add(5)
             psg_tone.update((6, 7, 8))
         elif sid == _DMF_SYS_GENESIS_EXT:
+            ym_all.update(range(9))
             fm6.add(8)
             psg_tone.update((9, 10, 11))
-        return fm6, psg_tone
+        return ym_all, fm6, psg_tone
 
     if song.FORMAT_NAME == "fur":
         offset = 0
         for chip in _fur_chips(song):
             cid = int(getattr(chip, "chip_id", 0))
             ch_count = int(getattr(chip, "channels", 0) or 0)
-            if cid == _FUR_CHIP_YM2612:
-                fm6.add(offset + 5)
-            elif cid in (_FUR_CHIP_YM2612_EXT, _FUR_CHIP_YM2612_CSM):
-                fm6.add(offset + 8)
+            if cid in _FUR_YM2612_CHIP_IDS:
+                ym_all.update(range(offset, offset + ch_count))
+                if cid == _FUR_CHIP_YM2612:
+                    fm6.add(offset + 5)
+                elif cid in (_FUR_CHIP_YM2612_EXT, _FUR_CHIP_YM2612_CSM):
+                    fm6.add(offset + 8)
+                # DualPCM / XGM variants dedicate dedicated PCM channels instead of sharing FM6
             elif cid == _FUR_CHIP_SN76489:
                 psg_tone.update((offset, offset + 1, offset + 2))
             offset += ch_count
-    return fm6, psg_tone
+    return ym_all, fm6, psg_tone
 
 
 def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -1802,7 +2170,7 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
         (song.FORMAT_NAME == "dmf" and int(getattr(song, "system_id", 0)) == _DMF_SYS_GENESIS_EXT)
         or (
             song.FORMAT_NAME == "fur"
-            and any(int(c.chip_id) in (_FUR_CHIP_YM2612_EXT, _FUR_CHIP_YM2612_CSM) for c in _fur_chips(song))
+            and any(int(c.chip_id) in _FUR_YM2612_EXT_CHIP_IDS for c in _fur_chips(song))
         )
     )
     if is_ext_ch3:
@@ -1864,16 +2232,31 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
             )
         )
 
-    fm6_channels, psg_tone_channels = _md_channel_roles(song)
+    ym_all_channels, fm6_channels, psg_tone_channels = _md_channel_roles(song)
+
+    def _inst_is_fm(inst_idx: int) -> bool:
+        if not (0 <= inst_idx < len(song.instruments)):
+            return False
+        inst_obj = song.instruments[inst_idx]
+        mode = getattr(inst_obj, "mode", None)
+        fm_feat = getattr(inst_obj, "fm", None)
+        inst_type = getattr(inst_obj, "type", None)
+        return bool(
+            mode == 1
+            or (song.FORMAT_NAME == "fur" and (inst_type == 1 or (fm_feat is not None and inst_type != 4)))
+        )
 
     for sub_idx in subsongs:
         dac_active = False
         dac_toggled = False
         csm_warned = False
         psg_low_count = 0
+        fm6_last_inst: dict[int, int | None] = {}
         for o, r, row_cells in _iter_order_rows(song, sub_idx):
-            # Pass 1 on row: apply global 17xx (DAC toggle) and 18xx (Ch3 ext) effects across all channels
+            # Pass 1 on row: apply YM2612 17xx (DAC toggle) and 18xx (Ch3 ext) effects ONLY on YM2612 channels
             for ch, cell in row_cells:
+                if ch not in ym_all_channels:
+                    continue
                 for fx in cell.effects:
                     if fx is None:
                         continue
@@ -1893,39 +2276,36 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                                 location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                             )
                         )
-            # Pass 2 on row: check FM6/DAC conflict and SN76489 tone floor
+            # Pass 2 on row: check FM6/DAC conflict (including continuation notes) and SN76489 tone floor
             for ch, cell in row_cells:
-                if ch in fm6_channels and dac_toggled and dac_active and cell.note and cell.note not in _NON_TRIGGER:
-                    if cell.instrument is not None and 0 <= cell.instrument < len(song.instruments):
-                        inst_obj = song.instruments[cell.instrument]
-                        mode = getattr(inst_obj, "mode", None)
-                        fm_feat = getattr(inst_obj, "fm", None)
-                        inst_type = getattr(inst_obj, "type", None)
-                        is_fm_inst = (
-                            mode == 1
-                            or (song.FORMAT_NAME == "fur" and (inst_type == 1 or (fm_feat is not None and inst_type != 4)))
-                        )
-                        if is_fm_inst:
+                if ch in fm6_channels:
+                    if cell.instrument is not None:
+                        fm6_last_inst[ch] = cell.instrument
+                    eff_inst = cell.instrument if cell.instrument is not None else fm6_last_inst.get(ch)
+                    if dac_toggled and dac_active and cell.note and cell.note not in _NON_TRIGGER:
+                        if eff_inst is not None and _inst_is_fm(eff_inst):
                             diags.append(
                                 LintDiagnostic(
                                     severity="warning",
                                     code="MD001",
                                     target="ym2612_psg",
                                     message="FM instrument triggered on Channel 6 while DAC mode (17xx) is enabled.",
-                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch, instrument=cell.instrument),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch, instrument=eff_inst),
                                     suggestion="Disable DAC mode with 1700 before playing FM notes on Channel 6.",
                                 )
                             )
                 if ch in psg_tone_channels:
+                    # Verified against exception.dmf vs exception.vgm: in Furnace and DefleMask (v14+),
+                    # SN76489 10-bit divider 1017 (~110 Hz) maps to A-0 (semi=9).
                     semi = _parse_semitone_safe(cell.note)
-                    if semi is not None and semi < 33 and psg_low_count < 16:
+                    if semi is not None and semi < 9 and psg_low_count < 16:
                         psg_low_count += 1
                         diags.append(
                             LintDiagnostic(
                                 severity="warning",
                                 code="MD005",
                                 target="ym2612_psg",
-                                message=f"PSG note {cell.note} is below SN76489 hardware floor A-2 (~110 Hz on NTSC).",
+                                message=f"PSG note {cell.note} is below SN76489 hardware floor A-0 (~110 Hz on NTSC).",
                                 location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                             )
                         )
@@ -1935,6 +2315,67 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
 # ---------------------------------------------------------------------------
 # 5. C64 SID Targets (`gt2_standard`, `sid_hardware`)
 # ---------------------------------------------------------------------------
+
+
+_GT2_ILLEGAL_WAVECMDS = frozenset({0xF0, 0xF8, 0xFE})
+
+
+def _gt2_packed_pattern_bytes(track: Track) -> int:
+    """Estimate GoatTracker 2 packed pattern byte length (``greloc.c:694-704``).
+
+    Packed patterns must fit within 256 bytes (including the ``0x00`` end marker).
+    """
+    n_bytes = 1  # trailing 0x00 pattern end marker
+    cur_inst: int | None = None
+    empty_run = 0
+
+    def _flush_rests() -> None:
+        nonlocal n_bytes, empty_run
+        while empty_run > 0:
+            chunk = min(63, empty_run)
+            n_bytes += 1
+            empty_run -= chunk
+
+    for r in range(track.n_rows):
+        cell = track._peek_fast(r)
+        if cell is None or cell.is_empty():
+            empty_run += 1
+            continue
+        _flush_rests()
+        if cell.instrument is not None and cell.instrument != cur_inst:
+            cur_inst = cell.instrument
+            n_bytes += 1  # instrument byte ($01..$3F)
+        fx = cell.effects[0] if cell.effects else None
+        has_fx = fx is not None
+        n_bytes += 1  # note/rest/keyoff/keyon byte
+        if has_fx:
+            n_bytes += 2 if (fx is not None and (fx.param or 0) != 0) else 1
+    _flush_rests()
+    return n_bytes
+
+
+def _gt2_table_walks_to_terminator(tbl: Sequence[Any], start_1based: int) -> tuple[bool, bool]:
+    """Trace a GoatTracker 2 table program from ``start_1based``.
+
+    Returns ``(starts_at_ff_jump, overflows_without_terminator)``.
+    """
+    n = len(tbl)
+    if start_1based <= 0 or start_1based > n:
+        return False, True
+    idx = start_1based - 1
+    first_left = int(getattr(tbl[idx], "left", 0) or 0)
+    if first_left == 0xFF:
+        return True, False
+    visited: set[int] = set()
+    while 0 <= idx < n:
+        if idx in visited:
+            return False, False
+        visited.add(idx)
+        left = int(getattr(tbl[idx], "left", 0) or 0)
+        if left == 0xFF:
+            return False, False
+        idx += 1
+    return False, True
 
 
 def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -1955,15 +2396,54 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
             )
         )
 
-    tables = (
-        ("wave_table", getattr(song, "wave_table", ())),
-        ("pulse_table", getattr(song, "pulse_table", ())),
-        ("filter_table", getattr(song, "filter_table", ())),
-        ("speed_table", getattr(song, "speed_table", ())),
-    )
-    table_lens: dict[str, int] = {}
-    for tname, tbl in tables:
-        table_lens[tname] = len(tbl)
+    # GT2 hard caps: MAX_SONGS = 32, MAX_INSTR = 63, MAX_SONGLEN = 254, MAX_PATTROWS = 128
+    if len(song.subsongs) > 32:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="GT2004",
+                target="gt2_standard",
+                message=f"Subtune count ({len(song.subsongs)}) exceeds GoatTracker 2 MAX_SONGS (32).",
+                location=LintLocation(section="header"),
+            )
+        )
+    if len(song.instruments) > 63:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="GT2004",
+                target="gt2_standard",
+                message=f"Instrument count ({len(song.instruments)}) exceeds GoatTracker 2 MAX_INSTR (63).",
+                location=LintLocation(section="instruments"),
+            )
+        )
+
+    order_lists: Sequence[Sequence[Any]] = getattr(song, "order_lists", ()) or ()
+    for s_idx, ch_lists in enumerate(order_lists):
+        for ch_idx, ol in enumerate(ch_lists):
+            steps = getattr(ol, "steps", ())
+            if len(steps) > 254:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="GT2004",
+                        target="gt2_standard",
+                        message=f"Subtune {s_idx} channel {ch_idx} order list length ({len(steps)}) exceeds MAX_SONGLEN (254).",
+                        location=LintLocation(subsong=s_idx, channel=ch_idx),
+                    )
+                )
+
+    wave_tbl: Sequence[Any] = getattr(song, "wave_table", ()) or ()
+    pulse_tbl: Sequence[Any] = getattr(song, "pulse_table", ()) or ()
+    filter_tbl: Sequence[Any] = getattr(song, "filter_table", ()) or ()
+    speed_tbl: Sequence[Any] = getattr(song, "speed_table", ()) or ()
+    tables: dict[str, Sequence[Any]] = {
+        "wave_table": wave_tbl,
+        "pulse_table": pulse_tbl,
+        "filter_table": filter_tbl,
+        "speed_table": speed_tbl,
+    }
+    for tname, tbl in tables.items():
         if len(tbl) > 255:
             diags.append(
                 LintDiagnostic(
@@ -1975,6 +2455,20 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 )
             )
 
+    # greloc.c:401-409: illegal wavetable commands $F0 (DONOTHING), $F8 (SETWAVEPTR), $FE (FUNKTEMPO)
+    for row_idx, entry in enumerate(wave_tbl):
+        left = int(getattr(entry, "left", 0) or 0)
+        if left in _GT2_ILLEGAL_WAVECMDS:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="GT2001",
+                    target="gt2_standard",
+                    message=f"Illegal GoatTracker wavetable command ${left:02X} at wave_table row {row_idx + 1} (rejected by gt2reloc).",
+                    location=LintLocation(section="wave_table", row=row_idx),
+                )
+            )
+
     for idx, inst in enumerate(song.instruments):
         for ptr_attr, tbl_name in (
             ("wave_ptr", "wave_table"),
@@ -1983,19 +2477,42 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
             ("speed_ptr", "speed_table"),
         ):
             ptr = int(getattr(inst, ptr_attr, 0) or 0)
-            if ptr > 0 and ptr > table_lens[tbl_name]:
+            if ptr == 0:
+                continue
+            tbl = tables[tbl_name]
+            if ptr > len(tbl):
                 diags.append(
                     LintDiagnostic(
-                        severity="warning",
+                        severity="error",
                         code="GT2005",
                         target="gt2_standard",
-                        message=f"Instrument {idx} {ptr_attr}={ptr} exceeds {tbl_name} length ({table_lens[tbl_name]}).",
+                        message=f"Instrument {idx} {ptr_attr}={ptr} exceeds {tbl_name} length ({len(tbl)}); gt2reloc aborts with TABLE EXECUTION OVERFLOWS.",
                         location=LintLocation(section="instruments", instrument=idx),
                     )
                 )
-        # Per official gt2 readme.txt:697-739:
-        # gate_timer bit $80 disables hard-restart, bit $40 disables gateoff + hard-restart;
-        # (gate_timer & 0x3F) == 0 with first_wave == 0 also omits hard-restart.
+            elif tbl_name != "speed_table":
+                starts_ff, overflows = _gt2_table_walks_to_terminator(tbl, ptr)
+                if starts_ff:
+                    diags.append(
+                        LintDiagnostic(
+                            severity="error",
+                            code="GT2005",
+                            target="gt2_standard",
+                            message=f"Instrument {idx} {ptr_attr}={ptr} points directly to a $FF jump row in {tbl_name} (rejected by gt2reloc).",
+                            location=LintLocation(section="instruments", instrument=idx),
+                        )
+                    )
+                elif overflows:
+                    diags.append(
+                        LintDiagnostic(
+                            severity="error",
+                            code="GT2001",
+                            target="gt2_standard",
+                            message=f"Instrument {idx} {ptr_attr}={ptr} overflows {tbl_name} without a $FF terminator (rejected by gt2reloc).",
+                            location=LintLocation(section="instruments", instrument=idx),
+                        )
+                    )
+
         gate_timer = int(getattr(inst, "gate_timer", 2) or 0)
         first_wave = int(getattr(inst, "first_wave", 0) or 0)
         ad = int(getattr(inst, "ad", 0) or 0)
@@ -2027,9 +2544,54 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 location=LintLocation(section="tracks"),
             )
         )
+    for pid, tr in sorted(pool.items()):
+        if tr.n_rows > 128:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="GT2004",
+                    target="gt2_standard",
+                    message=f"Pattern {pid} has {tr.n_rows} rows (exceeds GoatTracker 2 MAX_PATTROWS = 128).",
+                    location=LintLocation(section="tracks", track_id=pid),
+                )
+            )
+        packed_sz = _gt2_packed_pattern_bytes(tr)
+        if packed_sz > 256:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="GT2004",
+                    target="gt2_standard",
+                    message=f"Pattern {pid} packs to ~{packed_sz} bytes (> 256-byte gt2reloc pattern limit).",
+                    location=LintLocation(section="tracks", track_id=pid),
+                    suggestion="Split this dense pattern across two shorter patterns.",
+                )
+            )
 
     del subsongs
     return diags
+
+
+def _sid_channels(song: Song) -> set[int]:
+    """Return 0-based channel indices belonging to SID chips (skipping non-SID chips and C64+PCM DAC channel)."""
+    if song.FORMAT_NAME == "goattracker":
+        return set(range(song.subsongs[0].n_channels)) if song.subsongs else set()
+    if song.FORMAT_NAME == "dmf":
+        return {0, 1, 2} if int(getattr(song, "system_id", 0)) in (_DMF_SYS_C64_8580, _DMF_SYS_C64_6581) else set()
+    if song.FORMAT_NAME == "fur":
+        chans: set[int] = set()
+        offset = 0
+        for chip in _fur_chips(song):
+            cid = int(getattr(chip, "chip_id", 0))
+            ch_count = int(getattr(chip, "channels", 0) or 0)
+            if cid == _FUR_CHIP_C64_PCM:
+                # Local 0..2 are SID voices; local 3 is PCM
+                chans.update(range(offset, offset + min(3, ch_count)))
+            elif cid in _FUR_SID_CHIP_IDS:
+                chans.update(range(offset, offset + ch_count))
+            offset += ch_count
+        return chans
+    return set()
 
 
 def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -2037,18 +2599,25 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         return _incompatible_diag("sid_hardware", song, "a Commodore 64 SID module (.sng, Furnace SID, or DMF C64)")
     diags: list[LintDiagnostic] = []
 
+    sid_chans = _sid_channels(song)
+    if len(sid_chans) > 3:
+        diags.append(
+            LintDiagnostic(
+                severity="warning",
+                code="SID001",
+                target="sid_hardware",
+                message=f"Module uses {len(sid_chans)} SID voices (> 3); requires dual/multi-SID hardware expansion.",
+                location=LintLocation(section="header"),
+            )
+        )
+
     for sub_idx in subsongs:
         sub = song.subsongs[sub_idx]
-        if sub.n_channels > 3:
-            diags.append(
-                LintDiagnostic(
-                    severity="warning",
-                    code="SID001",
-                    target="sid_hardware",
-                    message=f"Subsong {sub_idx} uses {sub.n_channels} channels (> 3 voices); requires dual/multi-SID hardware expansion.",
-                    location=LintLocation(subsong=sub_idx),
-                )
-            )
+        is_pal = (
+            bool(getattr(song, "pal", True))
+            if song.FORMAT_NAME == "goattracker"
+            else (abs(sub.tick_hz - 50.0) <= 1.5)
+        )
         if abs(sub.tick_hz - 50.0) > 1.5 and abs(sub.tick_hz - 60.0) > 1.5:
             diags.append(
                 LintDiagnostic(
@@ -2059,59 +2628,106 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     location=LintLocation(subsong=sub_idx),
                 )
             )
+        # PAL C64 (985,248 Hz): B-7 (3,951.07 Hz) requires $106D0 > $FFFF (16-bit SID register overflow)
+        max_sid_semi = 94 if is_pal else 95
+        max_lbl = "A#7 (PAL)" if is_pal else "B-7 (NTSC)"
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
+            if ch not in sid_chans:
+                continue
             semi = _parse_semitone_safe(cell.note)
-            if semi is not None and (semi < 0 or semi > 95):
+            if semi is not None and (semi < 0 or semi > max_sid_semi):
                 diags.append(
                     LintDiagnostic(
                         severity="warning",
                         code="SID002",
                         target="sid_hardware",
-                        message=f"Note {cell.note} exceeds SID 16-bit frequency table (C-0..B-7).",
+                        message=f"Note {cell.note} overflows SID 16-bit frequency register (valid C-0..{max_lbl}).",
                         location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                     )
                 )
 
+    combined_found = False
+    noise_lockup_found = False
+
     if song.FORMAT_NAME == "goattracker":
-        combined_found = False
-        noise_lockup_found = False
+        # Per gcommon.h:58-61: $10..$DF are real SID waveforms; $E0..$EF are WAVESILENT; $F0..$FE are WAVECMD
         for entry in getattr(song, "wave_table", ()):
             wave = int(getattr(entry, "left", 0) or 0)
-            if 0x10 <= wave <= 0xFF and wave != 0xFF:
+            if 0x10 <= wave <= 0xDF:
                 if (wave & 0x80) and (wave & 0x70):
                     noise_lockup_found = True
                 elif bin((wave >> 4) & 0x07).count("1") >= 2:
                     combined_found = True
-        if noise_lockup_found:
-            diags.append(
-                LintDiagnostic(
-                    severity="warning",
-                    code="SID003",
-                    target="sid_hardware",
-                    message=(
-                        "Wave table combines Noise ($80) with Tri/Saw/Pulse ($90..$FE), which "
-                        "locks up the MOS 6581/8580 SID LFSR until reset via the test bit."
-                    ),
-                    location=LintLocation(section="wave_table"),
-                    suggestion="Avoid combining Noise ($80) with other waveforms, or reset with test bit ($08).",
-                )
+    elif song.FORMAT_NAME == "fur":
+        for inst in song.instruments:
+            c64 = getattr(inst, "c64", None)
+            if c64 is not None:
+                f1 = int(getattr(c64, "flags1", 0) or 0)
+                tri, saw, pulse, noise = bool(f1 & 1), bool(f1 & 2), bool(f1 & 4), bool(f1 & 8)
+                if noise and (tri or saw or pulse):
+                    noise_lockup_found = True
+                elif (tri + saw + pulse) >= 2:
+                    combined_found = True
+            for mac in getattr(inst, "macros", ()):
+                if getattr(mac, "code", None) == 4:  # WAVE macro on C64
+                    for v in getattr(mac, "data", ()):
+                        if isinstance(v, int):
+                            tri, saw, pulse, noise = bool(v & 1), bool(v & 2), bool(v & 4), bool(v & 8)
+                            if noise and (tri or saw or pulse):
+                                noise_lockup_found = True
+                            elif (tri + saw + pulse) >= 2:
+                                combined_found = True
+    elif song.FORMAT_NAME == "dmf":
+        for inst in song.instruments:
+            c64 = getattr(inst, "c64", None)
+            if c64 is not None:
+                tri = bool(getattr(c64, "tri_on", False))
+                saw = bool(getattr(c64, "saw_on", False))
+                pulse = bool(getattr(c64, "pulse_on", False))
+                noise = bool(getattr(c64, "noise_on", False))
+                if noise and (tri or saw or pulse):
+                    noise_lockup_found = True
+                elif (tri + saw + pulse) >= 2:
+                    combined_found = True
+
+    if noise_lockup_found:
+        diags.append(
+            LintDiagnostic(
+                severity="warning",
+                code="SID003",
+                target="sid_hardware",
+                message=(
+                    "Instrument/wavetable combines Noise ($80) with Tri/Saw/Pulse, which "
+                    "locks up the MOS 6581/8580 SID LFSR until reset via the test bit."
+                ),
+                location=LintLocation(section="wave_table" if song.FORMAT_NAME == "goattracker" else "instruments"),
+                suggestion="Avoid combining Noise with other waveforms, or reset via the SID test bit.",
             )
-        if combined_found:
-            diags.append(
-                LintDiagnostic(
-                    severity="warning",
-                    code="SID003",
-                    target="sid_hardware",
-                    message="Wave table uses combined SID waveforms (e.g. pulse+saw/tri), whose timbre differs markedly between 6581 and 8580.",
-                    location=LintLocation(section="wave_table"),
-                )
+        )
+    if combined_found:
+        diags.append(
+            LintDiagnostic(
+                severity="warning",
+                code="SID003",
+                target="sid_hardware",
+                message="Combined SID waveforms (e.g. pulse+saw/tri) differ markedly in timbre and volume between 6581 and 8580.",
+                location=LintLocation(section="wave_table" if song.FORMAT_NAME == "goattracker" else "instruments"),
             )
+        )
     return diags
 
 
 # ---------------------------------------------------------------------------
 # 6. Multi-PSG / Arkos (`arkos_psg`)
 # ---------------------------------------------------------------------------
+
+
+_ARKOS_HW_ENV_LINKS = frozenset({
+    "hardwareOnly",
+    "softwareAndHardware",
+    "softwareToHardware",
+    "hardwareToSoftware",
+})
 
 
 def _check_arkos_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -2121,19 +2737,65 @@ def _check_arkos_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
 
     if song.FORMAT_NAME == "arkos":
         digi_bytes = 0
-        for inst in song.instruments:
-            if getattr(inst, "instrument_type", "") == "digi":
+        for idx, inst in enumerate(song.instruments):
+            if getattr(inst, "instrument_type", "") in ("digi", "sample"):
                 smp = getattr(inst, "sample", None)
                 if smp is not None:
-                    digi_bytes += len(getattr(smp, "pcm_u8", b""))
+                    sz = len(getattr(smp, "pcm_u8", b""))
+                    digi_bytes += sz
+                    # AkgExporter.cpp:544-548 / SampleCodeGenerator.cpp:20: 16-bit end-address cap
+                    if sz > 65_535:
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="PSG002",
+                                target="arkos_psg",
+                                message=(
+                                    f"Sample instrument {idx} ({getattr(inst, 'name', '')!r}) size "
+                                    f"({sz} bytes) exceeds Arkos 16-bit sample limit of 65,535 bytes."
+                                ),
+                                location=LintLocation(section="instruments", instrument=idx),
+                                suggestion="Trim or downsample the sample to <= 65,535 bytes.",
+                            )
+                        )
         if digi_bytes > 32 * 1024:
             diags.append(
                 LintDiagnostic(
                     severity="warning",
                     code="PSG002",
                     target="arkos_psg",
-                    message=f"Total digidrum sample data ({digi_bytes // 1024} KiB) exceeds typical 32 KiB 8-bit RAM budget (CPC/ZX/MSX).",
+                    message=f"Total sample/digidrum data ({digi_bytes // 1024} KiB) exceeds typical 32 KiB 8-bit RAM budget (CPC/ZX/MSX).",
                     location=LintLocation(section="instruments"),
+                )
+            )
+
+        # InlineArpeggioConverter.cpp:94 / AkgExporter.cpp:51: > 255 total (named + inline) arpeggios hard-fails
+        named_arps = max(0, len(getattr(song, "arpeggios", ())) - 1)
+        inline_arps: set[tuple[str, int]] = set()
+        for all_sub_idx in range(len(song.subsongs)):
+            for _o, _r, _ch, _tid, cell in _iter_order_cells(song, all_sub_idx):
+                for fx in cell.effects:
+                    if fx is None:
+                        continue
+                    letter = fx.code[:1].upper()
+                    if letter in ("B", "C"):  # arpeggio3Notes / arpeggio4Notes
+                        hi = int(fx.code[1], 16) if len(fx.code) >= 2 else 0
+                        lval = (hi << 8) | (fx.param or 0)
+                        if lval != 0:
+                            inline_arps.add((letter, lval))
+        total_arps = named_arps + len(inline_arps)
+        if total_arps > 255:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="PSG004",
+                    target="arkos_psg",
+                    message=(
+                        f"Total arpeggios ({total_arps}: {named_arps} named + {len(inline_arps)} unique inline) "
+                        "exceed Arkos AKG/AKM exporter limit of 255."
+                    ),
+                    location=LintLocation(section="arpeggios"),
+                    suggestion="Consolidate inline arpeggio effects into shared arpeggio tables.",
                 )
             )
 
@@ -2183,6 +2845,62 @@ def _check_arkos_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                     location=LintLocation(subsong=sub_idx),
                 )
             )
+
+        # Shared AY-3-8910 / YM2149 hardware register conflicts per 3-channel PSG (R6 noise, R11-R13 hw env)
+        if song.FORMAT_NAME == "arkos":
+            noise_conflicts = 0
+            env_conflicts = 0
+            for o, r, row_cells in _iter_order_rows(song, sub_idx):
+                psg_noise: dict[int, set[int]] = {}
+                psg_env: dict[int, set[int]] = {}
+                for ch, cell in row_cells:
+                    if not cell.note or cell.note in _NON_TRIGGER or cell.instrument is None:
+                        continue
+                    if not (0 < cell.instrument < len(song.instruments)):
+                        continue
+                    inst = song.instruments[cell.instrument]
+                    if getattr(inst, "instrument_type", "") != "psg":
+                        continue
+                    cells = getattr(inst, "cells", ())
+                    if not cells:
+                        continue
+                    c0 = cells[0]
+                    psg_idx = ch // 3
+                    n_val = int(getattr(c0, "noise", 0) or 0)
+                    if n_val > 0:
+                        psg_noise.setdefault(psg_idx, set()).add(n_val)
+                    if getattr(c0, "link", "") in _ARKOS_HW_ENV_LINKS:
+                        psg_env.setdefault(psg_idx, set()).add(int(getattr(c0, "hardware_envelope", 8)))
+                for psg_idx, vals in psg_noise.items():
+                    if len(vals) > 1 and noise_conflicts < 8:
+                        noise_conflicts += 1
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="PSG005",
+                                target="arkos_psg",
+                                message=(
+                                    f"PSG {psg_idx} triggers conflicting shared noise periods ({sorted(vals)}) "
+                                    "on the same row (AY/YM has one shared R6 noise generator per chip)."
+                                ),
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=psg_idx * 3),
+                            )
+                        )
+                for psg_idx, vals in psg_env.items():
+                    if len(vals) > 1 and env_conflicts < 8:
+                        env_conflicts += 1
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="PSG005",
+                                target="arkos_psg",
+                                message=(
+                                    f"PSG {psg_idx} triggers conflicting shared hardware envelopes ({sorted(vals)}) "
+                                    "on the same row (AY/YM has one shared R11-R13 envelope generator per chip)."
+                                ),
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=psg_idx * 3),
+                            )
+                        )
     return diags
 
 
@@ -2198,31 +2916,31 @@ register_lint_target(
 register_lint_target(
     "nes_hardware",
     _check_nes_hardware,
-    description="NES 2A03 hardware limits (16 KiB DPCM window, $4013 4081B single-sample cap, 16*n+1 alignment, period range, NMI timing).",
+    description="NES 2A03 hardware limits (16,369B unbanked DPCM window, $4013 4081B cap, Pulse A-1 / Triangle A-0 floors, NMI timing).",
     applicable_formats=("ftm", "fur", "dmf"),
 )
 register_lint_target(
     "famitone2",
     _check_famitone2,
-    description="Shiru's FamiTone2 NES driver constraints (2A03 only, no volume column, Bxx/D00/F01..F1F, C-1..D-6, 16 KiB DPCM).",
+    description="Shiru's FamiTone2 NES driver (text2data parity: 2A03 only, vol envelopes, no forward Bxx/===, C-1..D-6, <=17 subsongs, <=256 rows).",
     applicable_formats=("ftm", "fur", "dmf"),
 )
 register_lint_target(
     "ggsound",
     _check_ggsound,
-    description="Gradual Games Sound Engine / NESmaker constraints (2A03 only, no volume column, Bxx/Fxx only, 16 KiB DPCM).",
+    description="Gradual Games Sound Engine / NESmaker (ft_txt_to_asm parity: 2A03 only, Bxx only, vol envelopes, no Hi-Pitch/===, <=127 insts).",
     applicable_formats=("ftm", "fur", "dmf"),
 )
 register_lint_target(
     "famistudio",
     _check_famistudio,
-    description="FamiStudio Sound Engine constraints (single expansion chip, DPCM bank budget, unsupported DPCM effects).",
+    description="FamiStudio Sound Engine constraints (single expansion chip, DPCM bank budget, unsupported 7xy/H/I/W/X/Y effects).",
     applicable_formats=("ftm", "fur", "dmf"),
 )
 register_lint_target(
     "hugedriver",
     _check_hugedriver,
-    description="SuperDisk hUGEDriver / GB Studio constraints (4 channels, 64 rows, <=127 orders, NR32 wave volume nibble swap, 700/F00 quirks).",
+    description="SuperDisk hUGEDriver / GB Studio constraints (4ch, 64 rows, <=127 orders, NR32 nibble swap, Axy/9xx/7xx/D00/CH4 LFSR quirks).",
     applicable_formats=("uge", "fur", "dmf"),
 )
 register_lint_target(
@@ -2240,25 +2958,25 @@ register_lint_target(
 register_lint_target(
     "ym2612_psg",
     _check_ym2612_psg,
-    description="Mega Drive / Genesis YM2612 + SN76489 constraints (FM6/DAC conflicts, Ch3 ext/CSM, SSG-EG, PCM ROM budget, PSG A-2 floor).",
+    description="Mega Drive / Genesis YM2612 + SN76489 constraints (FM6/DAC conflicts, Ch3 ext/CSM, SSG-EG, PCM ROM budget, PSG A-0 floor).",
     applicable_formats=("fur", "dmf"),
 )
 register_lint_target(
     "gt2_standard",
     _check_gt2_standard,
-    description="GoatTracker 2 standard C64 playroutine constraints (table bounds, multi-speed raster CPU, hard-restart ADSR bug, 208 patterns).",
+    description="GoatTracker 2 C64 playroutine (gt2reloc parity: table terminators/cmds/bounds, <=256B packed patterns, <=63 insts, hard-restart).",
     applicable_formats=("goattracker",),
 )
 register_lint_target(
     "sid_hardware",
     _check_sid_hardware,
-    description="Commodore 64 MOS 6581/8580 SID constraints (3-voice single SID, frequency bounds, combined/noise-lockup waveforms, PAL/NTSC clock).",
+    description="Commodore 64 MOS 6581/8580 SID constraints (3-voice single SID, PAL B-7 overflow, combined/noise-lockup waveforms, PAL/NTSC clock).",
     applicable_formats=("goattracker", "fur", "dmf"),
 )
 register_lint_target(
     "arkos_psg",
     _check_arkos_psg,
-    description="Arkos Tracker / AY-3-8912 / YM2149F PSG budgets (multi-PSG expansion, digidrum RAM budget, >60 Hz raster replay).",
+    description="Arkos Tracker / AY-3-8912 / YM2149F PSG budgets (65,535B sample cap, <=255 arpeggios, shared R6/env conflicts, multi-PSG).",
     applicable_formats=("arkos", "vt2", "fur", "dmf"),
 )
 

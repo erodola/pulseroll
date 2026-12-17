@@ -924,7 +924,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--lint",
         action="append",
         default=None,
-        help="Embed a lint summary panel for the given target (repeatable).",
+        help="Embed a lint summary panel for the given target (repeatable or comma-separated).",
     )
     p_html.add_argument("--no-piano-roll", action="store_true", help="Omit the SVG piano roll section.")
     p_html.add_argument("--no-patterns", action="store_true", help="Omit the pattern & order inspector section.")

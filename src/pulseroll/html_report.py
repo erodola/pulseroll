@@ -268,7 +268,7 @@ def _build_piano_roll_svg(
                 f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
                 f'fill="{_channel_color(ev.channel)}"><title>{_esc(tip)}</title></rect>'
             )
-    else:
+    elif max_seconds is None or max_seconds > 0.0:
         n_ord = max(1, song._effective_n_orders(sub))
         total_slots = max(1, n_ord * max(1, sub.n_rows))
         for o in range(n_ord):
