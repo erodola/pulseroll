@@ -4,6 +4,23 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.7] - 2026-12-17
+
+LSDJ `transpose()` safety fix, `Cell.copy()` normalization, `Song.to_ascii()` filtering, and newcomer composer docs polish (`#234`–`#235`).
+
+### Added
+- **`Song.to_ascii()` filtering parity (`#235`)**:
+  - Added optional backwards-compatible keyword-only filters `orders: int | Sequence[int] | None`, `rows: slice | Sequence[int] | None`, and `channels: int | Sequence[int] | None` to `Song.to_ascii()` (supporting `int`, sequences, `range`, and `slice` with exact original hex row labels, multi-subsong support, and `order_only=False` row/channel filtering), and delegated `pulseroll tracks` rendering in `cli.py` to `song.to_ascii()`.
+- **Newcomer composer documentation (`#235`)**:
+  - Added a **"Concert A4 (`440 Hz`) & Octave Conventions by Format"** callout in `docs/usage.md` (cross-linking `docs/timing.md#hardware-sounding-pitch--percussion-parity`) and clarified `FurnaceSong()` default hardware, `FUR_CHIP_*` / `DMF_SYSTEM_*` / `EXP_*` constant locations, fixed pre-populated vs empty instrument banks, and `UGESong` bank-local `0..14` instrument indexing.
+
+### Fixed
+- **LSDJ `transpose()` & core polish (`#234`)**:
+  - Fixed tuple unpacking in `LSDJSong._clone_shared_track()` (`(phrase_idx, transpose, chain_idx, chain_step_idx)`) and mapped cloned shared chains back to their true `proj.song_chains` row indices, eliminating silent `song_chains` corruption when transposing shared phrases across channels.
+  - Allowed explicit `LSDJSong.transpose(..., channels=[3])` overrides to transpose CH3 Noise cells intentionally while keeping default `channels=None` skipping CH3 and `kit`/`noise` instruments on CH0–2.
+  - Normalized `Cell.copy()` via `_norm_cell_effects(self.effects)` so copying a cell whose `.effects` was directly assigned a `list` produces a detached immutable `tuple`.
+  - Cross-referenced `SEQ_VOLUME`–`SEQ_DUTY` (`0..4`) in `FTMSequence.__doc__`.
+
 ## [1.6.6] - 2026-12-17
 
 Persona-driven mutation safety, FTM/NES linter fixes, CLI/HTML consistency, and docs accuracy (`#229`–`#232`).

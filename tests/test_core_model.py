@@ -452,3 +452,117 @@ def test_diff_and_cell_eq_normalize_list_vs_tuple_effects() -> None:
     assert a2.diff(b2) == []
     assert Cell(note="C-4", effects=()) == b2.subsongs[0].tracks[0][0].peek_cell(0)
 
+
+# regression #234
+def test_cell_copy_normalizes_and_detaches_mutated_list_effects() -> None:
+    from pulseroll import Effect
+
+    fx = Effect("4", 0x42)
+    c = Cell(note="C-4")
+    c.effects = [fx]  # type: ignore[assignment]
+    clone = c.copy()
+    c.effects.clear()  # type: ignore[attr-defined]
+    assert isinstance(clone.effects, tuple)
+    assert clone.effects == (fx,)
+
+
+# regression #235
+def test_song_to_ascii_orders_rows_channels_filtering() -> None:
+    from pulseroll import ArkosSong, FTMSong, LSDJSong, VT2Song
+
+    ftm = FTMSong(n_rows=8, title="AsciiDemo")
+    ftm.orders.append_order([1, 1, 1, 1, 1])
+    ftm.orders.append_order([2, 2, 2, 2, 2])
+    for ch in range(5):
+        ftm.subsongs[0].tracks[ch][1] = Track(8)
+        ftm.subsongs[0].tracks[ch][2] = Track(8)
+    ftm.set_note(0, 0, 0, "C-4")
+    ftm.set_note(0, 4, 2, "E-4")
+    ftm.set_note(1, 2, 0, "G-4")
+    ftm.set_note(1, 5, 1, "A-4")
+    ftm.set_note(2, 7, 4, "C-5")
+
+    # 1. Single int filters + slice preserving real hex row indices
+    out1 = ftm.to_ascii(orders=1, rows=slice(2, 6), channels=[0, 1])
+    assert "Channels: ch 0,1 | Orders: 1/3 | Rows: 2:6" in out1
+    assert "=== Order 01 [01 01] ===" in out1
+    assert "=== Order 00" not in out1
+    assert "02 | G-4" in out1
+    assert "05 | " in out1 and "A-4" in out1
+    assert "00 | " not in out1 and "06 | " not in out1
+
+    # 2. Sequence / range orders, channels, and stepped/explicit rows
+    out2 = ftm.to_ascii(orders=[2, 0], rows=[0, 7], channels=range(0, 5, 4), include_headers=False)
+    lines2 = out2.splitlines()
+    assert lines2[0] == "=== Order 02 [02 02] ==="
+    assert any(ln.startswith("07 | ") and "C-5" in ln for ln in lines2)
+    assert any(ln == "=== Order 00 [00 00] ===" for ln in lines2)
+    assert any(ln.startswith("00 | C-4") for ln in lines2)
+    assert "FTM -" not in out2
+
+    # 3. Single channel int filter matches CLI header formatting
+    out_ch = ftm.to_ascii(orders=0, channels=2, rows=range(4, 6))
+    assert "Channels: ch 2 | Orders: 1/3 | Rows: 4,5" in out_ch
+    assert "04 | E-4" in out_ch
+
+    # 4. order_only=False supports channels & rows, rejects orders
+    out_all = ftm.to_ascii(order_only=False, channels=0, rows=slice(0, 3))
+    assert "--- Track ch0:00 (8 rows) ---" in out_all
+    assert "--- Track ch1:" not in out_all
+    assert "02 | G-4" in out_all
+    assert "03 | " not in out_all
+    with pytest.raises(ValueError, match="order_only=False"):
+        ftm.to_ascii(order_only=False, orders=0)
+
+    # 5. Multi-subsong support
+    sub1_idx = ftm.add_subsong(name="Second")
+    ftm.set_note(0, 1, 0, "F-4", subsong=sub1_idx)
+    out_sub = ftm.to_ascii(subsong=sub1_idx, orders=0, rows=slice(1, 3), channels=0)
+    assert "[1: Second]" in out_sub
+    assert "01 | F-4" in out_sub
+    assert "00 | " not in out_sub
+
+    # 6. LSDJ, VT2 (variable length slice clamping), and Arkos
+    lsdj = LSDJSong(name="ASCII")
+    lsdj.set_song_chain(0, 0, 0)
+    lsdj.set_chain_step(0, 0, 0)
+    lsdj.set_cell(0, 2, 0, note="D-5", instrument=0)
+    lsdj_out = lsdj.to_ascii(orders=0, rows=slice(2, 4), channels=0)
+    assert "02 | D-5" in lsdj_out and "00 | " not in lsdj_out
+
+    vt2 = VT2Song(n_rows=6, title="VT2A")
+    vt2.set_note(0, 5, 0, "C-4")
+    vt2_out = vt2.to_ascii(orders=0, rows=slice(4, 100), channels=[0, 2])
+    assert "05 | C-4" in vt2_out and "03 | " not in vt2_out
+
+    aks = ArkosSong(n_rows=8, title="AKSA")
+    aks.set_note(0, 3, 1, "A-5", instrument=1)
+    aks_out = aks.to_ascii(orders=0, rows=[3], channels=1)
+    assert "03 | A-5" in aks_out
+
+    # 7. Validation errors
+    with pytest.raises(ValueError, match="order"):
+        ftm.to_ascii(orders=99)
+    with pytest.raises(ValueError, match="order"):
+        ftm.to_ascii(orders=[-1])
+    with pytest.raises(ValueError, match="channel"):
+        ftm.to_ascii(channels=99)
+    with pytest.raises(ValueError, match="empty"):
+        ftm.to_ascii(channels=[])
+    with pytest.raises(ValueError, match="row"):
+        ftm.to_ascii(rows=[99])
+    with pytest.raises(ValueError, match="row"):
+        ftm.to_ascii(rows=[-1])
+    with pytest.raises(ValueError, match="step"):
+        ftm.to_ascii(rows=slice(0, 4, 0))
+    with pytest.raises(TypeError, match="bool"):
+        ftm.to_ascii(orders=True)
+    with pytest.raises(TypeError, match="bool"):
+        ftm.to_ascii(channels=False)
+    with pytest.raises(TypeError, match="slice or sequence"):
+        ftm.to_ascii(rows=0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="int or sequence"):
+        ftm.to_ascii(orders="0")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="int or sequence"):
+        ftm.to_ascii(channels="0")  # type: ignore[arg-type]
+

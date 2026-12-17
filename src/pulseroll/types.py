@@ -93,12 +93,12 @@ class Cell:
         self.effects = _trim_effects(updated)
 
     def copy(self) -> Cell:
-        """Return a shallow copy of this cell (``Effect`` entries are immutable)."""
+        """Return a shallow copy of this cell (normalizing ``effects`` to an immutable tuple)."""
         clone = Cell.__new__(Cell)
         clone.note = self.note
         clone.instrument = self.instrument
         clone.volume = self.volume
-        clone.effects = self.effects
+        clone.effects = _norm_cell_effects(self.effects)
         return clone
 
     def __copy__(self) -> Cell:

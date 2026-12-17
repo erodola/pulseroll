@@ -515,3 +515,71 @@ def test_lsdj_prev11_remove_unused_instruments_zero_diff_and_transpose_skips_noi
     assert s2.get_cell(0, 0, 2).note == "C-5"
     assert s2.get_cell(0, 1, 2).note == "D-5"
     assert s2.get_cell(0, 0, 3).note == "B-8"
+
+
+# regression #234
+def test_lsdj_transpose_shared_phrase_clone_no_corruption_and_explicit_ch3() -> None:
+    # Case A: shared phrase with old_tid != chain_step_idx (phrase 5 at step 0 of chains 2 and 3)
+    s_a = LSDJSong(name="CASEA")
+    s_a.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    s_a.set_song_chain(0, 0, 2)
+    s_a.set_song_chain(0, 3, 3)
+    s_a.set_chain_step(2, 0, 5)
+    s_a.set_chain_step(3, 0, 5)
+    s_a.set_cell(0, 0, 0, note="C-5", instrument=0)
+    s_a.transpose(+2)
+    assert s_a._projects[0].song_chains[0][0] == 2
+    assert s_a._projects[0].song_chains[0][3] == 3
+    assert s_a._projects[0].chains[2].steps[0].phrase != 5
+    assert s_a._projects[0].chains[3].steps[0].phrase == 5
+    assert s_a.get_cell(0, 0, 0).note == "D-5"
+    assert s_a.get_cell(0, 0, 3).note == "C-5"
+    rt_a = LSDJSong.from_bytes(s_a.to_bytes())
+    assert s_a.diff(rt_a) == []
+
+    # Case B: shared phrase with old_tid == chain_step_idx (phrase 0 at step 0 of chains 2 and 4)
+    # Previously corrupted song_chains[0][0] by overwriting chain 2 with step_idx 0!
+    s_b = LSDJSong(name="CASEB")
+    s_b.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    s_b.set_song_chain(0, 0, 2)
+    s_b.set_song_chain(0, 3, 4)
+    s_b.set_chain_step(2, 0, 0)
+    s_b.set_chain_step(4, 0, 0)
+    s_b.set_cell(0, 0, 0, note="C-5", instrument=0)
+    s_b.transpose(+2)
+    assert s_b._projects[0].song_chains[0][0] == 2
+    assert s_b._projects[0].song_chains[0][3] == 4
+    assert s_b._projects[0].chains[2].steps[0].phrase != 0
+    assert s_b._projects[0].chains[4].steps[0].phrase == 0
+    assert s_b.get_cell(0, 0, 0).note == "D-5"
+    assert s_b.get_cell(0, 0, 3).note == "C-5"
+
+    # Case C: CH0 and CH3 share the EXACT same chain (chain 2 -> phrase 5)
+    s_c = LSDJSong(name="CASEC")
+    s_c.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    s_c.set_song_chain(0, 0, 2)
+    s_c.set_song_chain(0, 3, 2)
+    s_c.set_chain_step(2, 0, 5)
+    s_c.set_cell(0, 0, 0, note="C-5", instrument=0)
+    s_c.transpose(+2)
+    ch0_chain = s_c._projects[0].song_chains[0][0]
+    assert ch0_chain is not None and ch0_chain != 2
+    assert s_c._projects[0].song_chains[0][3] == 2
+    assert s_c._projects[0].chains[2].steps[0].phrase == 5
+    assert s_c.get_cell(0, 0, 0).note == "D-5"
+    assert s_c.get_cell(0, 0, 3).note == "C-5"
+
+    # Case D: explicit channels=[3] override transposes CH3 Noise intentionally
+    s_d = LSDJSong(name="CASED")
+    s_d.instruments[2] = LSDJInstrument(name="NOI", instrument_type="noise")
+    s_d.set_song_chain(0, 3, 1)
+    s_d.set_chain_step(1, 0, 1)
+    s_d.set_cell(0, 0, 3, note="C-5", instrument=2)
+    s_d.transpose(+2)  # default channels=None still skips CH3
+    assert s_d.get_cell(0, 0, 3).note == "C-5"
+    s_d.transpose(+2, channels=[3])  # explicit override transposes CH3!
+    assert s_d.get_cell(0, 0, 3).note == "D-5"
+    s_d.transpose(-100, channels=[3], clamp=True)
+    assert s_d.get_cell(0, 0, 3).note == "C-3"
+    s_d.transpose(+300, channels=[3], clamp=True)
+    assert s_d.get_cell(0, 0, 3).note == "D-24"

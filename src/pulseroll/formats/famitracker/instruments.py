@@ -56,7 +56,12 @@ SEQ_DUTY = 4
 
 @dataclass(slots=True)
 class FTMSequence:
-    """One FamiTracker macro sequence (volume, arpeggio, pitch, hi-pitch, or duty/noise)."""
+    """One FamiTracker macro sequence (volume, arpeggio, pitch, hi-pitch, or duty/noise).
+
+    ``seq_type`` uses :data:`SEQ_VOLUME` (``0``), :data:`SEQ_ARPEGGIO` (``1``),
+    :data:`SEQ_PITCH` (``2``), :data:`SEQ_HIPITCH` (``3``), or
+    :data:`SEQ_DUTY` (``4``).
+    """
 
     index: int
     seq_type: int

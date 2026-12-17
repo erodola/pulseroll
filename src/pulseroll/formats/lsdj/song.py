@@ -645,8 +645,10 @@ class LSDJSong(Song):
         cell: Cell | CellView,
         running_inst: int | None,
     ) -> bool:
+        # CH3 (NOI) is already excluded by _default_transpose_channels(); reaching here
+        # with channel == 3 means the caller explicitly passed channels=[..., 3].
         if channel == 3:
-            return False
+            return True
         inst_idx = cell.instrument if cell.instrument is not None else running_inst
         if inst_idx is not None and 0 <= inst_idx < LSDJ_INSTRUMENT_COUNT:
             proj = self._projects[subsong_idx]
@@ -667,22 +669,55 @@ class LSDJSong(Song):
         new_pid = next((pid for pid in range(LSDJ_PHRASE_COUNT) if pid not in proj.phrases), None)
         if new_pid is None:
             return None
+
+        # Reconstruct song_chains row index corresponding to each entry of _channel_steps[subsong_idx][ch]
+        # (build_lsdj_order_matrix stores 4-tuples (phrase_idx, transpose, chain_idx, chain_step_idx)).
+        start_row = 0
+        if all(proj.song_chains[0][ch] is None for ch in range(4)):
+            for r in range(1, LSDJ_SONG_ROW_COUNT):
+                if any(proj.song_chains[r][ch] is not None for ch in range(4)):
+                    start_row = r
+                    break
+        step_song_rows: list[list[int]] = [[], [], [], []]
+        for ch in range(4):
+            for r in range(start_row, LSDJ_SONG_ROW_COUNT):
+                c_id = proj.song_chains[r][ch]
+                if c_id is None:
+                    break
+                for c_step in proj.chains[c_id].steps:
+                    if c_step.phrase is None:
+                        break
+                    step_song_rows[ch].append(r)
+
         target_set = set(target_refs)
         ch_steps = self._channel_steps[subsong_idx]
-        # Collect chain steps referencing old_tid inside target_refs vs outside target_refs
         in_chains: set[int] = set()
         out_chains: set[int] = set()
+        in_chain_locs: set[tuple[int, int, int]] = set()  # (song_row, ch, cid)
+        in_steps_by_chain: dict[int, set[int]] = {}
         for ch in range(4):
-            for o, (_, cid, _, pid) in enumerate(ch_steps[ch]):
+            rows_for_ch = step_song_rows[ch]
+            for o, (pid, _tr, cid, step_idx) in enumerate(ch_steps[ch]):
                 if pid != old_tid:
                     continue
                 if (o, ch) in target_set:
                     in_chains.add(cid)
+                    if o < len(rows_for_ch):
+                        in_chain_locs.add((rows_for_ch[o], ch, cid))
+                    in_steps_by_chain.setdefault(cid, set()).add(step_idx)
                 else:
                     out_chains.add(cid)
         if not in_chains:
             return None
-        # If any target chain is also used outside target_refs, clone that chain first
+
+        # Also check whether any targeted chain is referenced anywhere else in proj.song_chains
+        # (e.g., on a skipped channel or in another song block after a blank row).
+        for r in range(LSDJ_SONG_ROW_COUNT):
+            for ch in range(4):
+                c_id = proj.song_chains[r][ch]
+                if c_id is not None and c_id in in_chains and (r, ch, c_id) not in in_chain_locs:
+                    out_chains.add(c_id)
+
         chain_remap: dict[int, int] = {}
         shared_chains = in_chains & out_chains
         if shared_chains:
@@ -695,20 +730,20 @@ class LSDJSong(Song):
                 return None
             for old_cid, new_cid in zip(sorted(shared_chains), free_cids):
                 chain_remap[old_cid] = new_cid
+
         cloned = src.copy()
         proj.phrases[new_pid] = cloned
         proj.phrase_allocated[new_pid] = True
         for old_cid, new_cid in chain_remap.items():
             proj.chains[new_cid] = proj.chains[old_cid].copy()
             proj.chains[new_cid].allocated = True
-            for o, ch in target_set:
-                if o < len(ch_steps[ch]):
-                    row_idx, cid, _, pid = ch_steps[ch][o]
-                    if cid == old_cid and pid == old_tid:
-                        proj.song_chains[row_idx][ch] = new_cid
+            for song_row, ch, cid in in_chain_locs:
+                if cid == old_cid:
+                    proj.song_chains[song_row][ch] = new_cid
         for old_cid in in_chains:
             eff_cid = chain_remap.get(old_cid, old_cid)
-            for st in proj.chains[eff_cid].steps:
+            for s_idx in in_steps_by_chain.get(old_cid, ()):
+                st = proj.chains[eff_cid].steps[s_idx]
                 if st.phrase == old_tid:
                     st.phrase = new_pid
         self.sync_orders(subsong=subsong_idx)

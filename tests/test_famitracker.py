@@ -395,3 +395,8 @@ def test_ftm_expansion_validation_set_expansion_and_sequence_constants() -> None
     with pytest.raises(TypeError, match="2-tuple"):
         FTMInstrument(index=0, name="BadTuple", sequences=[(True,)])  # type: ignore[list-item]
 
+    # 4. FTMSequence docstring cross-references SEQ_VOLUME..SEQ_DUTY (#234)
+    doc = FTMSequence.__doc__ or ""
+    for const_name in ("SEQ_VOLUME", "SEQ_ARPEGGIO", "SEQ_PITCH", "SEQ_HIPITCH", "SEQ_DUTY"):
+        assert const_name in doc
+
