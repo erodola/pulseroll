@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import copy
+import heapq
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any, BinaryIO, Literal
 
 from ..._validation import note_to_semitone, parse_note, semitone_to_note, validate_int
 from ...effects import Effect
 from ...song import UNSET, Song
-from ...timeline import NoteEvent, _CellNoteControls
+from ...timeline import (
+    LegatoMode,
+    NoteEndReason,
+    NoteEvent,
+    _CellNoteControls,
+    _iter_song_note_events,
+    _validate_note_event_args,
+)
 from ...timing import EventKind, TimingEvent, TimingSetup
 from ...types import Cell, OrderMatrix, Subsong, Track
 from ...views import CellView
 from .codec import AKS_CANONICAL_VERSION, dump_aks_bytes, load_aks_into
 from .effects import ARKOS_MAX_EFFECT_COLUMNS, decode_arkos_effect, decode_arkos_effect_info
 from .instruments import (
+    ARKOS_DEFAULT_DIGIDRUM_NOTE,
     ARKOS_DEFAULT_REPLAY_HZ,
     ArkosArpeggio,
     ArkosInstrument,
@@ -650,6 +659,202 @@ class ArkosSong(Song):
         abs_semi = octave * 12 + semi + transpose
         eff_note = semitone_to_note(abs_semi)
         return eff_note, abs_semi if 0 <= abs_semi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        return channel == self.subsongs[subsong_idx].n_channels
+
+    def _midi_channel_name(self, subsong_idx: int, channel: int, chip: str | None) -> str:
+        if channel == self.subsongs[subsong_idx].n_channels:
+            return "Digidrum"
+        return super()._midi_channel_name(subsong_idx, channel, chip)
+
+    def _has_event_track_digidrums(self, subsong_idx: int) -> bool:
+        sub = self.subsongs[subsong_idx]
+        if not isinstance(sub, ArkosSubsong) or not sub.event_tracks:
+            return False
+        return any(val > 0 for et in sub.event_tracks.values() for val in et.cells.values())
+
+    def _iter_digidrum_events(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+    ) -> Iterator[NoteEvent]:
+        sub = self.subsongs[subsong_idx]
+        if not isinstance(sub, ArkosSubsong):
+            return
+        digi_ch = sub.n_channels
+        sec_eps = 1e-12 * max_seconds if max_seconds is not None else 0.0
+        running_tick = 0
+        last_end_sec = 0.0
+        stopped_by_max_sec = False
+        pending: tuple[float, int, int, int, int, int, int] | None = None  # (start_s, start_t, ord, row, inst, midi, loop_iter)
+
+        def _make_ev(
+            pend: tuple[float, int, int, int, int, int, int],
+            end_s: float,
+            end_t: int,
+            reason: NoteEndReason,
+        ) -> NoteEvent:
+            s_sec, s_tick, p_ord, p_row, p_inst, p_midi, p_loop = pend
+            return NoteEvent(
+                start_seconds=s_sec,
+                duration_seconds=max(0.0, end_s - s_sec),
+                order_idx=p_ord,
+                row=p_row,
+                channel=digi_ch,
+                note=semitone_to_note(p_midi),
+                midi_note=p_midi if 0 <= p_midi <= 127 else None,
+                instrument=p_inst,
+                volume=None,
+                effects=(),
+                chip="Digidrum",
+                subsong=subsong_idx,
+                loop_iteration=p_loop,
+                end_reason=reason,
+                start_tick=s_tick,
+                duration_ticks=max(0, end_t - s_tick),
+            )
+
+        for step in self._simulate_playback_rows(
+            subsong_idx,
+            start_order=start_order,
+            max_loops=max_loops,
+            max_steps=max_steps,
+            include_cells=False,
+            include_raw_cells=False,
+            steady_state_loops=True,
+        ):
+            rv = step.row_view
+            row_start = rv.start_sec
+            row_end = rv.end_sec
+            row_ticks = rv.ticks
+            if max_seconds is not None and row_start >= max_seconds - sec_eps:
+                if pending is not None:
+                    yield _make_ev(pending, max_seconds, running_tick, "max_seconds")
+                    pending = None
+                stopped_by_max_sec = True
+                break
+
+            ev_val: int | None = None
+            if 0 <= rv.order_idx < len(sub.positions):
+                pat_idx = sub.positions[rv.order_idx].pattern_index
+                if 0 <= pat_idx < len(sub.patterns):
+                    et_idx = sub.patterns[pat_idx].event_track_index
+                    et = sub.event_tracks.get(et_idx)
+                    if et is not None:
+                        ev_val = et.value_at(rv.row)
+            if ev_val is not None and ev_val > 0:
+                if pending is not None:
+                    yield _make_ev(pending, row_start, running_tick, "next_note")
+                digi_note = ARKOS_DEFAULT_DIGIDRUM_NOTE
+                if 0 <= ev_val < len(self.instruments):
+                    inst_obj = self.instruments[ev_val]
+                    if inst_obj.sample is not None:
+                        digi_note = inst_obj.sample.digidrum_note
+                pending = (row_start, running_tick, rv.order_idx, rv.row, ev_val, digi_note, step.loop_iteration)
+
+            if max_seconds is not None and row_end >= max_seconds - sec_eps:
+                row_dur = row_end - row_start
+                tick_dur = (row_dur / row_ticks) if row_ticks > 0 else 0.0
+                frac_ticks = int(round((max_seconds - row_start) / tick_dur)) if tick_dur > 0.0 else 0
+                end_t = running_tick + max(0, min(row_ticks, frac_ticks))
+                if pending is not None:
+                    yield _make_ev(pending, max_seconds, end_t, "max_seconds")
+                    pending = None
+                stopped_by_max_sec = True
+                break
+
+            running_tick += row_ticks
+            last_end_sec = row_end
+
+        if not stopped_by_max_sec and pending is not None:
+            yield _make_ev(pending, last_end_sec, running_tick, "song_end")
+
+    def iter_note_events(
+        self,
+        subsong: int | None = None,
+        *,
+        max_loops: int = 1,
+        max_seconds: float | None = None,
+        max_steps: int = 250_000,
+        start_order: int | None = None,
+        legato_mode: LegatoMode = "merge",
+    ) -> Iterator[NoteEvent]:
+        """Simulate playback and yield :class:`~pulseroll.timeline.NoteEvent` items, including ``event_tracks`` digidrums."""
+        sub_idx, _sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
+            self,
+            subsong,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+        )
+        psg_iter = _iter_song_note_events(
+            self,
+            subsong=sub_idx,
+            max_loops=loops_limit,
+            max_seconds=sec_limit,
+            max_steps=steps_limit,
+            start_order=start_ord,
+            legato_mode=legato_mode,
+        )
+        if not self._has_event_track_digidrums(sub_idx):
+            return psg_iter
+        if sec_limit is not None and sec_limit == 0.0:
+            return iter(())
+        digi_iter = self._iter_digidrum_events(
+            sub_idx,
+            max_loops=loops_limit,
+            max_seconds=sec_limit,
+            max_steps=steps_limit,
+            start_order=start_ord,
+        )
+        return heapq.merge(psg_iter, digi_iter, key=lambda e: (e.start_seconds, e.channel, e.order_idx, e.row))
+
+    def _midi_stream_source(
+        self,
+        subsong_idx: int,
+        *,
+        max_loops: int,
+        max_seconds: float | None,
+        max_steps: int,
+        start_order: int | None,
+        legato_mode: LegatoMode,
+        include_second_chip: bool,
+        end_sec_out: list[float] | None = None,
+    ) -> tuple[Iterator[NoteEvent], int, dict[int, str | None]]:
+        del include_second_chip
+        sub = self.subsongs[subsong_idx]
+        psg_iter = _iter_song_note_events(
+            self,
+            subsong=subsong_idx,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+            legato_mode=legato_mode,
+            _end_sec_out=end_sec_out,
+        )
+        chips: dict[int, str | None] = {ch: self._channel_chip(subsong_idx, ch) for ch in range(sub.n_channels)}
+        if not self._has_event_track_digidrums(subsong_idx):
+            return psg_iter, sub.n_channels, chips
+        chips[sub.n_channels] = "Digidrum"
+        if max_seconds is not None and max_seconds == 0.0:
+            return psg_iter, sub.n_channels + 1, chips
+        digi_iter = self._iter_digidrum_events(
+            subsong_idx,
+            max_loops=max_loops,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
+            start_order=start_order,
+        )
+        merged = heapq.merge(psg_iter, digi_iter, key=lambda e: (e.start_seconds, e.channel, e.order_idx, e.row))
+        return merged, sub.n_channels + 1, chips
 
     def _extract_midi_velocity(
         self,

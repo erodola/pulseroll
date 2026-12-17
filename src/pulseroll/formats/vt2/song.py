@@ -13,6 +13,8 @@ from ..._validation import (
     ECHO_NOTE_SLOTS,
     HEX_DIGITS_UPPER,
     NON_TRIGGER_SPECIAL_NOTES,
+    parse_note,
+    semitone_to_note,
     validate_bool,
     validate_int,
     validate_optional_int,
@@ -24,6 +26,7 @@ from ...timing import LoopRules, TimingEvent, TimingSetup, _PlaybackOutcome
 from ...types import Cell, Subsong, Track
 from ...views import CellView
 from .codec import (
+    _VT2_NOTE_TABLES,
     DEFAULT_VT2_CHIP_FREQ,
     DEFAULT_VT2_INT_FREQ,
     load_vt2_into,
@@ -111,8 +114,8 @@ class VT2Song(Song):
         self._speed: int = spd
         self.order_colors: list[int] = []
         self.extra_metadata: dict[str, str] = {}
-        self.ornaments: list[VT2Ornament] = [VT2Ornament(index=1)]
-        self.instruments: list[VT2Sample] = [VT2Sample(index=1)]
+        self.ornaments: list[VT2Ornament] = [VT2Ornament(index=i) for i in range(1, 16)]
+        self.instruments: list[VT2Sample] = [VT2Sample(index=i) for i in range(1, 32)]
         self.pattern_env_noise: dict[int, dict[int, tuple[int, int]]] = {}
         self.cell_env_orn: dict[tuple[int, int, int], tuple[int, int | None]] = {}
         self._second_chip: VT2Song | None = None
@@ -435,6 +438,33 @@ class VT2Song(Song):
         del subsong_idx, channel
         return "AY-3-8910 #1" if self._second_chip is not None else "AY-3-8910"
 
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        """Resolve VT2 pitch from the active ``note_table`` period table and ``chip_freq``."""
+        del subsong_idx, channel, instrument
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        note_idx = abs_semi - 12  # C-1 == 0 .. B-8 == 95
+        if 0 <= note_idx < 96:
+            tbl = _VT2_NOTE_TABLES[self.note_table] if 0 <= self.note_table < len(_VT2_NOTE_TABLES) else _VT2_NOTE_TABLES[1]
+            period = tbl[note_idx]
+            if period > 0:
+                freq_hz = self.chip_freq / (16.0 * period)
+                midi = round(69.0 + 12.0 * math.log2(freq_hz / 440.0))
+                return eff_note, midi if 0 <= midi <= 127 else None
+        midi = round(abs_semi + 12 + 12.0 * math.log2(self.chip_freq / DEFAULT_VT2_CHIP_FREQ))
+        return eff_note, midi if 0 <= midi <= 127 else None
+
     def _song_chips(self, subsong_indices: Sequence[int] | None = None) -> list[str]:
         del subsong_indices
         if self._second_chip is not None:
@@ -464,6 +494,7 @@ class VT2Song(Song):
         start_order: int | None,
         legato_mode: LegatoMode,
         include_second_chip: bool,
+        end_sec_out: list[float] | None = None,
     ) -> tuple[Iterator[NoteEvent], int, dict[int, str | None]]:
         events = self.iter_note_events(
             subsong=subsong_idx,
@@ -476,6 +507,31 @@ class VT2Song(Song):
         )
         sub = self.subsongs[subsong_idx]
         chip2 = self._second_chip
+        if end_sec_out is not None:
+            o1 = self._simulate_outcome(
+                subsong_idx,
+                start_order=start_order,
+                max_steps=max_steps,
+                steady_state_loops=True,
+            )
+            if include_second_chip and chip2 is not None and chip2.subsongs[0].n_orders > 0 and (
+                start_order is None or start_order < chip2.subsongs[0].n_orders
+            ):
+                o2 = chip2._simulate_outcome(
+                    subsong_idx,
+                    start_order=start_order,
+                    max_steps=max_steps,
+                    steady_state_loops=True,
+                )
+                outcome = self._combine_two_outcomes(o1, o2)
+            else:
+                outcome = o1
+            nat = (
+                outcome.intro_seconds + max_loops * outcome.loop_seconds
+                if (outcome.loops and outcome.loop_seconds > 0.0)
+                else outcome.total_seconds
+            )
+            end_sec_out.append(min(nat, max_seconds) if max_seconds is not None else nat)
         if include_second_chip and chip2 is not None:
             chips: dict[int, str | None] = {ch: "AY-3-8910 #1" for ch in range(sub.n_channels)}
             base = sub.n_channels
@@ -854,6 +910,7 @@ class VT2Song(Song):
         include_pitch_bend: bool = False,
         include_empty_channels: bool = False,
         include_second_chip: bool = True,
+        gm_percussion: bool = False,
     ) -> bytes:
         """Export this VT2 song as a Standard MIDI File (SMF Type 1) byte buffer.
 
@@ -878,6 +935,7 @@ class VT2Song(Song):
             include_pitch_bend=include_pitch_bend,
             include_empty_channels=include_empty_channels,
             include_second_chip=include_second_chip,
+            gm_percussion=gm_percussion,
         )
 
     def save_midi(
@@ -898,6 +956,7 @@ class VT2Song(Song):
         include_pitch_bend: bool = False,
         include_empty_channels: bool = False,
         include_second_chip: bool = True,
+        gm_percussion: bool = False,
     ) -> None:
         """Write this VT2 song as a Standard MIDI File (SMF Type 1) to ``target``."""
         from ...midi import save_song_midi
@@ -919,6 +978,7 @@ class VT2Song(Song):
             include_pitch_bend=include_pitch_bend,
             include_empty_channels=include_empty_channels,
             include_second_chip=include_second_chip,
+            gm_percussion=gm_percussion,
         )
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:

@@ -784,6 +784,25 @@ def _collect_referenced_samples(song: Song) -> tuple[set[int], bool]:
         si_direct = getattr(inst, "sample_index", None)
         if isinstance(si_direct, int) and si_direct >= 0:
             used.add(si_direct)
+
+    # Furnace ZX Beeper (0x9F) triggers samples directly via pattern 17xx effects
+    if fmt == "fur":
+        zx_chans: set[int] = set()
+        offset = 0
+        for chip in _fur_chips(song):
+            ch_count = int(getattr(chip, "channels", 0) or 0)
+            if int(getattr(chip, "chip_id", 0)) == 0x9F:
+                zx_chans.update(range(offset, offset + ch_count))
+            offset += ch_count
+        if zx_chans:
+            for s_idx in range(len(song.subsongs)):
+                for _o, _r, ch, _tid, cell in _iter_order_cells(song, s_idx):
+                    if ch not in zx_chans:
+                        continue
+                    for fx in cell.effects:
+                        if fx is not None and fx.code.upper() == "17" and fx.param is not None:
+                            used.add(int(fx.param))
+
     return used, has_opaque_legacy
 
 
@@ -1510,11 +1529,14 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
         )
 
     if song.FORMAT_NAME == "ftm":
-        seq_by_key: dict[tuple[int, int], Any] = {
-            (int(getattr(s, "seq_type", 0)), int(getattr(s, "index", 0))): s
+        # Key by (chip, seq_type, index) so expansion sequences (e.g. N163) never overwrite 2A03 macros
+        seq_by_key: dict[tuple[str, int, int], Any] = {
+            (str(getattr(s, "chip", "2a03") or "2a03").lower(), int(getattr(s, "seq_type", 0)), int(getattr(s, "index", 0))): s
             for s in getattr(song, "sequences", ())
         }
         for inst in song.instruments:
+            if int(getattr(inst, "inst_type", 1)) != 1:
+                continue
             inst_idx = int(getattr(inst, "index", 0))
             dpcm_km = getattr(inst, "dpcm_keymap", {}) or {}
             seqs = getattr(inst, "sequences", ())
@@ -1530,19 +1552,19 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                         suggestion="Attach a volume sequence (seq_type=0) to every melodic/noise instrument.",
                     )
                 )
-            # ft_txt_to_asm.py:573-616 packs all 4 envelopes (vol, pitch, duty, arp) plus a 5-byte
-            # header into a single <= 256-byte compact instrument block (unattached envelopes emit
-            # a 2-byte default: [0, ENV_STOP]).
+            # ft_txt_to_asm.py:459-467, 573-616 packs all 4 envelopes (vol, pitch, duty, arp) plus a
+            # 5-byte header into a single <= 256-byte compact block. Unattached default_arpeggio has
+            # values=[] (1 byte: ENV_STOP), whereas default vol/pitch/duty emit [0, ENV_STOP] (2 bytes).
             compact_bytes = 5
             for seq_type in (0, 2, 4, 1):
                 if seqs and len(seqs) > seq_type and seqs[seq_type][0]:
-                    seq_obj = seq_by_key.get((seq_type, int(seqs[seq_type][1])))
+                    seq_obj = seq_by_key.get(("2a03", seq_type, int(seqs[seq_type][1])))
                     if seq_obj is not None:
                         s_data = getattr(seq_obj, "data", ())
                         s_loop = int(getattr(seq_obj, "loop", -1))
                         compact_bytes += len(s_data) + (2 if s_loop >= 0 else 1)
                         continue
-                compact_bytes += 2
+                compact_bytes += 1 if seq_type == 1 else 2
             if compact_bytes > 256:
                 diags.append(
                     LintDiagnostic(
@@ -2404,7 +2426,7 @@ def _gt2_packed_pattern_bytes(track: Track, *, no_effects: bool = False) -> int:
     cur_inst: int | None = None
     last_cmd = 0 if no_effects else -1
     last_data = 0 if no_effects else -1
-    n_bytes = 1  # trailing 0x00 pattern end marker
+    n_bytes = 0  # greloc.c:1875 checks destsize > 256 BEFORE appending optional 0x00 endmark
     rest_run = 0
 
     def _flush_rests() -> None:
@@ -2459,6 +2481,9 @@ def _gt2_packed_pattern_bytes(track: Track, *, no_effects: bool = False) -> int:
             n_bytes += 1  # note/keyoff/keyon byte
 
     _flush_rests()
+    # greloc.c:1875-1881: if destsize > 256 -> overflow; if destsize < 256 -> append 0x00 endmark
+    if n_bytes < 256:
+        n_bytes += 1
     return n_bytes
 
 
@@ -2584,10 +2609,12 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 )
             )
 
-    # greloc.c:257, 346-375 only runs exectable() on instruments actually used in patterns (`instrused[c]`).
-    # Keep broken pointers on unused instruments as warnings so unused slots (e.g. sixpack.sng inst 30)
-    # do not falsely fail gt2_standard parity with gt2reloc.
+    # greloc.c:257, 346-375 unconditionally sets instrused[1] = 1 (0-based index 0) and runs
+    # exectable() on instruments actually used in patterns. Keep broken pointers on unused
+    # instruments > 0 as warnings (e.g. sixpack.sng inst 30).
     used_insts: set[int] = set()
+    if song.instruments:
+        used_insts.add(0)
     for s_idx in range(len(song.subsongs)):
         used_insts.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
 
@@ -2669,15 +2696,36 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 location=LintLocation(section="tracks"),
             )
         )
+    used_pats: set[int] = set()
+    for ch_lists in order_lists:
+        for ol in ch_lists:
+            for st in getattr(ol, "steps", ()):
+                p_id = getattr(st, "pattern", None)
+                if isinstance(p_id, int):
+                    used_pats.add(p_id)
+    if not used_pats:
+        for s_idx in range(len(song.subsongs)):
+            sub_s = song.subsongs[s_idx]
+            for o in range(song._effective_n_orders(sub_s)):
+                for ch in range(sub_s.n_channels):
+                    tid = song._channel_order_track(sub_s, o, ch)
+                    if tid is not None:
+                        used_pats.add(tid)
+
     no_effects = True
-    for tr in pool.values():
+    for pid, tr in pool.items():
+        if pid not in used_pats:
+            continue
         for _r, cell in tr.iter_nonempty():
             if cell.effects and any(fx is not None for fx in cell.effects):
                 no_effects = False
                 break
         if not no_effects:
             break
+
+    _gt2_fx_table_map = {"8": "wave_table", "9": "pulse_table", "A": "filter_table"}
     for pid, tr in sorted(pool.items()):
+        is_used_pat = pid in used_pats
         if tr.n_rows > 128:
             diags.append(
                 LintDiagnostic(
@@ -2692,14 +2740,71 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         if packed_sz > 256:
             diags.append(
                 LintDiagnostic(
-                    severity="error",
+                    severity="error" if is_used_pat else "warning",
                     code="GT2004",
                     target="gt2_standard",
-                    message=f"Pattern {pid} packs to ~{packed_sz} bytes (> 256-byte gt2reloc pattern limit).",
+                    message=(
+                        f"Pattern {pid}{'' if is_used_pat else ' (unused)'} packs to ~{packed_sz} bytes "
+                        "(> 256-byte gt2reloc pattern limit)."
+                    ),
                     location=LintLocation(section="tracks", track_id=pid),
                     suggestion="Split this dense pattern across two shorter patterns.",
                 )
             )
+        # greloc.c:276-277: active pattern 8xx/9xx/Axx (SETWAVEPTR/SETPULSEPTR/SETFILTERPTR) table checks
+        if is_used_pat:
+            for r, cell in tr.iter_nonempty():
+                for fx in cell.effects:
+                    if fx is None:
+                        continue
+                    fx_tbl_name = _gt2_fx_table_map.get(fx.code.upper())
+                    if fx_tbl_name is None:
+                        continue
+                    ptr = int(fx.param or 0)
+                    if ptr == 0:
+                        continue
+                    tbl = tables[fx_tbl_name]
+                    if ptr > len(tbl):
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="GT2005",
+                                target="gt2_standard",
+                                message=(
+                                    f"Pattern {pid} row {r} effect {fx.raw()} sets {fx_tbl_name} ptr={ptr} "
+                                    f"> length ({len(tbl)}); gt2reloc aborts with TABLE EXECUTION OVERFLOWS."
+                                ),
+                                location=LintLocation(track_id=pid, row=r),
+                            )
+                        )
+                    else:
+                        starts_ff, overflows = _gt2_table_walks_to_terminator(tbl, ptr)
+                        if starts_ff:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="error",
+                                    code="GT2005",
+                                    target="gt2_standard",
+                                    message=(
+                                        f"Pattern {pid} row {r} effect {fx.raw()} points directly to a $FF jump row "
+                                        f"in {fx_tbl_name} (rejected by gt2reloc)."
+                                    ),
+                                    location=LintLocation(track_id=pid, row=r),
+                                )
+                            )
+                        elif overflows:
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="error",
+                                    code="GT2001",
+                                    target="gt2_standard",
+                                    message=(
+                                        f"Pattern {pid} row {r} effect {fx.raw()} overflows {fx_tbl_name} "
+                                        "without a $FF terminator (rejected by gt2reloc)."
+                                    ),
+                                    location=LintLocation(track_id=pid, row=r),
+                                )
+                            )
 
     del subsongs
     return diags
@@ -3052,7 +3157,7 @@ register_lint_target(
 register_lint_target(
     "nes_hardware",
     _check_nes_hardware,
-    description="NES 2A03 hardware limits (16,369B unbanked DPCM window, $4013 4081B cap, Pulse A-1 / Triangle A-0 floors, NMI timing).",
+    description="NES 2A03 hardware limits (16,369B unbanked DPCM window, $4013 4081B cap, Pulse/Triangle A-0 floor, NMI timing).",
     applicable_formats=("ftm", "fur", "dmf"),
 )
 register_lint_target(

@@ -32,7 +32,7 @@ __all__ = [
 
 ARKOS_DEFAULT_PSG_FREQUENCY_HZ: int = 2_000_000
 ARKOS_DEFAULT_REPLAY_HZ: float = 50.0
-ARKOS_DEFAULT_DIGIDRUM_NOTE: int = 48
+ARKOS_DEFAULT_DIGIDRUM_NOTE: int = 72  # C-6 per AT3 PsgValues.h:91 (12 * 6)
 
 ARKOS_PSG_TYPES: tuple[str, ...] = ("ay", "ym")
 ARKOS_MIXING_OUTPUTS: tuple[str, ...] = ("ABC", "ACB", "BAC", "BCA", "CAB", "CBA", "left", "center", "right")

@@ -98,6 +98,12 @@ def _make_all_10_songs() -> list[tuple[str, Song, str]]:
 
 
 def test_iter_note_events_all_10_formats_basic_and_duration_agreement() -> None:
+    expected_midi = {
+        "fur": 72,   # NES 2A03 Pulse 1 (+12 st)
+        "ftm": 72,   # NES 2A03 Pulse 1 (+12 st)
+        "vt2": 58,   # Sound Tracker NoteTable=1 @ 1.75 MHz
+        "a2m": 48,   # AdLib Tracker II (-12 st)
+    }
     for label, song, chip_substr in _make_all_10_songs():
         dur = song.get_duration()
         events = list(song.iter_note_events())
@@ -105,7 +111,7 @@ def test_iter_note_events_all_10_formats_basic_and_duration_agreement() -> None:
         ev = events[0]
         assert isinstance(ev, NoteEvent)
         assert ev.note == "C-4"
-        assert ev.midi_note == 60
+        assert ev.midi_note == expected_midi.get(label, 60)
         assert ev.channel == 0
         assert ev.order_idx == 0
         assert ev.row == 0
@@ -537,9 +543,9 @@ def test_v121_timeline_delay_cut_legato_echo_and_format_controls() -> None:
     ftm_echo.set_note(0, 1, 0, "E-4", instrument=0)
     ftm_echo.set_note(0, 2, 0, "^1")
     assert [(e.note, e.midi_note) for e in ftm_echo.iter_note_events()] == [
-        ("C-4", 60),
-        ("E-4", 64),
-        ("C-4", 60),
+        ("C-4", 72),
+        ("E-4", 76),
+        ("C-4", 72),
     ]
 
     # 7. #129(4): GT2 300 tied note, FTM Qxy/Rxy cancelling sticky 3xx, Furnace E7xx, AHX/HVL EC0 no-op

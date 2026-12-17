@@ -523,6 +523,7 @@ def _iter_song_note_events(
     start_order: int | None = None,
     legato_mode: LegatoMode = "merge",
     loop_tracker: _LoopTracker | None = None,
+    _end_sec_out: list[float] | None = None,
 ) -> Iterator[NoteEvent]:
     """Stream :class:`NoteEvent` instances in chronological ``(start_seconds, channel)`` order."""
     sub_idx, sub, loops_limit, sec_limit, steps_limit, start_ord = _validate_note_event_args(
@@ -535,10 +536,14 @@ def _iter_song_note_events(
         legato_mode=legato_mode,
     )
     if sec_limit is not None and sec_limit == 0.0:
+        if _end_sec_out is not None:
+            _end_sec_out.append(0.0)
         return
 
     n_ch = sub.n_channels
     if n_ch <= 0:
+        if _end_sec_out is not None:
+            _end_sec_out.append(0.0)
         return
 
     state = _TimelineState(
@@ -616,3 +621,7 @@ def _iter_song_note_events(
     if not stopped_by_max_sec:
         state.close_all(last_end_sec, running_tick, "song_end")
         yield from state.flush_ready()
+        if _end_sec_out is not None:
+            _end_sec_out.append(last_end_sec)
+    elif _end_sec_out is not None and sec_limit is not None:
+        _end_sec_out.append(sec_limit)

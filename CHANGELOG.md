@@ -4,6 +4,31 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-12-17
+
+Cross-format native-engine, real-browser, and compiler ground-truth parity fixes (`#217`–`#222`).
+
+### Fixed
+- **Arkos Tracker (`.aks`) digidrum default pitch (`#217`)**:
+  - Updated `ARKOS_DEFAULT_DIGIDRUM_NOTE` from `48` to `72` (`C-6`, matching official AT3 `PsgValues.h:91`) and omitted default `<digiNote>` on canonical AT3 save (`InstrumentSerializer.cpp:148`), preventing 2-octave digidrum pitch shifts on load/save.
+- **HTML Report (`html_report.py`) real-browser fixes (`#218`)**:
+  - Fixed Piano Roll SVG Zoom (`1.5×`, `2×`, `3×`) by adding `preserveAspectRatio="xMinYMin meet"` and scaling both `width` and `height` proportionally (and preserving zoom across subsong switches) so zoomed notes expand cleanly left-aligned instead of shifting off-screen.
+  - Bounded `.lint-list` to `max-height: 420px; overflow-y: auto;` so large lint reports remain scrollable without pushing the piano roll down.
+- **Cross-format hardware sounding-pitch parity (`#219`)**:
+  - Implemented hardware-accurate `Song._resolve_event_pitch()` overrides for SN76489 / T6W28 (`+24 st` on Furnace & DMF), NES 2A03 Pulse 1/2, VRC6 Pulse/Saw, MMC5 Pulse (`+12 st` on FTM, Furnace, DMF), FDS (`-12 st`), PC Engine HuC6280 (`+12 st`), DMG Wave CH3 (`-12 st` across Furnace, DMF, UGE, and non-KIT LSDJ), AdLib Tracker II (`-12 st`), and Vortex Tracker II (`ChipFreq` + all 5 `NoteTable` period tables).
+- **MIDI & playback fidelity (`#220`)**:
+  - Advanced Track 0 `End-of-Track (FF 2F 00)` in `song_to_midi()` to the full simulated playback duration so trailing silence before loop wrap is preserved.
+  - Fixed GoatTracker 2 initial tempo when `instruments[62].ad == 2` to set `tempo = ad - 1 = 1` (funktempo, matching `gplay.c:220-221`).
+  - Removed static pitch-bend emission for LSDJ `Pxx` (continuous portamento speed, not a static detune).
+  - Preserved FTM/DNM 2A03 Noise (`0-#`..`F-#`) in `iter_note_events()` / `to_midi()` (MIDI `36..51`), added Arkos `event_tracks` digidrum events on a dedicated `"Digidrum"` channel, and added optional `gm_percussion: bool = False` routing noise/rhythm/DPCM/digidrum tracks to GM Channel 10.
+- **Vortex Tracker II (`.vt2`) save compatibility (`#221`)**:
+  - Emitted canonical `[Ornament1]..[Ornament15]` and `[Sample1]..[Sample31]` sections (and initialized `VT2Song()` with canonical banks) for Vortex Tracker II and Arkos Tracker 3 import compatibility.
+  - Normalized `[Info]...[/Info]` line endings to CRLF.
+- **Linter (`lint.py`) compiler boundary polish (`#222`)**:
+  - Fixed `ggsound` `GGS006` unattached arpeggio default size (1 byte `ENV_STOP`, not 2 bytes), keyed `seq_by_key` by `(chip, seq_type, index)`, and guarded `inst_type == 1`.
+  - Aligned `gt2_standard` with `gt2reloc`: exact 256-byte packed pattern endmark omission (`greloc.c:1875-1879`), unconditional tracing of instrument 0 (`instrused[1] = 1`), downgrading unused `> 256B` patterns to warnings, and checking active pattern `8xx`/`9xx`/`Axx` table-pointer overflows.
+  - Updated `nes_hardware` target description (`Pulse/Triangle A-0 floor`) and recognized Furnace ZX Beeper (`0x9F`) pattern `17xx` sample triggers in `GEN004`.
+
 ## [1.6.3] - 2026-12-17
 
 Fix `v1.6.2` linter regressions and close remaining compiler/corpus parity gaps (`#213`–`#215`).

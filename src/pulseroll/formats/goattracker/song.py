@@ -420,17 +420,14 @@ class GoatTrackerSong(Song):
         return Effect(code, fx.param)
 
     def _initial_tempo_register(self) -> int:
-        # GoatTracker 2 convention: instrument 63 (0-based 62) with ad >= 2 and wave_ptr == 0 sets initial tempo.
-        # Decrement only when >= 3 (same encoding as Fxx) so ad == 2 stays 2 (3 ticks) rather than selecting funktempo.
+        # GoatTracker 2 gplay.c:220-221: instrument 63 (0-based 62) with ad >= 2 and wave_ptr == 0
+        # unconditionally sets tempo = ad - 1 (so ad == 2 -> tempo 1, selecting funktempo).
         if (
             len(self.instruments) >= MAX_GT_INSTRUMENTS
             and self.instruments[MAX_GT_INSTRUMENTS - 1].ad >= 2
             and self.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
         ):
-            nt = self.instruments[MAX_GT_INSTRUMENTS - 1].ad
-            if nt >= 3:
-                nt -= 1
-            return nt
+            return self.instruments[MAX_GT_INSTRUMENTS - 1].ad - 1
         return DEFAULT_GT_TEMPO * self._speed_multiplier - 1
 
     def _timing_setup(self, subsong: int) -> TimingSetup:

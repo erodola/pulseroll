@@ -1030,7 +1030,8 @@ def load_goattracker_into(song: GoatTrackerSong, data: bytes) -> None:
         and parsed.instruments[MAX_GT_INSTRUMENTS - 1].wave_ptr == 0
     ):
         ad_val = parsed.instruments[MAX_GT_INSTRUMENTS - 1].ad
-        init_speed = (ad_val - 1 if ad_val >= 3 else ad_val) + 1
+        # gplay.c:220-221 sets tempo = ad - 1 (ad == 2 -> tempo 1 -> funktempo 6/9 ticks; ad >= 3 -> ad ticks)
+        init_speed = 6 if ad_val == 2 else ad_val
 
     subsongs: list[Subsong] = []
     for sub_idx, ch_orders in enumerate(parsed.order_lists):

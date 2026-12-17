@@ -491,7 +491,7 @@ class UGESong(Song):
         transpose: int,
         instrument: int | None,
     ) -> tuple[str, int | None]:
-        del subsong_idx, channel, instrument
+        del subsong_idx, instrument
         parsed = parse_note(raw_note)
         if parsed is None:
             return raw_note, None
@@ -499,7 +499,13 @@ class UGESong(Song):
         abs_semi = octave * 12 + semi + transpose
         eff_note = semitone_to_note(abs_semi)
         # hUGETracker Game Boy DMG convention: C-3 (code 0) = 65.41 Hz = MIDI 36, C-5 = 60, A-5 = 69.
-        return eff_note, abs_semi if 0 <= abs_semi <= 127 else None
+        # DMG Wave CH3 divides by 65,536 instead of Pulse's 131,072 (-1 octave on standard 1-cycle waves).
+        midi = (abs_semi - 12) if channel == 2 else abs_semi
+        return eff_note, midi if 0 <= midi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        return channel == 3
 
     def _extract_midi_velocity(
         self,

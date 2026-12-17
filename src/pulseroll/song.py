@@ -1202,6 +1202,11 @@ class Song(ABC):
         del sub, channels
         return None
 
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        """Return ``True`` if ``channel`` is a noise, rhythm, DPCM, or digidrum channel."""
+        del subsong_idx, channel
+        return False
+
     def _midi_stream_source(
         self,
         subsong_idx: int,
@@ -1212,18 +1217,44 @@ class Song(ABC):
         start_order: int | None,
         legato_mode: LegatoMode,
         include_second_chip: bool,
+        end_sec_out: list[float] | None = None,
     ) -> tuple[Iterator[NoteEvent], int, dict[int, str | None]]:
         """Return ``(note_events_iter, total_channels, channel_chips)`` for SMF export."""
         del include_second_chip
         sub = self.subsongs[subsong_idx]
-        events = self.iter_note_events(
-            subsong=subsong_idx,
-            max_loops=max_loops,
-            max_seconds=max_seconds,
-            max_steps=max_steps,
-            start_order=start_order,
-            legato_mode=legato_mode,
-        )
+        if type(self).iter_note_events is Song.iter_note_events:
+            events = _iter_song_note_events(
+                self,
+                subsong=subsong_idx,
+                max_loops=max_loops,
+                max_seconds=max_seconds,
+                max_steps=max_steps,
+                start_order=start_order,
+                legato_mode=legato_mode,
+                _end_sec_out=end_sec_out,
+            )
+        else:
+            events = self.iter_note_events(
+                subsong=subsong_idx,
+                max_loops=max_loops,
+                max_seconds=max_seconds,
+                max_steps=max_steps,
+                start_order=start_order,
+                legato_mode=legato_mode,
+            )
+            if end_sec_out is not None:
+                outcome = self._simulate_outcome(
+                    subsong_idx,
+                    start_order=start_order,
+                    max_steps=max_steps,
+                    steady_state_loops=True,
+                )
+                nat = (
+                    outcome.intro_seconds + max_loops * outcome.loop_seconds
+                    if (outcome.loops and outcome.loop_seconds > 0.0)
+                    else outcome.total_seconds
+                )
+                end_sec_out.append(min(nat, max_seconds) if max_seconds is not None else nat)
         chips = {ch: self._channel_chip(subsong_idx, ch) for ch in range(sub.n_channels)}
         return events, sub.n_channels, chips
 
@@ -1972,6 +2003,7 @@ class Song(ABC):
         include_program_changes: bool = True,
         include_pitch_bend: bool = False,
         include_empty_channels: bool = False,
+        gm_percussion: bool = False,
     ) -> bytes:
         """Export this song as a Standard MIDI File (SMF Type 1) byte buffer.
 
@@ -1994,6 +2026,7 @@ class Song(ABC):
             include_program_changes=include_program_changes,
             include_pitch_bend=include_pitch_bend,
             include_empty_channels=include_empty_channels,
+            gm_percussion=gm_percussion,
         )
 
     def save_midi(
@@ -2013,6 +2046,7 @@ class Song(ABC):
         include_program_changes: bool = True,
         include_pitch_bend: bool = False,
         include_empty_channels: bool = False,
+        gm_percussion: bool = False,
     ) -> None:
         """Write this song as a Standard MIDI File (SMF Type 1) to ``target``.
 
@@ -2036,6 +2070,7 @@ class Song(ABC):
             include_program_changes=include_program_changes,
             include_pitch_bend=include_pitch_bend,
             include_empty_channels=include_empty_channels,
+            gm_percussion=gm_percussion,
         )
 
     def lint(

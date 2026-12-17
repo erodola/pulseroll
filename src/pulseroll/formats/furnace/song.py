@@ -6,7 +6,7 @@ import os
 from collections.abc import Sequence
 from typing import BinaryIO
 
-from ..._validation import HEX_DIGITS_UPPER, validate_int, validate_note
+from ..._validation import HEX_DIGITS_UPPER, parse_note, semitone_to_note, validate_int, validate_note
 from ...effects import Effect
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
@@ -244,6 +244,66 @@ class FurnaceSong(Song):
             offset += chip.channels
         eff_scale = scale if ceiling is None else ceiling
         return super()._normalize_midi_volume(0, channel, volume, eff_scale)
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        del subsong_idx, instrument
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        shift = 0
+        offset = 0
+        for chip in self.chips:
+            if offset <= channel < offset + chip.channels:
+                cid = chip.chip_id
+                local_ch = channel - offset
+                if cid in (0x03, 0xBF):  # SN76489 / T6W28
+                    shift = 24
+                elif (
+                    (cid in (0x06, 0xF1) and local_ch in (0, 1))  # NES / 5E01 Pulse 1 & 2
+                    or (cid == 0x88 and local_ch in (0, 1, 2))    # VRC6 Pulse 1 & 2, Saw
+                    or (cid == 0x8B and local_ch in (0, 1))       # MMC5 Pulse 1 & 2
+                    or cid == 0x05                                # PC Engine HuC6280
+                ):
+                    shift = 12
+                elif cid == 0x8A or (cid == 0x04 and local_ch == 2):  # FDS or DMG Wave CH3
+                    shift = -12
+                break
+            offset += chip.channels
+        midi = abs_semi + 12 + shift
+        return eff_note, midi if 0 <= midi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        offset = 0
+        for chip in self.chips:
+            if offset <= channel < offset + chip.channels:
+                cid = chip.chip_id
+                local_ch = channel - offset
+                if cid in (0x06, 0xF1):  # NES / 5E01 Noise, DPCM
+                    return local_ch in (3, 4)
+                if cid in (0x03, 0x04, 0xBF):  # SN76489 / GB / T6W28 Noise
+                    return local_ch == 3
+                if cid in (0x8E, 0xB7, 0xC4, 0x9E, 0xDE, 0xC5):  # YM2608 / YM2610B rhythm
+                    n_fm = 6 if cid in (0x8E, 0x9E) else (9 if cid in (0xB7, 0xDE) else 10)
+                    return n_fm + 3 <= local_ch < n_fm + 9
+                if cid in (0xA5, 0xA6, 0xC2):  # YM2610 ADPCM-A rhythm
+                    n_fm = 4 if cid == 0xA5 else (7 if cid == 0xA6 else 8)
+                    return n_fm + 3 <= local_ch < n_fm + 9
+                if cid in (0xA2, 0xA3, 0xA4, 0xA7, 0xAF, 0xB3):  # OPL/OPLL Drums
+                    return local_ch >= chip.channels - 5
+                return False
+            offset += chip.channels
+        return False
 
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):

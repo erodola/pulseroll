@@ -90,15 +90,18 @@ def _pitch_bend_event(midi_ch: int, value_14bit: int) -> bytes:
     return bytes((0xE0 | (midi_ch & 0x0F), lsb, msb))
 
 
-def _build_track_chunk(events: list[tuple[int, int, int, bytes]]) -> bytes:
+def _build_track_chunk(
+    events: list[tuple[int, int, int, bytes]],
+    *,
+    end_tick: int | None = None,
+) -> bytes:
     """Encode sorted ``(tick, priority, seq, raw_message)`` entries into an ``MTrk`` chunk."""
     events.sort(key=_EVENT_SORT_KEY)
     body = bytearray()
     append_byte = body.append
     extend_bytes = body.extend
-    prev_tick = 0
-    for tick, _prio, _seq, payload in events:
-        delta = tick - prev_tick
+
+    def _write_delta(delta: int) -> None:
         if delta < 0:
             delta = 0
         if delta < 0x80:
@@ -120,10 +123,16 @@ def _build_track_chunk(events: list[tuple[int, int, int, bytes]]) -> bytes:
                 f"MIDI delta time {delta} exceeds SMF 1.0 4-byte VLQ limit ({_MAX_VLQ}); "
                 "use a lower ticks_per_beat or bpm."
             )
+
+    prev_tick = 0
+    for tick, _prio, _seq, payload in events:
+        _write_delta(tick - prev_tick)
         extend_bytes(payload)
         prev_tick = tick
-    # End-of-Track meta-event (FF 2F 00) at delta 0 after final event.
-    extend_bytes(b"\x00\xFF\x2F\x00")
+    # End-of-Track meta-event (FF 2F 00), advancing to end_tick when trailing silence exists.
+    eot_delta = (end_tick - prev_tick) if (end_tick is not None and end_tick > prev_tick) else 0
+    _write_delta(eot_delta)
+    extend_bytes(b"\xFF\x2F\x00")
     return b"MTrk" + struct.pack(">I", len(body)) + bytes(body)
 
 
@@ -162,8 +171,10 @@ def _encode_events_to_smf(
     include_program_changes: bool,
     include_pitch_bend: bool,
     include_empty_channels: bool,
+    gm_percussion: bool = False,
     total_channels: int,
     channel_chips: dict[int, str | None],
+    end_sec_out: list[float] | None = None,
 ) -> bytes:
     from .song import Song as _Song
 
@@ -278,15 +289,28 @@ def _encode_events_to_smf(
     for t_tick, t_us in conductor_tempos[1:]:
         conductor_events.append((t_tick, _PRIO_META, c_seq, _tempo_event(t_us)))
         c_seq += 1
-    tracks: list[bytes] = [_build_track_chunk(conductor_events)]
+    total_end_sec = max(end_sec_out) if end_sec_out else 0.0
+    conductor_end_tick = _sec_to_tick(total_end_sec) if total_end_sec > 0.0 else None
+    tracks: list[bytes] = [_build_track_chunk(conductor_events, end_tick=conductor_end_tick)]
 
-    use_multi_port = len(sorted_channels) > 15
+    melodic_count = sum(
+        1 for ch in sorted_channels if not (gm_percussion and song._is_percussion_channel(sub_idx, ch))
+    )
+    use_multi_port = melodic_count > 15
     norm_vol = song._normalize_midi_volume
 
     # Tracks 1..N: One MIDI track per chip channel
-    for ordinal, ch in enumerate(sorted_channels):
+    melodic_ordinal = 0
+    for ch in sorted_channels:
         ch_notes = by_channel.pop(ch)
-        midi_ch = _assign_midi_channel(ordinal)
+        is_gm_perc = gm_percussion and song._is_percussion_channel(sub_idx, ch)
+        if is_gm_perc:
+            midi_ch = 9
+            track_port = 0
+        else:
+            midi_ch = _assign_midi_channel(melodic_ordinal)
+            track_port = melodic_ordinal // 15
+            melodic_ordinal += 1
         label = song._midi_channel_name(sub_idx, ch, channel_chips.get(ch))
 
         vol_scale = _infer_volume_scale(song, ch_notes) if ch_notes else 127
@@ -295,7 +319,7 @@ def _encode_events_to_smf(
         ]
         seq = 1
         if use_multi_port:
-            track_msgs.append((0, _PRIO_META, seq, _midi_port_event(ordinal // 15)))
+            track_msgs.append((0, _PRIO_META, seq, _midi_port_event(track_port)))
             seq += 1
 
         last_program: int | None = None
@@ -324,7 +348,7 @@ def _encode_events_to_smf(
                         track_msgs[prev_on_pos] = None
                         track_msgs[prev_off_pos] = None
 
-            if include_program_changes and inst is not None:
+            if include_program_changes and not is_gm_perc and inst is not None:
                 program = inst & 0x7F
                 if program != last_program:
                     track_msgs.append((start_tick, _PRIO_PROGRAM, seq, bytes((0xC0 | midi_ch, program))))
@@ -384,12 +408,15 @@ def song_to_midi(
     include_pitch_bend: bool = False,
     include_empty_channels: bool = False,
     include_second_chip: bool = True,
+    gm_percussion: bool = False,
 ) -> bytes:
     """Serialize ``song`` to Standard MIDI File (SMF Type 1) bytes using pure Python stdlib.
 
-    Built directly on :meth:`~pulseroll.song.Song.iter_note_events` so tempo changes,
-    grooves, virtual tempo, transposes, note cuts/delays, and loop lengths translate
-    faithfully into MIDI tick timestamps.
+    Built directly on :meth:`~pulseroll.song.Song.iter_note_events` (``steady_state_loops=True``,
+    matching :func:`~pulseroll.analysis.get_loop_info` — note that :meth:`~pulseroll.song.Song.get_duration`
+    uses ``steady_state_loops=False`` when speed changes precede loop wrap). Track 0's
+    End-of-Track meta-event advances to the full simulated playback duration so trailing silence
+    before loop wrap is preserved in DAWs.
 
     :param song: Loaded or constructed :class:`~pulseroll.song.Song`.
     :param subsong: 0-based subsong index (defaults to ``song.current_subsong``).
@@ -408,12 +435,15 @@ def song_to_midi(
     :param include_program_changes: Emit MIDI Program Change messages from instrument indices
         (modulo 128) when ``True`` (default).
     :param include_pitch_bend: Emit 14-bit MIDI pitch-bend messages for format-native
-        fine-pitch / detune / slide effects (``Pxx`` on FTM/LSDJ, ``E5xx`` on Furnace/DMF,
+        static fine-pitch / detune effects (``Pxx`` on FTM, ``E5xx`` on Furnace/DMF,
         ``0Pxx`` on BambooTracker) attached to note-trigger rows when ``True`` (default ``False``).
     :param include_empty_channels: Emit named empty tracks for silent channels when ``True``
         (default ``False``).
     :param include_second_chip: On dual-chip VT2 TurboSound modules, include Chip 2 channels
         ``3..5`` when ``True`` (default). Ignored on single-chip formats.
+    :param gm_percussion: When ``True``, route noise, rhythm, DPCM, and digidrum channels to
+        GM Percussion Channel 10 (0-based MIDI channel ``9``) instead of melodic channels.
+        Defaults to ``False`` (all tracks use melodic channels ``0..8, 10..15``).
     """
     from .song import Song as _Song
 
@@ -447,7 +477,9 @@ def song_to_midi(
     bend_flag = validate_bool(include_pitch_bend, name="include_pitch_bend")
     empty_flag = validate_bool(include_empty_channels, name="include_empty_channels")
     second_chip_flag = validate_bool(include_second_chip, name="include_second_chip")
+    gm_perc_flag = validate_bool(gm_percussion, name="gm_percussion")
 
+    end_sec_box: list[float] = []
     events, total_channels, channel_chips = song._midi_stream_source(
         sub_idx,
         max_loops=loops_limit,
@@ -456,6 +488,7 @@ def song_to_midi(
         start_order=start_ord,
         legato_mode=legato_mode,
         include_second_chip=second_chip_flag,
+        end_sec_out=end_sec_box,
     )
     return _encode_events_to_smf(
         song,
@@ -469,8 +502,10 @@ def song_to_midi(
         include_program_changes=prog_flag,
         include_pitch_bend=bend_flag,
         include_empty_channels=empty_flag,
+        gm_percussion=gm_perc_flag,
         total_channels=total_channels,
         channel_chips=channel_chips,
+        end_sec_out=end_sec_box,
     )
 
 
@@ -492,6 +527,7 @@ def save_song_midi(
     include_pitch_bend: bool = False,
     include_empty_channels: bool = False,
     include_second_chip: bool = True,
+    gm_percussion: bool = False,
 ) -> None:
     """Export ``song`` via :func:`song_to_midi` and write it to ``target`` (path or writable binary stream)."""
     data = song_to_midi(
@@ -510,5 +546,6 @@ def save_song_midi(
         include_pitch_bend=include_pitch_bend,
         include_empty_channels=include_empty_channels,
         include_second_chip=include_second_chip,
+        gm_percussion=gm_percussion,
     )
     _io.write(target, data)

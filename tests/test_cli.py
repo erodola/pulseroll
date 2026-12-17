@@ -270,7 +270,7 @@ def test_v131_cli_sparse_instruments_assets_and_kinds(tmp_path: Path, capsys: py
     assert main(["instruments", "--json", str(p_vt2)]) == 0
     d_vt2 = json.loads(capsys.readouterr().out)
     assert d_vt2["used_instruments"] == [1]
-    assert d_vt2["instruments"][0]["index"] == 1 and d_vt2["instruments"][0]["used"] is True
+    assert d_vt2["instruments"][1]["index"] == 1 and d_vt2["instruments"][1]["used"] is True
 
     # 5. FurnaceInstrument.type + wavetables + samples text & JSON output
     fur = FurnaceSong(chips=[FurnaceChip(0x06, 5)], n_rows=4)

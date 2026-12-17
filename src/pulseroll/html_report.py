@@ -165,6 +165,7 @@ def _build_piano_roll_svg(
 
         parts: list[str] = [
             f'<svg xmlns="{_SVG_NS}" class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" '
+            f'preserveAspectRatio="xMinYMin meet" '
             f'width="{svg_w}" height="{svg_h}" role="img" aria-label="Piano roll timeline">'
         ]
         parts.append(
@@ -235,6 +236,7 @@ def _build_piano_roll_svg(
     svg_h = int(top_pad + plot_h + bot_pad)
     parts = [
         f'<svg xmlns="{_SVG_NS}" class="pr-svg" viewBox="0 0 {svg_w} {svg_h}" '
+        f'preserveAspectRatio="xMinYMin meet" '
         f'width="{svg_w}" height="{svg_h}" role="img" aria-label="Channel activity timeline">'
     ]
     parts.append(
@@ -856,7 +858,7 @@ button.active { border-color: var(--accent); color: var(--accent); font-weight: 
 }
 .ch-pill.off { opacity: 0.4; }
 .ch-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
-.pr-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: var(--bg); }
+.pr-scroll { overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: var(--bg); }
 .pr-svg { display: block; }
 .pr-bg { fill: var(--surface); }
 .pr-grid { stroke: var(--border); stroke-width: 1; opacity: 0.55; }
@@ -917,7 +919,7 @@ button.active { border-color: var(--accent); color: var(--accent); font-weight: 
 .kv-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 1px 6px 1px 0; width: 42%; }
 .kv-table td { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; padding: 1px 0; }
 .wt-row { display: flex; align-items: center; gap: 10px; color: var(--accent); }
-.lint-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.lint-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; padding-right: 4px; }
 .lint-item { padding: 7px 10px; border-radius: 6px; background: var(--surface-2); border-left: 3px solid var(--border); font-size: 0.84rem; }
 .lint-item.sev-err { border-left-color: var(--err); }
 .lint-item.sev-warn { border-left-color: var(--warn); }
@@ -1237,7 +1239,9 @@ _EMBEDDED_JS = """
       const doc = parser.parseFromString(sub.piano_roll_svg, "image/svg+xml");
       clearNode(prHost);
       if (doc.documentElement && doc.documentElement.tagName.toLowerCase() === "svg") {
-        prHost.appendChild(document.importNode(doc.documentElement, true));
+        const imported = document.importNode(doc.documentElement, true);
+        prHost.appendChild(imported);
+        applyZoom(imported, activeZoom);
       }
       bindPianoRoll();
     }
@@ -1255,13 +1259,20 @@ _EMBEDDED_JS = """
     });
   }
 
+  let activeZoom = 1;
+  function applyZoom(svg, z) {
+    if (!svg || !svg.viewBox || !svg.viewBox.baseVal || !svg.viewBox.baseVal.width) return;
+    svg.setAttribute("width", String(Math.round(svg.viewBox.baseVal.width * z)));
+    if (svg.viewBox.baseVal.height) {
+      svg.setAttribute("height", String(Math.round(svg.viewBox.baseVal.height * z)));
+    }
+  }
+
   document.querySelectorAll("[data-zoom]").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      const z = Number(btn.getAttribute("data-zoom")) || 1;
+      activeZoom = Number(btn.getAttribute("data-zoom")) || 1;
       const svg = prHost ? prHost.querySelector("svg") : null;
-      if (svg && svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width) {
-        svg.setAttribute("width", String(Math.round(svg.viewBox.baseVal.width * z)));
-      }
+      applyZoom(svg, activeZoom);
       document.querySelectorAll("[data-zoom]").forEach(function (b) { b.classList.remove("active"); });
       btn.classList.add("active");
     });

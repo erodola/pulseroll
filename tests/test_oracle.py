@@ -440,9 +440,11 @@ def test_oracle_mido_smf_validity_all_13_formats() -> None:
 
         evs = list(song_obj.iter_note_events(max_loops=1))
         if evs:
-            expected_horizon = max(e.end_seconds for e in evs)
+            from pulseroll import get_loop_info
+
+            expected_horizon = max(max(e.end_seconds for e in evs), get_loop_info(song_obj).total_seconds)
             assert abs(mf.length - expected_horizon) <= 0.05, (
-                f"{label}: mido mf.length={mf.length:.4f}s vs note horizon={expected_horizon:.4f}s"
+                f"{label}: mido mf.length={mf.length:.4f}s vs expected horizon={expected_horizon:.4f}s"
             )
 
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 if TYPE_CHECKING:
     from ..opl import SBIInstrument
 
-from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
+from ..._validation import HEX_DIGITS_UPPER, parse_note, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
 from ...song import UNSET, Song
 from ...timeline import _CellNoteControls, _SimulatedStep
@@ -601,6 +601,28 @@ class A2MSong(Song):
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "OPL3"
+
+    def _resolve_event_pitch(
+        self,
+        subsong_idx: int,
+        channel: int,
+        raw_note: str,
+        transpose: int,
+        instrument: int | None,
+    ) -> tuple[str, int | None]:
+        """Resolve AdLib Tracker II pitch (``adt2unit.pas``: ``C-1 = MIDI 12``, ``C-5 = 60``, ``A-5 = 69``)."""
+        del subsong_idx, channel, instrument
+        parsed = parse_note(raw_note)
+        if parsed is None:
+            return raw_note, None
+        semi, octave = parsed
+        abs_semi = octave * 12 + semi + transpose
+        eff_note = semitone_to_note(abs_semi)
+        return eff_note, abs_semi if 0 <= abs_semi <= 127 else None
+
+    def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
+        del subsong_idx
+        return self.percussion_mode and channel >= 15
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:
         delay: int | None = None
