@@ -92,13 +92,13 @@ def test_208_md005_a0_floor_and_md001_continuation_and_scoping() -> None:
     dmf.set_cell(0, 1, 6, note="G#0")
     assert any(d.code == "MD005" for d in lint_song(dmf, "ym2612_psg").warnings)
 
-    # FM6 continuation note (instrument=None) while DAC 1701 active still triggers MD001
-    dmf2 = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=16)
-    dmf2.instruments.append(DMFInstrument(name="FM", mode=1, fm=DMFFMParams()))
-    dmf2.set_cell(0, 0, 5, note="C-4", instrument=0)
-    dmf2.set_cell(0, 2, 0, effects=[Effect("17", 1)])
-    dmf2.set_cell(0, 4, 5, note="E-4", instrument=None)
-    assert any(d.code == "MD001" for d in lint_song(dmf2, "ym2612_psg").warnings)
+    # Furnace FM6 continuation note (instrument=None) while DAC 1701 active still triggers MD001
+    fur_md = FurnaceSong(chips=[FurnaceChip(chip_id=0x83, channels=6)], n_rows=16)
+    fur_md.instruments.append(FurnaceInstrument(name="FM", type=1))
+    fur_md.set_cell(0, 0, 5, note="C-4", instrument=0)
+    fur_md.set_cell(0, 2, 0, effects=[Effect("17", 1)])
+    fur_md.set_cell(0, 4, 5, note="E-4", instrument=None)
+    assert any(d.code == "MD001" for d in lint_song(fur_md, "ym2612_psg").warnings)
 
 
 def test_208_gen004_btm_and_fur_and_vt2_gen002() -> None:
@@ -207,9 +207,11 @@ def test_209_ggsound_famistudio_and_nes_hardware_rules() -> None:
     ftm_fs.set_cell(0, 2, 0, note="C-4", effects=[Effect("H", 0x12)])
     assert len([d for d in check_driver(ftm_fs, "famistudio").warnings if d.code == "FST001"]) == 2
 
-    # NES hardware: Pulse floor A-1 vs Triangle floor A-0; depth=0/8 Furnace PCM & DMF PCM skipped in DPCM bank
+    # NES hardware: 2A03 Pulse and Triangle both share A-0 floor in tracker notation (A-3 = 440 Hz);
+    # depth=0/8 Furnace PCM & DMF PCM skipped in DPCM bank
     nes_hw = FurnaceSong(chips=[FurnaceChip(chip_id=0x06, channels=5)], n_rows=16)
-    nes_hw.set_cell(0, 0, 0, note="G#1")  # Pulse < A-1 -> warns NES004
+    nes_hw.set_cell(0, 0, 0, note="G#0")  # Pulse < A-0 -> warns NES004
+    nes_hw.set_cell(0, 1, 0, note="A-0")  # Pulse A-0 -> valid!
     nes_hw.set_cell(0, 0, 2, note="A-0")  # Triangle A-0 -> valid!
     nes_hw.samples.extend(FurnaceSample(name=f"P{i}", depth=8, raw_payload=b"\x00" * 100) for i in range(70))
     rep_hw = check_driver(nes_hw, "nes_hardware")
@@ -245,11 +247,10 @@ def test_210_hugedriver_gb_rules_and_furnace_gb_normalization() -> None:
     assert "clock shift 14" in warn_txt
     assert "underflows hUGEDriver" in warn_txt
 
-    # Furnace GB 2-char effects normalized (0700, 0F00, 0C80)
+    # Furnace GB 2-char semantically aligned effects normalized (0F00 -> F00, 0A10 -> A10 on CH3 Wave)
     fur_gb = FurnaceSong(chips=[FurnaceChip(chip_id=0x04, channels=4)], n_rows=64)
-    fur_gb.set_cell(0, 0, 0, note="C-4", effects=[Effect("07", 0)])
     fur_gb.set_cell(0, 1, 0, effects=[Effect("0F", 0)])
-    fur_gb.set_cell(0, 2, 2, note="C-4", effects=[Effect("0C", 0x80)])
+    fur_gb.set_cell(0, 2, 2, note="C-4", effects=[Effect("0A", 0x10)])
     rep_fgb = check_driver(fur_gb, "hugedriver")
     assert {"HUGE003", "HUGE005"}.issubset({d.code for d in rep_fgb.warnings})
 
@@ -266,6 +267,9 @@ def test_210_gt2reloc_and_sid_hardware_rules() -> None:
         GoatInstrument(name="NoTerm", wave_ptr=3),
         GoatInstrument(name="OOBPtr", wave_ptr=9),
     ]
+    gt.set_cell(0, 0, 0, note="C-4", instrument=0)
+    gt.set_cell(0, 1, 0, note="D-4", instrument=1)
+    gt.set_cell(0, 2, 0, note="E-4", instrument=2)
     rep_gt = check_driver(gt, "gt2_standard")
     assert not rep_gt.ok
     err_txt = "\n".join(d.message for d in rep_gt.errors)
