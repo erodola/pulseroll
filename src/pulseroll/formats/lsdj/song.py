@@ -638,10 +638,6 @@ class LSDJSong(Song):
                         tr.set_cell(r, updated)
         return remap
 
-    def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
-        del subsong_idx
-        return {0, 1, 2}
-
     def _is_transposable_cell(
         self,
         subsong_idx: int,
@@ -657,6 +653,66 @@ class LSDJSong(Song):
             if proj.instruments[inst_idx].instrument_type in ("kit", "noise"):
                 return False
         return True
+
+    def _clone_shared_track(
+        self,
+        subsong_idx: int,
+        old_tid: int,
+        target_refs: Sequence[tuple[int, int]],
+    ) -> Track | None:
+        proj = self._projects[subsong_idx]
+        src = proj.phrases.get(old_tid)
+        if src is None:
+            return None
+        new_pid = next((pid for pid in range(LSDJ_PHRASE_COUNT) if pid not in proj.phrases), None)
+        if new_pid is None:
+            return None
+        target_set = set(target_refs)
+        ch_steps = self._channel_steps[subsong_idx]
+        # Collect chain steps referencing old_tid inside target_refs vs outside target_refs
+        in_chains: set[int] = set()
+        out_chains: set[int] = set()
+        for ch in range(4):
+            for o, (_, cid, _, pid) in enumerate(ch_steps[ch]):
+                if pid != old_tid:
+                    continue
+                if (o, ch) in target_set:
+                    in_chains.add(cid)
+                else:
+                    out_chains.add(cid)
+        if not in_chains:
+            return None
+        # If any target chain is also used outside target_refs, clone that chain first
+        chain_remap: dict[int, int] = {}
+        shared_chains = in_chains & out_chains
+        if shared_chains:
+            free_cids = [
+                cid
+                for cid, chain in enumerate(proj.chains)
+                if not chain.allocated and all(st.phrase is None for st in chain.steps)
+            ]
+            if len(free_cids) < len(shared_chains):
+                return None
+            for old_cid, new_cid in zip(sorted(shared_chains), free_cids):
+                chain_remap[old_cid] = new_cid
+        cloned = src.copy()
+        proj.phrases[new_pid] = cloned
+        proj.phrase_allocated[new_pid] = True
+        for old_cid, new_cid in chain_remap.items():
+            proj.chains[new_cid] = proj.chains[old_cid].copy()
+            proj.chains[new_cid].allocated = True
+            for o, ch in target_set:
+                if o < len(ch_steps[ch]):
+                    row_idx, cid, _, pid = ch_steps[ch][o]
+                    if cid == old_cid and pid == old_tid:
+                        proj.song_chains[row_idx][ch] = new_cid
+        for old_cid in in_chains:
+            eff_cid = chain_remap.get(old_cid, old_cid)
+            for st in proj.chains[eff_cid].steps:
+                if st.phrase == old_tid:
+                    st.phrase = new_pid
+        self.sync_orders(subsong=subsong_idx)
+        return cloned
 
     def sync_orders(self, *, subsong: int | None = None) -> None:
         """Rebuild ``subsong.orders``, timing metadata, and groove table from ``song_chains``/``chains``."""

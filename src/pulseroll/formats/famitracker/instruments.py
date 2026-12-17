@@ -22,6 +22,11 @@ __all__ = [
     "INST_S5B",
     "INST_VRC6",
     "INST_VRC7",
+    "SEQ_ARPEGGIO",
+    "SEQ_DUTY",
+    "SEQ_HIPITCH",
+    "SEQ_PITCH",
+    "SEQ_VOLUME",
 ]
 
 #: FamiTracker instrument type code for NES 2A03 / MMC5.
@@ -36,6 +41,17 @@ INST_FDS = 4
 INST_N163 = 5
 #: FamiTracker instrument type code for Sunsoft 5B (S5B).
 INST_S5B = 6
+
+#: FamiTracker macro sequence slot/type index for Volume envelopes.
+SEQ_VOLUME = 0
+#: FamiTracker macro sequence slot/type index for Arpeggio macros.
+SEQ_ARPEGGIO = 1
+#: FamiTracker macro sequence slot/type index for Pitch macros.
+SEQ_PITCH = 2
+#: FamiTracker macro sequence slot/type index for Hi-Pitch macros.
+SEQ_HIPITCH = 3
+#: FamiTracker macro sequence slot/type index for Duty / Noise-mode / Wave-index macros.
+SEQ_DUTY = 4
 
 
 @dataclass(slots=True)
@@ -124,7 +140,13 @@ class FTMDPCMSample(SampleBuffer):
 
 @dataclass(slots=True)
 class FTMInstrument:
-    """Honest chip-native FamiTracker instrument (2A03, VRC6, VRC7, FDS, N163, or S5B)."""
+    """Honest chip-native FamiTracker instrument (2A03, VRC6, VRC7, FDS, N163, or S5B).
+
+    For ``INST_2A03``, ``INST_VRC6``, ``INST_N163``, and ``INST_S5B``,
+    :attr:`sequences` is a list of ``(enabled, seq_index)`` pairs indexed by
+    :data:`SEQ_VOLUME` (0), :data:`SEQ_ARPEGGIO` (1), :data:`SEQ_PITCH` (2),
+    :data:`SEQ_HIPITCH` (3), and :data:`SEQ_DUTY` (4).
+    """
 
     index: int = 0
     name: str = ""
@@ -151,6 +173,26 @@ class FTMInstrument:
     # Standalone .fti embedded sequence definitions (seq_type 0..4 -> FTMSequence) and DPCM samples
     embedded_sequences: dict[int, FTMSequence] = field(default_factory=dict)
     embedded_samples: list[FTMDPCMSample] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.sequences, (dict, str, bytes, bytearray)) or not isinstance(self.sequences, (list, tuple)):
+            raise TypeError(
+                "FTMInstrument.sequences must be a list/tuple of (enabled, seq_index) pairs "
+                f"(indexed by SEQ_VOLUME..SEQ_DUTY), got {type(self.sequences).__name__}."
+            )
+        normalized: list[tuple[bool, int]] = []
+        for slot, entry in enumerate(self.sequences):
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise TypeError(
+                    f"FTMInstrument.sequences[{slot}] must be a (enabled, seq_index) 2-tuple, got {entry!r}."
+                )
+            en, sidx = entry
+            if not isinstance(en, (bool, int)):
+                raise TypeError(
+                    f"FTMInstrument.sequences[{slot}][0] (enabled) must be bool/int, got {type(en).__name__}."
+                )
+            normalized.append((bool(en), validate_int(sidx, min_value=0, max_value=255, name=f"sequences[{slot}][1]")))
+        self.sequences = normalized
 
     def to_bytes(self) -> bytes:
         """Serialize this instrument to standalone FamiTracker 2.4 ``.fti`` bytes."""

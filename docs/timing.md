@@ -136,7 +136,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 
 ### Vortex Tracker II (`.vt2`)
 
-- **Clock & interrupt rate**: Playback runs at `int_freq / 1000.0` Hz (`int_freq` in millihertz, defaulting to `48828` -> `48.828` Hz on ZX Spectrum 128K when `IntFreq=` is omitted, and commonly `50000` -> `50.0` Hz on Pentagon/PAL). Initial speed is `speed` (`1..255` ticks per row).
+- **Clock & interrupt rate**: Playback runs at `int_freq / 1000.0` Hz (`int_freq` in millihertz, defaulting to `48828` -> `48.828` Hz on Pentagon 128K `3.5 MHz / 71,680` when `IntFreq=` is omitted, and commonly `50000` -> `50.0` Hz on ZX Spectrum 128K / PAL). Initial speed is `speed` (`1..255` ticks per row).
 - **Variable pattern lengths & loop order**: Each `[PatternN]` may have its own row count (`1..256`), and `PlayOrder` marks the loop restart position via `L` (`restart_order`).
 - **Effects**:
   - `Bxxx` (`param >= 1`): Updates playback speed to `param` ticks per row.
@@ -232,7 +232,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 
 - **SN76489 / Sega PSG (`fur`, `dmf`)**: Tone channels (`0..2` on SMS, `6..8` on Genesis, `9..11` on Genesis Ext.) apply `+24` semitones (`A-4` -> MIDI `93`); Noise channels and Neo Geo Pocket `T6W28` (`0xBF`) apply `0` semitones.
 - **NES 2A03 & expansions (`ftm`, `fur`, `dmf`)**: 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280 apply `+12` semitones (`A-4 = 880 Hz` -> MIDI `81`); 2A03 Triangle stays `0` semitones (`A-4 = 440 Hz` -> MIDI `69`). FDS applies `-12` semitones in FamiTracker (`.ftm`) and `+12` semitones in Furnace (`.fur`) / DefleMask (`.dmf`), matching each tracker's native octave convention. FamiTracker 2A03 Noise (`0-#`..`F-#`) maps to MIDI `36..51`.
-- **Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`)**: Wave channel (`CH3`) sounds one octave below Pulse (`-12` semitones relative to tracker notation); `UGESong` and `LSDJSong` also account for their native `C-3` = MIDI `48` / `A-5` = `440 Hz` octave conventions.
+- **Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`)**: Wave channel (`CH3`) sounds one octave below Pulse (`-12` semitones relative to tracker notation); `UGESong` and `LSDJSong` also account for their native `C-3` = MIDI `36` (`65.41 Hz` = C2) / `A-5` = `440 Hz` (`MIDI 69`) octave conventions.
 - **AdLib Tracker II (`.a2m`)**: OPL2/OPL3 pitch table sounds one octave below standard tracker octave labels (`-12` semitones: `C-5` -> MIDI `60`, `A-5` -> MIDI `69`).
-- **Vortex Tracker II (`.vt2`)**: Incorporates both `note_table` (`Sound Tracker` `-2` st, `Pro Tracker`/`ASM`/`Real` `0` st) and `chip_freq` scaling (`12 * log2(chip_freq / 1_750_000)`).
+- **Vortex Tracker II (`.vt2`)**: Incorporates both `note_table` (Table 0 `ProTracker 3.3/3.4` `+1` st, Table 1 `Sound Tracker` `-2` st, Table 2 `ASM/PSC` `0` st, Table 3 `Real/PT 3.5+` `0` st, Table 4 `Natural` `+2` st) and `chip_freq` scaling (`12 * log2(chip_freq / 1_750_000)`).
 - **General MIDI percussion (`to_midi(gm_percussion=True)`)**: Routes Noise, DPCM, YM2608/YM2610 Rhythm (`BD/SD/TOP/HH/TOM/RIM` -> GM `36/38/49/42/45/37`), OPL/OPLL/A2M Percussion (`BD/SD/TOM/TOP/HH` -> GM `36/38/45/49/42`), and Arkos Digidrums to GM Channel 10 (`midi_ch=9`, omitting Program Change) with cross-track same-pitch overlap resolution.

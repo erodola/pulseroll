@@ -32,7 +32,15 @@ def _nes_expansion_summary(song: Song) -> tuple[int, str]:
     """Return ``(expansion_chip_count, human_detail)`` for an NES module."""
     if song.FORMAT_NAME == "ftm":
         exp = int(getattr(song, "expansion", 0) or 0)
-        return bin(exp).count("1"), f"expansion mask={exp:#x}"
+        exp_bits = bin(exp).count("1")
+        if exp_bits > 0:
+            return exp_bits, f"expansion mask={exp:#x}"
+        ch_ids = list(getattr(song, "channel_ids", ()) or ())
+        extra_cids = [cid for cid in ch_ids if cid not in (0, 1, 2, 3, 4)]
+        max_ch = max((sub.n_channels for sub in song.subsongs), default=0)
+        if extra_cids or max_ch > 5:
+            return 1, f"non-2A03 channels (n_channels={max_ch}, channel_ids={ch_ids})"
+        return 0, ""
     if song.FORMAT_NAME == "fur":
         exp_names = [
             chip_name(int(c.chip_id))
@@ -47,6 +55,16 @@ def _nes_expansion_summary(song: Song) -> tuple[int, str]:
         if sid == DMF_SYSTEM_NES_FDS:
             return 1, "FDS"
     return 0, ""
+
+
+def _ftm_seq_binding(inst: Any, seq_type: int) -> tuple[bool, int]:
+    """Safely extract ``(enabled, seq_index)`` from ``inst.sequences`` even if mutated."""
+    seqs = getattr(inst, "sequences", ())
+    if isinstance(seqs, (list, tuple)) and 0 <= seq_type < len(seqs):
+        entry = seqs[seq_type]
+        if isinstance(entry, (tuple, list)) and len(entry) == 2:
+            return bool(entry[0]), int(entry[1])
+    return False, 0
 
 
 _NES_DPCM_SINGLE_MAX_BYTES = 4081   # NES $4013 register max: 16 * 255 + 1
@@ -268,8 +286,7 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
         for inst in song.instruments:
             inst_idx = int(getattr(inst, "index", 0))
             dpcm_km = getattr(inst, "dpcm_keymap", {}) or {}
-            seqs = getattr(inst, "sequences", ())
-            has_vol_env = bool(seqs and len(seqs) >= 1 and seqs[0][0])
+            has_vol_env, _ = _ftm_seq_binding(inst, 0)
             # text2data.cpp:969-973: melodic/noise instruments must have a volume envelope
             if not has_vol_env and not dpcm_km:
                 diags.append(
@@ -351,10 +368,8 @@ def _check_famitone2(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic
                 )
             )
 
-        vol_reported = 0
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
-            if cell.volume is not None and vol_reported < 16:
-                vol_reported += 1
+            if cell.volume is not None:
                 diags.append(
                     LintDiagnostic(
                         severity="error",
@@ -498,8 +513,7 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
                 continue
             inst_idx = int(getattr(inst, "index", 0))
             dpcm_km = getattr(inst, "dpcm_keymap", {}) or {}
-            seqs = getattr(inst, "sequences", ())
-            has_vol_env = bool(seqs and len(seqs) >= 1 and seqs[0][0])
+            has_vol_env, _ = _ftm_seq_binding(inst, 0)
             if not has_vol_env and not dpcm_km:
                 diags.append(
                     LintDiagnostic(
@@ -516,8 +530,9 @@ def _check_ggsound(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
             # values=[] (1 byte: ENV_STOP), whereas default vol/pitch/duty emit [0, ENV_STOP] (2 bytes).
             compact_bytes = 5
             for seq_type in (0, 2, 4, 1):
-                if seqs and len(seqs) > seq_type and seqs[seq_type][0]:
-                    seq_obj = seq_by_key.get(("2a03", seq_type, int(seqs[seq_type][1])))
+                seq_en, seq_idx = _ftm_seq_binding(inst, seq_type)
+                if seq_en:
+                    seq_obj = seq_by_key.get(("2a03", seq_type, seq_idx))
                     if seq_obj is not None:
                         s_data = getattr(seq_obj, "data", ())
                         s_loop = int(getattr(seq_obj, "loop", -1))

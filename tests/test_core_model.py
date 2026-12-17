@@ -334,3 +334,121 @@ def test_transpose_on_zero_order_subsong_raises_for_explicit_orders() -> None:
     with pytest.raises(ValueError, match="no order entries"):
         gt.transpose(1, orders=[0])
 
+
+# regression #229
+def test_transpose_skips_percussion_across_all_formats_and_clones_shared_tracks() -> None:
+    from pulseroll import (
+        A2MSong,
+        BambooTrackerSong,
+        DMF_SYSTEM_GENESIS,
+        DMF_SYSTEM_NES,
+        DMFSong,
+        FTMSong,
+        FurnaceChip,
+        FurnaceSong,
+        LSDJInstrument,
+        LSDJSong,
+        UGESong,
+    )
+
+    # 1. FTMSong skips DPCM ch 4 (and Noise ch 3) by default, transposes ch 0..2
+    ftm = FTMSong(n_rows=8)
+    ftm.set_note(0, 0, 0, "C-4")
+    ftm.set_note(0, 0, 4, "E-3")  # DPCM keymap note
+    ftm.transpose(+2)
+    assert ftm.get_cell(0, 0, 0).note == "D-4"
+    assert ftm.get_cell(0, 0, 4).note == "E-3"
+    # Explicit channels=[4] still transposes DPCM intentionally
+    ftm.transpose(+2, channels=[4])
+    assert ftm.get_cell(0, 0, 4).note == "F#3"
+
+    # 2. FurnaceSong skips NES Noise/DPCM (3, 4) and GB CH4 Noise (8)
+    fur = FurnaceSong(chips=[FurnaceChip(0x06, 5), FurnaceChip(0x04, 4)], n_rows=8)
+    fur.set_note(0, 0, 0, "C-4")  # NES Pulse 1
+    fur.set_note(0, 0, 3, "A-4")  # NES Noise
+    fur.set_note(0, 0, 4, "E-3")  # NES DPCM
+    fur.set_note(0, 0, 5, "C-4")  # GB Pulse 1
+    fur.set_note(0, 0, 8, "A-5")  # GB Noise
+    fur.transpose(+2)
+    assert fur.get_cell(0, 0, 0).note == "D-4"
+    assert fur.get_cell(0, 0, 3).note == "A-4"
+    assert fur.get_cell(0, 0, 4).note == "E-3"
+    assert fur.get_cell(0, 0, 5).note == "D-4"
+    assert fur.get_cell(0, 0, 8).note == "A-5"
+
+    # 3. DMFSong skips Genesis PSG Noise (ch 9) and NES Noise/DPCM (ch 3, 4)
+    dmf_gen = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=8)
+    dmf_gen.set_note(0, 0, 0, "C-4")
+    dmf_gen.set_note(0, 0, 9, "C-5")
+    dmf_gen.transpose(+2)
+    assert dmf_gen.get_cell(0, 0, 0).note == "D-4"
+    assert dmf_gen.get_cell(0, 0, 9).note == "C-5"
+
+    dmf_nes = DMFSong(system_id=DMF_SYSTEM_NES, n_rows=8)
+    dmf_nes.set_note(0, 0, 0, "C-4")
+    dmf_nes.set_note(0, 0, 3, "C-4")
+    dmf_nes.set_note(0, 0, 4, "E-3")
+    dmf_nes.transpose(+2)
+    assert dmf_nes.get_cell(0, 0, 0).note == "D-4"
+    assert dmf_nes.get_cell(0, 0, 3).note == "C-4"
+    assert dmf_nes.get_cell(0, 0, 4).note == "E-3"
+
+    # 4. BambooTrackerSong skips YM2608 Rhythm channels 9..14
+    btm = BambooTrackerSong(n_rows=8)
+    btm.set_note(0, 0, 0, "C-4")
+    btm.set_note(0, 0, 9, "C-4")
+    btm.transpose(+2)
+    assert btm.get_cell(0, 0, 0).note == "D-4"
+    assert btm.get_cell(0, 0, 9).note == "C-4"
+
+    # 5. A2MSong skips OPL3 percussion channels 15..19 when percussion_mode=True
+    a2m = A2MSong(n_rows=8, n_channels=20)
+    a2m.percussion_mode = True
+    a2m.set_note(0, 0, 0, "C-4")
+    a2m.set_note(0, 0, 15, "C-4")
+    a2m.transpose(+2)
+    assert a2m.get_cell(0, 0, 0).note == "D-4"
+    assert a2m.get_cell(0, 0, 15).note == "C-4"
+
+    # 6. Shared-track clone-on-write: UGE pattern 0 shared between Duty 1 (ch 0) & Noise (ch 3)
+    uge = UGESong(title="SharedPat0")
+    uge.orders.set(0, 0, 0)
+    uge.orders.set(0, 3, 0)  # ch 0 and ch 3 point to SAME track 0!
+    uge.set_cell(0, 0, 0, note="C-4", instrument=0)
+    uge.transpose(+2)
+    assert uge.get_cell(0, 0, 0).note == "D-4"
+    assert uge.get_cell(0, 0, 3).note == "C-4"  # Noise track untouched via clone-on-write!
+    assert uge.orders.get(0, 0) != uge.orders.get(0, 3)
+
+    # 7. Shared-track clone-on-write on LSDJSong when melodic ch 0 & skipped Noise ch 3 share a phrase
+    lsdj = LSDJSong(name="SHAREDPH")
+    lsdj.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    lsdj.set_song_chain(0, 0, 0)
+    lsdj.set_song_chain(0, 3, 1)
+    lsdj.set_chain_step(0, 0, 0)
+    lsdj.set_chain_step(1, 0, 0)  # Both chains share phrase 0!
+    lsdj.set_cell(0, 0, 0, note="C-5", instrument=0)
+    lsdj.transpose(+2)
+    assert lsdj.get_cell(0, 0, 0).note == "D-5"
+    assert lsdj.get_cell(0, 0, 3).note == "C-5"
+
+
+# regression #229
+def test_diff_and_cell_eq_normalize_list_vs_tuple_effects() -> None:
+    from pulseroll import Effect, FTMSong
+
+    a = FTMSong(n_rows=4)
+    a.set_cell(0, 0, 0, note="C-4", effects=[Effect("4", 0x42)])
+    b = a.copy()
+    # Mutating cell.effects directly to a list must NOT cause false diffs!
+    c0 = b.subsongs[0].tracks[0][0].peek_cell(0)
+    c0.effects = [Effect("4", 0x42)]  # type: ignore[assignment]
+    assert a.diff(b) == []
+
+    a2 = FTMSong(n_rows=4)
+    a2.set_cell(0, 0, 0, note="C-4")
+    b2 = a2.copy()
+    b2.subsongs[0].tracks[0][0].peek_cell(0).effects = []  # type: ignore[assignment]
+    assert a2.diff(b2) == []
+    assert Cell(note="C-4", effects=()) == b2.subsongs[0].tracks[0][0].peek_cell(0)
+

@@ -81,7 +81,13 @@ def _is_regular_file(path: Path) -> bool:
 def _expand_probe_targets(
     paths: Sequence[str], *, recursive: bool
 ) -> tuple[list[tuple[Path, bool]], list[str]]:
-    """Expand CLI paths into ``(file_path, from_directory)`` pairs, skipping broken symlinks and FIFOs."""
+    """Expand CLI paths into ``(file_path, from_directory)`` pairs.
+
+    Explicitly passed non-directory paths that exist (including regular files,
+    character devices such as ``/dev/null``, and FIFOs/process substitutions)
+    are probed directly; directory scans skip hidden files, broken symlinks,
+    and non-regular files (such as stray FIFOs or sockets).
+    """
     files: list[tuple[Path, bool]] = []
     missing: list[str] = []
     for raw in paths:
@@ -93,9 +99,7 @@ def _expand_probe_targets(
         if not exists:
             missing.append(raw)
             continue
-        if _is_regular_file(p):
-            files.append((p, False))
-        elif p.is_dir():
+        if p.is_dir():
             if recursive:
                 for root, dirnames, filenames in os.walk(p):
                     dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -111,7 +115,7 @@ def _expand_probe_targets(
                     if not entry.name.startswith(".") and _is_regular_file(entry):
                         files.append((entry, True))
         else:
-            missing.append(raw)
+            files.append((p, False))
     return files, missing
 
 
@@ -246,15 +250,22 @@ def _cmd_info(args: argparse.Namespace) -> int:
                 entry["block_count"] = ps.block_count
         subsongs_data.append(entry)
 
-    n_used_inst = (
-        len(song.get_used_instruments(scope="order", order="sorted", subsong=selected_sub))
-        if selected_sub is not None
-        else view.n_used_instruments
+    if selected_sub is not None:
+        n_used_inst = len(song.get_used_instruments(scope="order", order="sorted", subsong=selected_sub))
+    elif is_lsdj_sav:
+        # Each LSDJ .sav project owns an independent 64-slot instrument bank; match `instruments` (subsong 0).
+        n_used_inst = len(song.get_used_instruments(scope="order", order="sorted", subsong=song.current_subsong))
+    else:
+        n_used_inst = view.n_used_instruments
+    display_title = (
+        song.subsongs[selected_sub].name
+        if (is_lsdj_sav and selected_sub is not None)
+        else view.title
     )
     payload: dict[str, Any] = {
         "path": str(args.path),
         "format": view.format,
-        "title": view.title,
+        "title": display_title,
         "author": view.author,
         "system": view.system,
         "tracker": view.tracker,
@@ -294,8 +305,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
         return 0
 
     print(f"Format:      {view.format}")
-    if view.title:
-        print(f"Title:       {view.title}")
+    if display_title:
+        print(f"Title:       {display_title}")
     if view.author:
         print(f"Author:      {view.author}")
     if view.system:
@@ -727,16 +738,17 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         include_general=args.include_general,
         max_diagnostics=args.max_diagnostics,
     )
+    passed = report.ok and not (args.strict and report.has_warnings)
     if args.json:
-        print(report.to_json())
+        lint_payload = report.to_dict()
+        lint_payload["path"] = str(args.path)
+        lint_payload["strict"] = bool(args.strict)
+        lint_payload["passed"] = passed
+        print(_dump_json(lint_payload))
     else:
         print(report.format_text())
 
-    if not report.ok:
-        return 1
-    if args.strict and report.has_warnings:
-        return 1
-    return 0
+    return 0 if passed else 1
 
 
 def _cmd_html(args: argparse.Namespace) -> int:
@@ -827,7 +839,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="List instruments, wavetables, and samples with usage summary.",
     )
     p_inst.add_argument("path", help="Module file path.")
-    p_inst.add_argument("--subsong", type=int, default=None, help="0-based subsong index (default: all).")
+    p_inst.add_argument(
+        "--subsong",
+        type=int,
+        default=None,
+        help="0-based subsong index (default: all; working RAM subsong 0 on LSDJ .sav).",
+    )
     p_inst.add_argument(
         "--scope",
         choices=("order", "reachable", "all"),

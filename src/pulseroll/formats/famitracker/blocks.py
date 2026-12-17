@@ -1094,6 +1094,21 @@ def serialize_ftm(song: FTMSong) -> bytes:
     n_channels = subsongs[0].n_channels
     if not (1 <= n_channels <= 64):
         raise FormatError(f"FamiTracker channel count must be 1..64, got {n_channels}.")
+    expected_ids = canonical_channel_ids(expansion, n163_channels if (expansion & EXP_N163) else 0)
+    if n_channels != len(expected_ids):
+        raise FormatError(
+            f"FamiTracker expansion mask {expansion:#x} expects {len(expected_ids)} channels "
+            f"({expected_ids}), but subsong has {n_channels} channels. "
+            "Use song.set_expansion(...) to update expansion chips and channels cleanly."
+        )
+    if song.channel_ids and len(song.channel_ids) == n_channels:
+        unexpected_ids = [cid for cid in song.channel_ids if cid not in expected_ids]
+        if unexpected_ids:
+            raise FormatError(
+                f"FamiTracker channel_ids {song.channel_ids} contains channels {unexpected_ids} "
+                f"incompatible with expansion mask {expansion:#x} (expected {expected_ids}). "
+                "Use song.set_expansion(...) to update expansion chips and channels cleanly."
+            )
     for sub in subsongs:
         if sub.n_channels != n_channels:
             raise FormatError(f"All FamiTracker subsongs must have {n_channels} channels, got {sub.n_channels}.")

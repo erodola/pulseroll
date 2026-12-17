@@ -1152,3 +1152,25 @@ def test_ggsound_release_point_warning_scoped_to_2a03() -> None:
     rep = check_driver(ftm, "ggsound")
     rel_warns = [d for d in rep.warnings if d.code == "GGS006" and "release point" in d.message]
     assert len(rel_warns) == 1
+
+
+# regression #230
+def test_famitone2_ft2002_no_silent_16_item_cap_and_mutated_sequences_safe() -> None:
+    ftm = FTMSong(n_rows=32)
+    ftm.sequences.append(FTMSequence(index=0, seq_type=0, data=[15]))
+    inst = FTMInstrument(index=0, name="Pulse", sequences=[(True, 0), (False, 0), (False, 0), (False, 0), (False, 0)])
+    ftm.instruments.append(inst)
+    for r in range(25):
+        ftm.set_cell(0, r, 0, note="C-4", instrument=0, volume=10)
+    rep_all = check_driver(ftm, "famitone2")
+    ft2002 = [d for d in rep_all.errors if d.code == "FT2002"]
+    assert len(ft2002) == 25 and rep_all.truncated is False
+
+    # Explicit max_diagnostics caps cleanly with truncated=True
+    rep_cap = lint_song(ftm, "famitone2", max_diagnostics=10)
+    assert len(rep_cap.diagnostics) == 10 and rep_cap.truncated is True
+
+    # Defensive guard if caller mutates inst.sequences post-construction to a non-list
+    inst.sequences = {0: 0}  # type: ignore[assignment]
+    rep_mut = check_driver(ftm, "famitone2")
+    assert any(d.code == "FT2006" for d in rep_mut.errors)

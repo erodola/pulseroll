@@ -462,3 +462,29 @@ def test_html_report_zoom_button_sync_and_virtual_channels() -> None:
     note_bottom = float(note_rect.attrib["y"]) + float(note_rect.attrib["height"])
     assert note_bottom <= bg_bottom
     assert "Digidrum" in svg_fb
+
+
+# regression #231
+def test_html_report_vt2_turbosound_always_emits_all_6_symmetric_pills() -> None:
+    vt1 = VT2Song(n_rows=8)
+    vt2 = VT2Song(n_rows=8)
+    vt1.set_note(0, 0, 0, "C-4", instrument=0)
+    # Sparse Chip 2: ONLY ch 4 (AY2 B) has a note; ch 3 (AY2 A) and ch 5 (AY2 C) are empty!
+    vt2.set_note(0, 0, 1, "E-4", instrument=0)
+    vt1.second_chip = vt2
+
+    doc = song_to_html(vt1)
+    m = _JSON_TAG_RE.search(doc)
+    assert m is not None
+    sub = json.loads(m.group(1))["subsongs"][0]
+    assert [c["label"] for c in sub["channels"]] == ["AY1 A", "AY1 B", "AY1 C"]
+    assert [c["label"] for c in sub["piano_roll_channels"]] == [
+        "AY1 A",
+        "AY1 B",
+        "AY1 C",
+        "AY2 A",
+        "AY2 B",
+        "AY2 C",
+    ]
+    assert "| AY1 A |" in doc and "| AY2 B |" in doc
+    assert "Ch 3" not in doc and "AY-3-8910 #1 0" not in doc

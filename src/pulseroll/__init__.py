@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.6.5"
+__version__ = "1.6.6"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -148,6 +148,11 @@ if TYPE_CHECKING:
         INST_S5B,
         INST_VRC6,
         INST_VRC7,
+        SEQ_ARPEGGIO,
+        SEQ_DUTY,
+        SEQ_HIPITCH,
+        SEQ_PITCH,
+        SEQ_VOLUME,
         FTMBookmark,
         FTMDPCMSample,
         FTMInstrument,
@@ -423,6 +428,11 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "INST_S5B",
         "INST_VRC6",
         "INST_VRC7",
+        "SEQ_ARPEGGIO",
+        "SEQ_DUTY",
+        "SEQ_HIPITCH",
+        "SEQ_PITCH",
+        "SEQ_VOLUME",
         "FTMBookmark",
         "FTMDPCMSample",
         "FTMInstrument",
@@ -734,6 +744,11 @@ __all__ = [
     "SNESFeature",
     "SampleBuffer",
     "SampleMapFeature",
+    "SEQ_ARPEGGIO",
+    "SEQ_DUTY",
+    "SEQ_HIPITCH",
+    "SEQ_PITCH",
+    "SEQ_VOLUME",
     "Song",
     "SongDifference",
     "SongView",
