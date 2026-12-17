@@ -4,6 +4,24 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-17
+
+Fix `v1.6.2` linter regressions and close remaining compiler/corpus parity gaps (`#213`–`#215`).
+
+### Fixed
+- **Critical `v1.6.2` linter regressions (`#213`)**:
+  - Reverted `NES004` 2A03 Pulse minimum semitone floor from `A-1` (`semi=21`) back to `A-0` (`semi=9`) in tracker octave notation (`A-3 = 440 Hz`, period `2033 <= 2047`), eliminating +4,605 false positives across `.ftm`, `.fur`, and `.dmf` modules.
+  - Fixed Furnace `SID003` wave-macro inspection to scan `DIV_MACRO_WAVE` (`code == 3`) instead of `DIV_MACRO_PITCH` (`code == 4`), and guarded macro scanning strictly to C64 instruments (`c64 is not None` or `inst.type == 3`).
+- **Remaining `gt2reloc` & `ggsound` compiler parity gaps (`#214`)**:
+  - Downgraded GoatTracker `gt2_standard` broken table-pointer diagnostics (`GT2005`/`GT2001`) on unused instruments to `warning` (matching `greloc.c` `instrused[c]`, fixing false failure on official `sixpack.sng`).
+  - Updated `_gt2_table_walks_to_terminator` to follow non-zero `$FF <target>` jumps with cycle detection so indirect jumps into unterminated table tails are caught as `GT2001` overflows.
+  - Updated `_gt2_packed_pattern_bytes` to match `greloc.c` `packpattern()` (including consecutive identical `(cmd, data)` deduplication, instrument-change suppression, `no_effects` handling, and 64-row packed-rest RLE).
+  - Added combined `<= 256`-byte compact-instrument envelope block validation (`5 + vol + pitch + duty + arp` with `ENV_STOP`/`ENV_LOOP` and 2-byte defaults) to `ggsound` (`GGS006`), matching `ft_txt_to_asm.py`.
+- **Furnace/DMF GB `hugedriver`, DMF `MD001` & DualPCM FM6, and Furnace `GEN004` enum IDs (`#215`)**:
+  - Replaced blanket leading-`'0'` stripping in `_normalize_gb_effect_code` with semantic 1-to-1 Furnace/DMF effect mapping so `07xx` (Tremolo), `09xx` (Groove), and `0Cxx` (Note Retrigger) are not conflated with hUGEDriver `7`/`9`/`C` quirks; handled 0-based `0Bxx`/`0Dxx` and `0A00` stop-volume-slide without false warnings; scoped all `hugedriver` channel checks through `_gb_local_channel(song, ch)`.
+  - Stopped carrying `fm6_last_inst` across bare DAC notes (`cell.instrument is None`) on `.dmf` in `MD001` (fixing +1,666 false positives) and added FM6 channel resolution for Furnace `YM2612 DualPCM` (`0xBE`, ch 5) and `DualPCM Extended` (`0xBD`, ch 8).
+  - Aligned `_FUR_SAMPLE_INST_TYPES` with Furnace's `DivInstrumentType` enum (`27=ES5506`, `42=RF5C68`, `35=MSM6258`, `36=MSM6295`, `37=ADPCMA`, `38=ADPCMB`, `41=YMZ280B`, `45=K007232`, `46=GA20`, `50=K053260`, `53=C140`, `54=C219`, `59=NDS`, `60=GBA_DMA`, `61=GBA_MINMOD`; removed `55=ESFM` and shifted non-sample IDs).
+
 ## [1.6.2] - 2026-12-17
 
 Real driver-compiler & emulator ground-truth parity release for the hardware/driver linter (`#208`–`#210`) and HTML/CLI polish (`#211`).
