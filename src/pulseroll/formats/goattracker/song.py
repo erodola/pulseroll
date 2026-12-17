@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import BinaryIO
 
 from ..._validation import HEX_DIGITS_UPPER, validate_bool, validate_int
@@ -230,6 +230,15 @@ class GoatTrackerSong(Song):
         first_pat = ch_orders[0].steps[0].pattern if ch_orders[0].steps else 0
         if first_pat in pool:
             sub.n_rows = pool[first_pat].n_rows
+
+    def _clone_shared_track(
+        self,
+        subsong_idx: int,
+        old_tid: int,
+        target_refs: Sequence[tuple[int, int]],
+    ) -> Track | None:
+        del subsong_idx, old_tid, target_refs
+        return None
 
     def add_subsong(self, name: str = "") -> int:
         """Append a new GoatTracker 2 subtune (up to 32) sharing the global pattern pool."""

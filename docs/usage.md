@@ -271,12 +271,11 @@ writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_mi
 
 MIDI output is built directly on `Song.iter_note_events()`, preserving tempo changes, grooves,
 virtual tempo, transposes, note cuts/delays, trailing silence in Track 0 EOT, and loop horizons.
-Each chip channel is exported on its own named MIDI track (avoiding GM percussion channel 9 by
-default), with optional Program Change (`0xCn`), Volume CC7 (`0xBn 07`), fine-pitch Pitch Bend
-(`0xEn`), and `gm_percussion=True` (routing Noise, DPCM, YM2608/YM2610 Rhythm, OPL/OPLL/A2M
-Percussion, and Arkos Digidrums to GM Channel 10 with distinct GM drum keys and cross-track overlap
-resolution). Dual-chip `VT2Song` TurboSound modules export both Chip 1 and Chip 2 by default
-(`include_second_chip=True`).
+Each chip channel is exported on its own named MIDI track (avoiding GM Channel 10 by default),
+with optional Program Change (`0xCn`), Volume CC7 (`0xBn 07`), fine-pitch Pitch Bend (`0xEn`), and
+`gm_percussion=True` (routing Noise, DPCM, YM2608/YM2610 Rhythm, OPL/OPLL/A2M Percussion, and Arkos
+Digidrums to GM Channel 10 with distinct GM drum keys and cross-track overlap resolution). Dual-chip
+`VT2Song` TurboSound modules export both Chip 1 and Chip 2 by default (`include_second_chip=True`).
 
 ```python
 from pulseroll import load_song

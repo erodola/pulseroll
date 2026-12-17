@@ -531,3 +531,70 @@ def test_python_m_pulseroll_subprocess_and_lazy_import() -> None:
         assert proc_probe.returncode == 0, proc_probe.stderr
         recs = json.loads(proc_probe.stdout)
         assert len(recs) == 1 and recs[0]["detected_format"] == "fur"
+
+
+# regression #231
+def test_cli_v166_lsdj_sav_info_probe_devnull_and_lint_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pulseroll import Effect, FTMSong, LSDJInstrument, LSDJSong
+
+    # 1. LSDJ .sav: info vs instruments agree on used instruments (working RAM),
+    # and info --subsong reports the selected archived project's title
+    sav = LSDJSong(name="WORKRAM", container_format="sav")
+    sav.instruments[0] = LSDJInstrument(name="I0")
+    sav.set_song_chain(0, 0, 0)
+    sav.set_chain_step(0, 0, 0)
+    sav.set_cell(0, 0, 0, note="C-5", instrument=0)
+
+    proj1 = LSDJSong(name="ARCHIVED")
+    proj1.instruments[5] = LSDJInstrument(name="I5")
+    proj1.instruments[6] = LSDJInstrument(name="I6")
+    proj1.set_song_chain(0, 0, 0)
+    proj1.set_chain_step(0, 0, 0)
+    proj1.set_cell(0, 0, 0, note="C-5", instrument=5)
+    proj1.set_cell(0, 1, 0, note="D-5", instrument=6)
+    sav.import_project(0, proj1, name="ARCHIVED")
+    sav_path = tmp_path / "bank.sav"
+    sav.save(sav_path)
+
+    assert main(["info", "--json", str(sav_path)]) == 0
+    info_all = json.loads(capsys.readouterr().out)
+    assert main(["instruments", "--json", str(sav_path)]) == 0
+    inst_all = json.loads(capsys.readouterr().out)
+    assert info_all["n_used_instruments"] == sum(1 for x in inst_all["instruments"] if x["used"]) == 1
+
+    assert main(["info", "--json", "--subsong", "1", str(sav_path)]) == 0
+    info_sub1 = json.loads(capsys.readouterr().out)
+    assert info_sub1["title"] == "ARCHIVED"
+    assert info_sub1["n_used_instruments"] == 2
+
+    # 2. probe /dev/null returns exit 1 (unrecognized format), NOT exit 2 ("path not found")
+    devnull = Path("/dev/null")
+    if devnull.exists():
+        rc_null = main(["probe", "--json", str(devnull)])
+        out_null = capsys.readouterr().out
+        assert rc_null == 1
+        recs = json.loads(out_null)
+        assert len(recs) == 1 and recs[0]["path"] == "/dev/null" and recs[0]["supported"] is False
+
+    # 3. lint --json includes path, strict, and passed (reflecting --strict warnings)
+    ftm = FTMSong(n_rows=8)
+    ftm.set_cell(0, 0, 0, note="C-4", effects=[Effect("4", 0x42)])
+    ftm_path = tmp_path / "warn.ftm"
+    ftm.save(ftm_path)
+    # Use nes_hardware with low note G#0 -> warning only (ok=True, strict passed=False)
+    ftm_warn = FTMSong(n_rows=8)
+    ftm_warn.set_cell(0, 0, 0, note="G#0")
+    ftm_warn_path = tmp_path / "nes_warn.ftm"
+    ftm_warn.save(ftm_warn_path)
+
+    assert main(["lint", "--json", "--target", "nes_hardware", str(ftm_warn_path)]) == 0
+    j_norm = json.loads(capsys.readouterr().out)
+    assert j_norm["path"] == str(ftm_warn_path)
+    assert j_norm["strict"] is False and j_norm["ok"] is True and j_norm["passed"] is True
+
+    assert main(["lint", "--json", "--strict", "--target", "nes_hardware", str(ftm_warn_path)]) == 1
+    j_strict = json.loads(capsys.readouterr().out)
+    assert j_strict["path"] == str(ftm_warn_path)
+    assert j_strict["strict"] is True and j_strict["ok"] is True and j_strict["passed"] is False

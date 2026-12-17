@@ -414,10 +414,6 @@ class UGESong(Song):
             return None
         return Effect(code, fx.param)
 
-    def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
-        del subsong_idx
-        return {0, 1, 2}
-
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "Game Boy DMG"

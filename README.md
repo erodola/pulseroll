@@ -158,9 +158,9 @@ json_text = song.to_json(indent=2, include_timing=True, include_note_events=True
 ```bash
 # Zero-dependency inspection, linting & reporting CLI (`pulseroll` or `python -m pulseroll`)
 pulseroll lint stage1.ftm --target famitone2
-# [ERROR]   FT2003 (famitone2) @ sub=0 ord=0 row=4 ch=0: Effect '442' is not supported by FamiTone2.
-# [WARNING] FT2006 (famitone2) @ section=instruments inst=1: Instrument 1 has no volume envelope.
-# FAILED (famitone2): 1 error(s), 1 warning(s), 0 info.
+# ERROR   FT2003 (famitone2) [sub=0 order=0 row=4 ch=0]: Effect '442' is not supported by FamiTone2.
+# ERROR   FT2006 (famitone2) [instruments inst=0]: Instrument 0 ('Lead') has no volume envelope (required by FamiTone2 text2data).
+# FAILED (famitone2): 2 error(s), 0 warning(s), 0 info.
 
 pulseroll html track.fur -o track_report.html --lint general
 pulseroll probe modules/ -r

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._validation import validate_bool, validate_optional_int
 from .pcm import SampleBuffer, Wavetable
-from .types import Cell, Track
+from .types import Cell, Track, _norm_cell_effects
 from .views import SongDifference
 
 if TYPE_CHECKING:
@@ -236,8 +236,10 @@ class _DiffCollector:
                 self.add("cell", cell_idx, "instrument", cell_a.instrument, cell_b.instrument)
             if cell_a.volume != cell_b.volume:
                 self.add("cell", cell_idx, "volume", cell_a.volume, cell_b.volume)
-            if cell_a.effects != cell_b.effects:
-                self.add("cell", cell_idx, "effects", cell_a.effects, cell_b.effects)
+            eff_a = _norm_cell_effects(cell_a.effects)
+            eff_b = _norm_cell_effects(cell_b.effects)
+            if eff_a != eff_b:
+                self.add("cell", cell_idx, "effects", eff_a, eff_b)
 
     def compare_item_list(self, section: str, list_a: list[Any], list_b: list[Any]) -> None:
         for idx in range(max(len(list_a), len(list_b))):

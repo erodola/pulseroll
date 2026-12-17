@@ -701,8 +701,18 @@ class Song(ABC):
     # ------------------------------------------------------------------
 
     def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
-        """Return default channel indices transposed when ``channels=None``."""
-        return set(range(self.subsongs[subsong_idx].n_channels))
+        """Return default melodic channel indices transposed when ``channels=None``.
+
+        Skips percussion, noise, DPCM, and rhythm channels identified by
+        :meth:`_is_percussion_channel` so default transposes never corrupt
+        drum keymaps or LFSR noise indices. Pass explicit ``channels=[...]``
+        to target any channel intentionally.
+        """
+        return {
+            ch
+            for ch in range(self.subsongs[subsong_idx].n_channels)
+            if not self._is_percussion_channel(subsong_idx, ch)
+        }
 
     def _is_transposable_cell(
         self,
@@ -715,6 +725,38 @@ class Song(ABC):
         del subsong_idx, channel, cell, running_inst
         return True
 
+    def _clone_shared_track(
+        self,
+        subsong_idx: int,
+        old_tid: int,
+        target_refs: Sequence[tuple[int, int]],
+    ) -> Track | None:
+        """Clone a shared-pool track for ``target_refs`` (``(order_idx, channel)``) before mutation.
+
+        Returns the newly allocated :class:`Track`, or ``None`` if cloning is
+        unsupported or the shared pool is full.
+        """
+        sub = self.subsongs[subsong_idx]
+        if not sub.shared_track_pool or not sub.tracks:
+            return None
+        pool = sub.tracks[0]
+        src = pool.get(old_tid)
+        if src is None:
+            return None
+        max_tid = sub.orders._max_track_idx
+        new_tid: int | None = None
+        for cand in range(0, max_tid + 1):
+            if cand not in pool and not self._is_immutable_track(sub, cand):
+                new_tid = cand
+                break
+        if new_tid is None:
+            return None
+        cloned = src.copy()
+        pool[new_tid] = cloned
+        for o, ch in target_refs:
+            sub.orders.set(o, ch, new_tid)
+        return cloned
+
     def transpose(
         self,
         semitones: int,
@@ -725,7 +767,14 @@ class Song(ABC):
         subsong: int | None = None,
         clamp: bool = False,
     ) -> None:
-        """Transpose pitch notes by ``semitones`` without double-transposing shared tracks."""
+        """Transpose pitch notes by ``semitones`` without double-transposing shared tracks.
+
+        When ``channels=None``, non-melodic percussion/noise/DPCM/rhythm channels
+        (per :meth:`_is_percussion_channel`) are skipped automatically. On
+        shared-track-pool formats where a melodic channel shares a track object
+        with a skipped channel, the shared track is cloned on write before
+        mutating so skipped channels remain untouched.
+        """
         delta = validate_int(semitones, name="semitones")
         clamp_flag = validate_bool(clamp, name="clamp")
         sub_idx, sub = self._resolve_subsong(subsong)
@@ -754,8 +803,9 @@ class Song(ABC):
             return
 
         # Deduplicate Track objects by identity so repeated orders / shared pools transpose once.
-        tracks_to_edit: list[tuple[int, Track, int | None]] = []
+        tracks_to_edit: list[tuple[int, int, Track, int | None]] = []
         seen_ids: set[int] = set()
+        target_refs_by_id: dict[int, list[tuple[int, int]]] = {}
         ch_running_inst: dict[int, int | None] = {}
         for o in order_set:
             for ch in ch_set:
@@ -765,10 +815,12 @@ class Song(ABC):
                 track = sub.get_track(ch, t_idx)
                 if track is None:
                     continue
+                tid_key = id(track)
+                target_refs_by_id.setdefault(tid_key, []).append((o, ch))
                 init_inst = ch_running_inst.get(ch)
-                if id(track) not in seen_ids:
-                    seen_ids.add(id(track))
-                    tracks_to_edit.append((ch, track, init_inst))
+                if tid_key not in seen_ids:
+                    seen_ids.add(tid_key)
+                    tracks_to_edit.append((ch, t_idx, track, init_inst))
                 cur_inst = init_inst
                 for _, cell in track.iter_nonempty():
                     if cell.instrument is not None:
@@ -776,9 +828,10 @@ class Song(ABC):
                 ch_running_inst[ch] = cur_inst
 
         # Two-pass validate then mutate so failures leave the song unchanged.
-        planned: list[tuple[Track, int, str]] = []
-        for ch, track, init_inst in tracks_to_edit:
+        planned_by_track: dict[int, tuple[int, Track, list[tuple[int, str]]]] = {}
+        for ch, t_idx, track, init_inst in tracks_to_edit:
             cur_inst = init_inst
+            edits: list[tuple[int, str]] = []
             for r, cell in track.iter_nonempty():
                 if cell.instrument is not None:
                     cur_inst = cell.instrument
@@ -798,12 +851,37 @@ class Song(ABC):
                             f"Transposing {cell.note!r} by {delta:+d} leaves allowed range {lo}..{hi}."
                         )
                     shifted = max(self.MIN_SEMITONE, min(self.MAX_SEMITONE, shifted))
-                planned.append((track, r, semitone_to_note(shifted)))
+                edits.append((r, semitone_to_note(shifted)))
+            if edits:
+                planned_by_track[id(track)] = (t_idx, track, edits)
 
-        for track, r, new_note in planned:
-            updated = track.peek_cell(r).copy()
-            updated.note = new_note
-            track.set_cell(r, updated)
+        if not planned_by_track:
+            return
+
+        skipped_track_ids: set[int] = set()
+        if sub.shared_track_pool:
+            order_set_lookup = set(order_set)
+            for o in range(eff_orders):
+                for ch in range(sub.n_channels):
+                    if ch in ch_set and o in order_set_lookup:
+                        continue
+                    t_idx = self._channel_order_track(sub, o, ch)
+                    if t_idx is None:
+                        continue
+                    tr = sub.get_track(ch, t_idx)
+                    if tr is not None:
+                        skipped_track_ids.add(id(tr))
+
+        for tid_key, (t_idx, track, edits) in planned_by_track.items():
+            dst_track = track
+            if sub.shared_track_pool and tid_key in skipped_track_ids:
+                cloned = self._clone_shared_track(sub_idx, t_idx, target_refs_by_id[tid_key])
+                if cloned is not None:
+                    dst_track = cloned
+            for r, new_note in edits:
+                updated = dst_track.peek_cell(r).copy()
+                updated.note = new_note
+                dst_track.set_cell(r, updated)
 
     def copy_track_from(
         self,

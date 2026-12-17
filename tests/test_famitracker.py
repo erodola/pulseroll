@@ -352,3 +352,46 @@ def test_ftm_v092_wave1_audit_regressions() -> None:
     assert rt_dn.global_semitone == -2 and rt_dn.global_cent == 15
     assert dn.diff(rt_dn) == []
 
+
+# regression #230
+def test_ftm_expansion_validation_set_expansion_and_sequence_constants() -> None:
+    from pulseroll import (
+        EXP_VRC6,
+        FormatError,
+        SEQ_ARPEGGIO,
+        SEQ_DUTY,
+        SEQ_HIPITCH,
+        SEQ_PITCH,
+        SEQ_VOLUME,
+        lint_song,
+    )
+
+    assert (SEQ_VOLUME, SEQ_ARPEGGIO, SEQ_PITCH, SEQ_HIPITCH, SEQ_DUTY) == (0, 1, 2, 3, 4)
+
+    # 1. Corrupting song.expansion = 0 on an 8-ch VRC6 song is caught on save AND in famitone2 lint
+    vrc = FTMSong(expansion=EXP_VRC6, n_rows=8)
+    vrc.set_note(0, 0, 0, "C-4")
+    vrc.set_note(0, 0, 5, "E-4")  # VRC6 Pulse 1
+    vrc.expansion = 0
+    with pytest.raises(FormatError, match="set_expansion"):
+        vrc.to_bytes()
+    rep_corrupt = lint_song(vrc, "famitone2")
+    assert not rep_corrupt.ok and any(d.code == "FT2001" for d in rep_corrupt.errors)
+
+    # 2. Proper set_expansion(0) strips expansion channels cleanly, refreshes system, and round-trips
+    vrc.expansion = EXP_VRC6
+    vrc.set_expansion(0)
+    assert vrc.expansion == 0
+    assert vrc.n_channels == 5
+    assert vrc.channel_ids == [0, 1, 2, 3, 4]
+    assert vrc.system == "2A03"
+    assert vrc.get_cell(0, 0, 0).note == "C-4"
+    rt = load_song_from_bytes(vrc.to_bytes())
+    assert isinstance(rt, FTMSong) and rt.n_channels == 5 and rt.diff(vrc) == []
+
+    # 3. FTMInstrument validates sequences at construction (rejects dict / bad entries)
+    with pytest.raises(TypeError, match="FTMInstrument.sequences"):
+        FTMInstrument(index=0, name="BadDict", sequences={0: 0})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="2-tuple"):
+        FTMInstrument(index=0, name="BadTuple", sequences=[(True,)])  # type: ignore[list-item]
+

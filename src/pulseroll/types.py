@@ -34,6 +34,13 @@ def _trim_effects(effects: Sequence[Effect | None]) -> tuple[Effect | None, ...]
     return tuple(out)
 
 
+def _norm_cell_effects(effects: Sequence[Effect | None]) -> tuple[Effect | None, ...]:
+    """Fast-path normalization of cell effects to a trailing-None-trimmed tuple."""
+    if type(effects) is tuple and (not effects or effects[-1] is not None):
+        return effects
+    return _trim_effects(effects)
+
+
 class Cell:
     """Single pattern cell storing pitch, 0-based instrument index, volume, and 0..8 effects.
 
@@ -109,7 +116,11 @@ class Cell:
             self.note == other.note
             and self.instrument == other.instrument
             and self.volume == other.volume
-            and self.effects == other.effects
+            and (
+                self.effects == other.effects
+                if type(self.effects) is tuple and type(other.effects) is tuple
+                else _norm_cell_effects(self.effects) == _norm_cell_effects(other.effects)
+            )
         )
 
     def __repr__(self) -> str:

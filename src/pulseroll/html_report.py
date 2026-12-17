@@ -106,9 +106,14 @@ def _channel_labels(
 ) -> list[str]:
     sub = song.subsongs[sub_idx]
     headers = song._ascii_channel_headers(sub, range(sub.n_channels))
+    is_vt2 = song.FORMAT_NAME == "vt2"
+    has_aux = song._auxiliary_song() is not None
     labels: list[str] = []
     for ch in range(sub.n_channels):
-        if headers and ch < len(headers) and headers[ch].strip():
+        if is_vt2 and 0 <= ch < 3:
+            prefix = "AY1" if has_aux else "AY"
+            labels.append(f"{prefix} {('A', 'B', 'C')[ch]}")
+        elif headers and ch < len(headers) and headers[ch].strip():
             labels.append(headers[ch].strip())
         else:
             chip = song._channel_chip(sub_idx, ch)
@@ -120,7 +125,7 @@ def _channel_labels(
         max_extra = max(extra_chips)
         for ch in range(sub.n_channels, max_extra + 1):
             ev_chip = extra_chips.get(ch)
-            if ev_chip == "AY-3-8910 #2" and 0 <= ch - sub.n_channels < 3:
+            if (is_vt2 and has_aux or ev_chip == "AY-3-8910 #2") and 0 <= ch - sub.n_channels < 3:
                 labels.append(f"AY2 {('A', 'B', 'C')[ch - sub.n_channels]}")
             else:
                 name = song._midi_channel_name(sub_idx, ch, ev_chip)
@@ -419,6 +424,15 @@ def _extract_subsong_payload(
         for ev in events:
             if ev.channel >= sub.n_channels and ev.channel not in extra_chips:
                 extra_chips[ev.channel] = ev.chip
+    aux = song._auxiliary_song()
+    if aux is not None and aux.subsongs:
+        aux_n = aux.subsongs[0].n_channels
+        for aux_ch in range(aux_n):
+            ch_idx = sub.n_channels + aux_ch
+            extra_chips.setdefault(
+                ch_idx,
+                "AY-3-8910 #2" if song.FORMAT_NAME == "vt2" else aux._channel_chip(0, aux_ch),
+            )
     labels = _channel_labels(song, sub_idx, extra_chips=extra_chips or None)
     if include_piano_roll:
         pr_svg, pr_fallback, rendered_notes, total_notes = _build_piano_roll_svg(

@@ -4,6 +4,27 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.6] - 2026-12-17
+
+Persona-driven mutation safety, FTM/NES linter fixes, CLI/HTML consistency, and docs accuracy (`#229`–`#232`).
+
+### Fixed
+- **Mutation safety across all formats (`#229`)**:
+  - Wired `Song._default_transpose_channels()` directly to `not self._is_percussion_channel()` so default `transpose()` automatically skips percussion, noise, DPCM, and rhythm channels across `FTMSong`, `FurnaceSong`, `DMFSong`, `BambooTrackerSong`, `A2MSong`, `UGESong`, and `LSDJSong` (while explicit `channels=[...]` still targets any channel intentionally).
+  - Added clone-on-write (`Song._clone_shared_track()` + `LSDJSong._clone_shared_track()`) during `transpose()` when a melodic channel shares a track/phrase object with a skipped channel on shared-pool formats (`UGESong`, `LSDJSong`).
+  - Normalized `cell.effects` list/tuple comparisons via `_norm_cell_effects()` in `Cell.__eq__` and `_diff.py`, eliminating false-positive `[] != ()` diffs after assigning a `list` to `cell.effects`.
+- **FamiTracker & NES linter (`#230`)**:
+  - Validated `FTMSong.expansion` against subsong channel counts and `channel_ids` in `serialize_ftm()`, added `FTMSong.set_expansion(expansion, *, n163_channels=0)` to add/strip expansion channels and refresh `system` cleanly, and updated `_nes_expansion_summary()` to flag non-2A03 `channel_ids` or `n_channels > 5` even when `expansion == 0`.
+  - Removed the silent 16-item `FT2002` diagnostic cap in `_check_famitone2` (relying on explicit `max_diagnostics` which properly sets `truncated=True`).
+  - Added construction-time validation for `FTMInstrument.sequences` `(enabled, seq_index)` pairs, defensive guards in `lint/nes.py`, and exported `SEQ_VOLUME`, `SEQ_ARPEGGIO`, `SEQ_PITCH`, `SEQ_HIPITCH`, and `SEQ_DUTY` constants.
+- **CLI & HTML Report polish (`#231`)**:
+  - Aligned `pulseroll info` with `pulseroll instruments` on LSDJ `.sav` banks (reporting active subsong used instruments rather than unioning independent project slots, returning the selected archived project's title under `info --subsong`, and clarifying `instruments --help`).
+  - Allowed explicitly passed `/dev/null` and FIFOs/process substitutions in `pulseroll probe` instead of rejecting them with `"path not found"`.
+  - Added `"path"`, `"strict"`, and `"passed"` fields to `pulseroll lint --json` output.
+  - Emitted all 6 symmetric `AY1 A/B/C` and `AY2 A/B/C` channel labels and piano-roll pills on VT2 TurboSound HTML reports even when Chip 2 is sparse or empty.
+- **Docs & README accuracy (`#232`)**:
+  - Fixed `docs/timing.md` (`C-3 = MIDI 36`, all 5 VT2 `note_table` offsets `+1/-2/0/0/+2`, Pentagon `48828` mHz vs ZX Spectrum 128K `50000` mHz), updated `README.md` `pulseroll lint` sample output to match real `LintReport.format_text()` verbatim, and standardized 1-based `"GM Channel 10"` wording in `docs/usage.md`.
+
 ## [1.6.5] - 2026-12-17
 
 Pre-`v1.7.0` stabilization, `lint/` modularization, pitch/MIDI/codec/HTML polish, and docs/benchmarks refresh (`#224`–`#227`).

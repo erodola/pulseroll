@@ -11,7 +11,7 @@ from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import Cell, RawBlock, Subsong
+from ...types import Cell, OrderMatrix, RawBlock, Subsong, Track
 from ...views import CellView
 from .blocks import (
     CANONICAL_FTM_VERSION,
@@ -165,6 +165,66 @@ class FTMSong(Song):
         self._variant = value
         if self.tracker in ("FamiTracker", "0CC-FamiTracker", "Dn-FamiTracker"):
             self.tracker = {"ftm": "FamiTracker", "0cc": "0CC-FamiTracker", "dn": "Dn-FamiTracker"}[value]
+
+    def set_expansion(self, expansion: int, *, n163_channels: int = 0) -> None:
+        """Change the NES expansion chip mask, adding/stripping expansion channels cleanly across all subsongs.
+
+        Preserves existing orders, tracks, effect column counts, and channel metadata
+        for every channel ID retained in the new expansion layout, initializes empty
+        channels for newly enabled chips, and updates :attr:`expansion`,
+        :attr:`n163_channels`, :attr:`channel_ids`, and :attr:`system`.
+        """
+        exp_val = validate_int(expansion, min_value=0, max_value=0x3F, name="expansion")
+        norm_n163 = (
+            max(1, min(8, validate_int(n163_channels, min_value=0, max_value=8, name="n163_channels")))
+            if (exp_val & EXP_N163)
+            else 0
+        )
+        new_ids = canonical_channel_ids(exp_val, norm_n163)
+        old_id_to_ch = {cid: idx for idx, cid in enumerate(self.channel_ids)}
+
+        for sub in self.subsongs:
+            new_orders = OrderMatrix(len(new_ids), max_track_idx=255, supports_transposes=False)
+            new_orders._rows.clear()
+            for o in range(sub.n_orders):
+                row: list[int] = []
+                for cid in new_ids:
+                    old_ch = old_id_to_ch.get(cid)
+                    if old_ch is not None and old_ch < sub.n_channels:
+                        row.append(sub.orders.get(o, old_ch))
+                    else:
+                        row.append(0)
+                new_orders.append_order(row)
+
+            new_tracks: list[dict[int, Track]] = []
+            new_fx: list[int] = []
+            new_names: list[str] = []
+            new_enabled: list[bool] = []
+            for cid in new_ids:
+                old_ch = old_id_to_ch.get(cid)
+                if old_ch is not None and old_ch < len(sub.tracks):
+                    new_tracks.append(sub.tracks[old_ch])
+                    new_fx.append(sub.effect_columns[old_ch] if old_ch < len(sub.effect_columns) else 1)
+                    new_names.append(
+                        sub.channel_names[old_ch] if old_ch < len(sub.channel_names) else channel_name_for_id(cid)
+                    )
+                    new_enabled.append(sub.channel_enabled[old_ch] if old_ch < len(sub.channel_enabled) else True)
+                else:
+                    new_tracks.append({0: Track(sub.n_rows)})
+                    new_fx.append(1)
+                    new_names.append(channel_name_for_id(cid))
+                    new_enabled.append(True)
+
+            sub.orders = new_orders
+            sub.tracks = new_tracks
+            sub.effect_columns = new_fx
+            sub.channel_names = new_names
+            sub.channel_enabled = new_enabled
+
+        self.expansion = exp_val
+        self.n163_channels = norm_n163
+        self.channel_ids = new_ids
+        self.system = _expansion_system_name(exp_val)
 
     def effective_engine_hz(self) -> float:
         """Return base engine refresh rate in Hz (NTSC 60 Hz, PAL 50 Hz, or custom)."""
