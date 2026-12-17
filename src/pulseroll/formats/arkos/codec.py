@@ -1210,6 +1210,11 @@ def _parse_subsong(
             if h > prev:
                 track_heights[(ch, tidx)] = h
 
+    # Clear Subsong.__init__'s placeholder track 0 on every channel before populating
+    # Arkos's globally-numbered channel tracks so unreferenced placeholder tracks never linger.
+    for bank in sub.tracks:
+        bank.clear()
+
     for (ch, tidx), h in track_heights.items():
         cells = raw_tracks.get(tidx, {})
         max_cell_row = max(cells.keys(), default=-1)

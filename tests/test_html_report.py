@@ -132,8 +132,11 @@ def test_html_report_all_13_formats_offline_and_valid(fmt_name: str, song: Song)
     doc = song.to_html()
     assert doc.startswith("<!DOCTYPE html>")
     assert "</html>" in doc
-    # Strictly zero external URLs / CDN links
-    assert _EXTERNAL_URL_RE.search(doc) is None, f"Unexpected external asset reference in {fmt_name} HTML"
+    # Strictly zero external URLs / CDN links (excluding the standard W3C SVG XML namespace URI)
+    doc_without_svg_ns = doc.replace('xmlns="http://www.w3.org/2000/svg"', "")
+    assert _EXTERNAL_URL_RE.search(doc_without_svg_ns) is None, (
+        f"Unexpected external asset reference in {fmt_name} HTML"
+    )
 
     # Embedded JSON parses cleanly
     m = _JSON_TAG_RE.search(doc)
@@ -142,12 +145,12 @@ def test_html_report_all_13_formats_offline_and_valid(fmt_name: str, song: Song)
     assert payload["format"] == song.FORMAT_NAME
     assert len(payload["subsongs"]) >= 1
 
-    # Inline SVG(s) parse cleanly as strict XML
+    # Inline SVG(s) carry xmlns="http://www.w3.org/2000/svg" and parse strictly as XML
     svgs = _SVG_RE.findall(doc)
     assert len(svgs) >= 1
     for svg_xml in svgs:
         root = ET.fromstring(svg_xml)
-        assert root.tag == "svg"
+        assert root.tag == "{http://www.w3.org/2000/svg}svg"
 
     # Pattern grid & effect decode badges present
     assert "pat-table" in doc

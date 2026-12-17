@@ -4,6 +4,39 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-17
+
+Post-`v1.6.0` hardware/driver linter accuracy fixes (verified across 891 real compositions) and interactive HTML report functional, lazy-storage, and scalability fixes (`#201`–`#206`).
+
+### Fixed
+- **Linter false positives & dead checks (`#201`)**:
+  - Fixed `LSDJ003` chain detection (`phrase is not None and phrase != 0xFF`), wired live phrase counting against `proj.phrases`, and isolated multi-subsong `.sav` chain/phrase/table/instrument checks per project.
+  - Fixed `GEN004` unused-sample detection to inspect `FTMInstrument.dpcm_keymap`, `FurnaceInstrument.sample_map` (`SampleMapFeature`), `FurnaceInstrument.nes_dpcm` (`NESFeature`), Furnace sample macros, and BambooTracker ADPCM/drumkit bindings.
+  - Cleared `Subsong.__init__`'s placeholder track `0` in `arkos/codec.py` and `arkos/song.py` to eliminate phantom `GEN003` unused-track warnings on valid `.aks` files.
+  - Added blank fixed-slot filtering for `vt2` and `a2m` in `GEN002` and scanned all subsongs on song-wide instrument formats when linting a single subsong.
+- **NES & Mega Drive / YM2612 linter accuracy (`#202`)**:
+  - Replaced substring chip detection (`"nes" in c`, which matched `"genesis"` and `"snes"`) with exact Furnace chip-ID and DMF system-ID matching.
+  - Normalized Furnace/DMF 2-char effects (`0B`, `0D`, `0F`), extended DPCM bank & multi-expansion checks to `.fur`/`.dmf`, added NES `$4013` 4,081-byte single-sample DPCM validation, and restricted 2A03 period checks to actual 2A03 Pulse/Triangle channels.
+  - Switched `MD001` (FM6/DAC conflict) to chronological row-by-row iteration with exact FM6 channel resolution and restricted `MD005` (SN76489 `A-2` floor) strictly to SN76489 tone channels.
+- **Game Boy `hugedriver` & `dmg_hardware` linter parity (`#203`)**:
+  - Fixed `HUGE003` Wave CH3 `Cxx` nibble-swap decoding to match `hUGEDriver.asm` (flagging non-zero high nibbles with hardware-accurate `C00..C0F` guidance).
+  - Removed the inverted `HUGE004` `length=0` "instant silence" warning (`(64 - 0)/256 s = 0.25s` is the longest DMG length) and fixed `UGESubpatternRow` attribute names (`jump`, `effect`).
+  - Fixed `DMG001` octave conventions (`C-3`/`C-2` on UGE/LSDJ vs `C-2`/`C-1` on Furnace/DMF), Wave CH3 32.7 Hz floor, and multi-chip Furnace channel scoping.
+  - Tightened `HUGE006` order count limit to an error at `>= 128` (8-bit `order_cnt = 2 * n_orders` wraps at 128).
+- **Linter & CLI fixes (`#204`)**:
+  - Fixed comma-separated `--target` / `--lint` CLI arguments in `_normalize_targets()`.
+  - Updated `GT2003` to detect `$80`/`$40` no-hard-restart `gate_timer` flags and `SID003` to catch `$90..$FE` SID LFSR noise-lockup waveform combinations.
+  - Fixed `FST004` to ignore constant repeated speeds (`[6, 6]`), extended `PSG001` multi-PSG detection to Furnace and VT2 TurboSound, added `LintReport.__str__()`, hardened `lint_song()` / `register_lint_target()` input validation, and updated `docs/index.md`.
+- **HTML report functional & lazy-storage fixes (`#205`)**:
+  - Added `xmlns="http://www.w3.org/2000/svg"` to all inline SVGs so multi-subsong `DOMParser` switching renders properly and zoom controls no longer throw `TypeError`, resetting tooltip/effect/zoom state on subsong switch.
+  - Scoped LSDJ `.sav` instrument and wavetable cards to the selected subsong (and switched project asset blocks dynamically on multi-subsong `.sav` reports).
+  - Read wavetable sparklines via non-mutating `_decoded_view()` so `to_html()` preserves lazy `UGEWave` / `LSDJWave` storage.
+- **HTML report scalability & polish (`#206`)**:
+  - Fixed piano-roll time-axis tick formatting (`0:00` instead of `0:00.`, clean `>= 100`-minute labels) and dynamic tick spacing on `> 14`-minute songs.
+  - Honored `max_seconds` when sizing the piano-roll x-axis duration and SVG width.
+  - Eliminated multi-megabyte HTML bloat by omitting duplicated `piano_roll_svg` from JSON on single-subsong reports and removing redundant per-rect `data-tip` copies alongside `<title>`.
+  - Added configurable `max_notes` kwarg (`--max-notes` in CLI) with a visible truncation notice banner, styled `.badge.sev-err`/`.sev-warn`/`.sev-info`, stripped XML non-characters `\ufffe`/`\uffff`, validated `title`, and fixed `theme="auto"` first-click toggling.
+
 ## [1.6.0] - 2026-12-16
 
 Hardware & sound-driver constraint linting (`#123`), self-contained offline interactive HTML song reports (`#124`), and `v1.5.1` follow-up polish (`#199`).
