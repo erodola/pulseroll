@@ -267,6 +267,14 @@ class BambooTrackerSong(Song):
         n_fm = 9 if (isinstance(sub, BTMSubsong) and sub.song_type == BTM_SONG_FM3_EXPANDED) else 6
         return n_fm + 3 <= channel < n_fm + 9
 
+    def _gm_percussion_key(self, subsong_idx: int, channel: int, pitch: int) -> int:
+        sub = self.subsongs[subsong_idx]
+        n_fm = 9 if (isinstance(sub, BTMSubsong) and sub.song_type == BTM_SONG_FM3_EXPANDED) else 6
+        idx = channel - (n_fm + 3)
+        if 0 <= idx < 6:
+            return (36, 38, 49, 42, 45, 37)[idx]  # BD, SD, TOP, HH, TOM, RIM
+        return pitch
+
     def _extract_midi_pitch_bend(self, ev: NoteEvent) -> int | None:
         for fx in reversed(ev.effects):
             if fx.code.upper() == "0P" and fx.param is not None and 0 <= fx.param <= 0xFF:
@@ -629,7 +637,7 @@ class BambooTrackerSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         data = self._read_source_bytes(source, filename=filename)
         load_btm_into(self, data)

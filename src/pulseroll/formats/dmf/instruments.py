@@ -164,7 +164,7 @@ class DMFInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> DMFInstrument:
         """Parse a :class:`DMFInstrument` from in-memory ``.dmp`` bytes (including compressed containers)."""
@@ -178,7 +178,7 @@ class DMFInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> DMFInstrument:
         """Load a :class:`DMFInstrument` from a standalone ``.dmp`` path or stream (including compressed containers)."""

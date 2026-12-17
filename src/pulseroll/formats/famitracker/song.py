@@ -588,12 +588,10 @@ class FTMSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
-        hint = filename or (
-            os.fsdecode(source) if isinstance(source, (str, bytes, os.PathLike)) else _io.stream_name(source)
-        )
+        hint = _io.detection_name(source, filename)
         load_ftm_into(self, raw, filename=hint)
 
     def to_bytes(self) -> bytes:

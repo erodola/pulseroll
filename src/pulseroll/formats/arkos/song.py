@@ -893,7 +893,7 @@ class ArkosSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
         load_aks_into(self, raw, max_decompressed_bytes=self._max_decompressed_bytes)

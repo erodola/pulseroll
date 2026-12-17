@@ -99,7 +99,11 @@ def _channel_color(ch: int) -> str:
     return _CHANNEL_PALETTE[ch % len(_CHANNEL_PALETTE)]
 
 
-def _channel_labels(song: Song, sub_idx: int) -> list[str]:
+def _channel_labels(
+    song: Song,
+    sub_idx: int,
+    extra_chips: dict[int, str | None] | None = None,
+) -> list[str]:
     sub = song.subsongs[sub_idx]
     headers = song._ascii_channel_headers(sub, range(sub.n_channels))
     labels: list[str] = []
@@ -112,6 +116,15 @@ def _channel_labels(song: Song, sub_idx: int) -> list[str]:
                 labels.append(f"{chip} {ch}")
             else:
                 labels.append(f"CH{ch}")
+    if extra_chips:
+        max_extra = max(extra_chips)
+        for ch in range(sub.n_channels, max_extra + 1):
+            ev_chip = extra_chips.get(ch)
+            if ev_chip == "AY-3-8910 #2" and 0 <= ch - sub.n_channels < 3:
+                labels.append(f"AY2 {('A', 'B', 'C')[ch - sub.n_channels]}")
+            else:
+                name = song._midi_channel_name(sub_idx, ch, ev_chip)
+                labels.append(name.strip() if name and name.strip() else f"CH{ch}")
     return labels
 
 
@@ -230,7 +243,7 @@ def _build_piano_roll_svg(
         return "".join(parts), False, len(pitched), len(all_pitched)
 
     # Fallback: Row-activity / channel strip timeline SVG (for unpitched/percussion/empty songs)
-    n_ch = max(1, sub.n_channels)
+    n_ch = max(1, sub.n_channels, len(labels), max((ev.channel + 1 for ev in events), default=0))
     lane_h = 22.0
     plot_h = n_ch * lane_h
     svg_h = int(top_pad + plot_h + bot_pad)
@@ -264,7 +277,8 @@ def _build_piano_roll_svg(
             w = max(3.0, (eff_dur / duration) * plot_w)
             y = top_pad + ev.channel * lane_h + 3.0
             h = lane_h - 6.0
-            tip = f"{ev.note or 'event'} | ch={ev.channel} | t={ev.start_seconds:.2f}s | ord={ev.order_idx} row={ev.row}"
+            ch_lbl = labels[ev.channel] if 0 <= ev.channel < len(labels) else f"CH{ev.channel}"
+            tip = f"{ev.note or 'event'} | {ch_lbl} | t={ev.start_seconds:.2f}s | ord={ev.order_idx} row={ev.row}"
             parts.append(
                 f'<rect class="pr-note" data-ch="{ev.channel}" '
                 f'x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
@@ -378,7 +392,6 @@ def _extract_subsong_payload(
     include_patterns: bool,
 ) -> dict[str, Any]:
     sub = song.subsongs[sub_idx]
-    labels = _channel_labels(song, sub_idx)
     loop_info = get_loop_info(song, subsong=sub_idx, max_steps=max_steps)
     unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=max_steps)
     unreachable_set: set[int] = set()
@@ -390,6 +403,8 @@ def _extract_subsong_payload(
     n_note_events = 0
     rendered_notes = 0
     total_notes = 0
+    extra_chips: dict[int, str | None] = {}
+    events: list[NoteEvent] = []
     if include_piano_roll:
         events = list(
             song.iter_note_events(
@@ -401,6 +416,11 @@ def _extract_subsong_payload(
             )
         )
         n_note_events = len(events)
+        for ev in events:
+            if ev.channel >= sub.n_channels and ev.channel not in extra_chips:
+                extra_chips[ev.channel] = ev.chip
+    labels = _channel_labels(song, sub_idx, extra_chips=extra_chips or None)
+    if include_piano_roll:
         pr_svg, pr_fallback, rendered_notes, total_notes = _build_piano_roll_svg(
             song,
             sub_idx,
@@ -495,6 +515,10 @@ def _extract_subsong_payload(
         "channels": [
             {"index": ch, "label": labels[ch], "color": _channel_color(ch)}
             for ch in range(sub.n_channels)
+        ],
+        "piano_roll_channels": [
+            {"index": ch, "label": labels[ch], "color": _channel_color(ch)}
+            for ch in range(len(labels))
         ],
         "timing": {
             "loops": loop_info.loops,
@@ -1019,9 +1043,11 @@ _EMBEDDED_JS = """
     });
   }
 
-  function resetZoomButtons() {
+  let activeZoom = 1;
+
+  function syncZoomButtons(z) {
     document.querySelectorAll("[data-zoom]").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-zoom") === "1");
+      b.classList.toggle("active", Number(b.getAttribute("data-zoom")) === z);
     });
   }
 
@@ -1055,7 +1081,7 @@ _EMBEDDED_JS = """
   function renderChannelPills(sub) {
     if (!chToggles) return;
     clearNode(chToggles);
-    sub.channels.forEach(function (ch) {
+    (sub.piano_roll_channels || sub.channels).forEach(function (ch) {
       const pill = document.createElement("span");
       pill.className = "ch-pill" + (hiddenCh.has(ch.index) ? " off" : "");
       const dot = document.createElement("span");
@@ -1214,7 +1240,7 @@ _EMBEDDED_JS = """
     const sub = subsongs[idx];
     renderStats(sub);
     renderChannelPills(sub);
-    resetZoomButtons();
+    syncZoomButtons(activeZoom);
     if (prTip) {
       prTip.textContent = sub.piano_roll_fallback
         ? "Channel activity timeline (no pitched MIDI notes)"
@@ -1259,7 +1285,6 @@ _EMBEDDED_JS = """
     });
   }
 
-  let activeZoom = 1;
   function applyZoom(svg, z) {
     if (!svg || !svg.viewBox || !svg.viewBox.baseVal || !svg.viewBox.baseVal.width) return;
     svg.setAttribute("width", String(Math.round(svg.viewBox.baseVal.width * z)));

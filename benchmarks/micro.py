@@ -1,8 +1,8 @@
-"""Reproducible micro-benchmark suite across all 10 pulseroll formats.
+"""Reproducible micro-benchmark suite across all 13 pulseroll formats.
 
 Measures median and p95 wall-clock latency (``time.perf_counter``), peak Python
 heap allocation (``tracemalloc``), and a deterministic output digest for every
-core operation across all 10 supported tracker formats using bundled fixtures
+core operation across all 13 supported tracker formats using bundled fixtures
 and deterministic synthetic stress modules (zero external dependencies).
 
 Usage::
@@ -44,6 +44,9 @@ from pulseroll import (  # noqa: E402
     A2MSong,
     AHXInstrument,
     AHXSong,
+    ArkosInstrument,
+    ArkosInstrumentCell,
+    ArkosSong,
     BambooTrackerSong,
     BTMADPCMSample,
     BTMInstrument,
@@ -55,16 +58,22 @@ from pulseroll import (  # noqa: E402
     GoatInstrument,
     GoatTrackerSong,
     HVLSong,
+    LSDJInstrument,
+    LSDJSong,
     PListEntry,
     RADInstrument,
     RADSong,
     Song,
     Track,
+    UGESong,
     VT2Song,
+    arkos_effect,
     detect_format,
     get_loop_info,
+    lint_song,
     load_song_from_bytes,
     probe_file,
+    song_to_html,
 )
 
 FIXTURES_DIR = _ROOT / "tests" / "fixtures"
@@ -80,6 +89,9 @@ ALL_FORMATS: tuple[str, ...] = (
     "btm",
     "rad",
     "a2m",
+    "lsdj",
+    "uge",
+    "arkos",
 )
 
 ALL_OPS: tuple[str, ...] = (
@@ -99,6 +111,10 @@ ALL_OPS: tuple[str, ...] = (
     "get_loop_info",
     "iter_note_events",
     "bulk_edit",
+    "to_dict",
+    "to_midi",
+    "lint",
+    "to_html",
 )
 
 
@@ -289,6 +305,61 @@ def _build_stress_a2m() -> bytes:
     return song.to_bytes()
 
 
+def _build_stress_lsdj() -> bytes:
+    song = LSDJSong(name="BENCHLSD")
+    song.instruments[0] = LSDJInstrument(name="PU1", instrument_type="pulse")
+    song.instruments[1] = LSDJInstrument(name="PU2", instrument_type="pulse")
+    song.instruments[2] = LSDJInstrument(name="WAV", instrument_type="wave")
+    song.instruments[3] = LSDJInstrument(name="NOI", instrument_type="noise")
+    notes = ("C-4", "D-4", "E-4", "G-4", "A-4", "C-5")
+    for ch in range(4):
+        for step in range(4):
+            cid = ch * 4 + step
+            song.set_song_chain(step, ch, cid)
+            for p_idx in range(2):
+                pid = cid * 2 + p_idx
+                song.set_chain_step(cid, p_idx, pid)
+    for o in range(4):
+        for ch in range(4):
+            for r in range(0, 16, 2):
+                song.set_note(o, r, ch, notes[(o + ch + r) % len(notes)], instrument=ch)
+                song.set_effect(o, r, ch, f"V{(1 + ((r + ch) % 7)):X}2")
+    return song.to_bytes()
+
+
+def _build_stress_uge() -> bytes:
+    song = UGESong(title="BenchUGE", author="Bench")
+    for o in range(1, 8):
+        song.orders.append_order([o % 4] * 4)
+    notes = ("C-4", "D-4", "E-4", "G-4", "A-4", "C-5")
+    for o in range(4):
+        for ch in range(4):
+            for r in range(0, 64, 2):
+                song.set_note(o, r, ch, notes[(o + ch + r) % len(notes)], instrument=0)
+                song.set_effect(o, r, ch, f"C{(1 + (r % 15)):02X}")
+    return song.to_bytes()
+
+
+def _build_stress_arkos() -> bytes:
+    song = ArkosSong(n_rows=64, title="BenchAKS", author="Bench")
+    for i in range(4):
+        song.instruments.append(
+            ArkosInstrument(
+                name=f"PSG{i}",
+                cells=[ArkosInstrumentCell(volume=max(1, 15 - j * 2)) for j in range(4)],
+            )
+        )
+    for o in range(1, 8):
+        song.insert_order(o, [(o % 4) * 3 + ch for ch in range(3)])
+    notes = ("C-3", "D-3", "E-3", "G-3", "A-3", "C-4")
+    for o in range(4):
+        for ch in range(3):
+            for r in range(0, 64, 2):
+                song.set_note(o, r, ch, notes[(o + ch + r) % len(notes)], instrument=(ch % 4) + 1)
+                song.set_effect(o, r, ch, arkos_effect("volume", (r % 15) + 1))
+    return song.to_bytes()
+
+
 def _build_large_uncompressed_fur() -> bytes:
     """2 MiB uncompressed Furnace module for bounded-header probe benchmarking."""
     song = FurnaceSong(n_rows=16, title="LargeProbeFur", compressed=False)
@@ -298,7 +369,7 @@ def _build_large_uncompressed_fur() -> bytes:
 
 
 def _build_fixtures() -> dict[str, FormatFixture]:
-    # Pair deterministic stress payloads (and large probe payloads) across all 10 formats.
+    # Pair deterministic stress payloads (and large probe payloads) across all 13 formats.
     builders: list[tuple[str, str, Callable[[], bytes], tuple[str, ...], str, str]] = [
         ("fur", "bench.fur", _build_stress_fur, ("0481", "0906", "0B01", "0D00", "F096"), "F-4", "0442"),
         ("ftm", "bench.ftm", _build_stress_ftm, ("442", "F06", "B01", "D00", "A12"), "F-4", "432"),
@@ -310,6 +381,9 @@ def _build_fixtures() -> dict[str, FormatFixture]:
         ("btm", "bench.btm", _build_stress_btm, ("0442", "0F06", "0B01", "0D00", "0A12"), "F-4", "0432"),
         ("rad", "bench.rad", _build_stress_rad, ("C32", "F06", "D00", "105", "A12"), "F-4", "C24"),
         ("a2m", "bench.a2m", _build_stress_a2m, ("C20", "442", "F06", "E32", "B01", "D00", "ZC2", "&04"), "F-4", "C18"),
+        ("lsdj", "bench.lsdsng", _build_stress_lsdj, ("C37", "E08", "G00", "H00", "T80", "V42"), "F-4", "V32"),
+        ("uge", "bench.uge", _build_stress_uge, ("037", "308", "C0C", "F06", "B01", "D01"), "F-4", "C0A"),
+        ("arkos", "bench.aks", _build_stress_arkos, ("V00C", "A037", "P010", "G008", "L000"), "F-4", "V00A"),
     ]
     out: dict[str, FormatFixture] = {}
     for key, fname, fn, sample_fx, edit_note, edit_fx in builders:
@@ -464,12 +538,31 @@ def _run_format_ops(
         if isinstance(s, (RADSong, A2MSong)):
             s.append_order_pattern(0)
             s.orders.remove_order(s.n_orders - 1)
+        elif isinstance(s, LSDJSong):
+            s.set_song_chain(4, 0, 0)
+            s.set_song_chain(4, 0, None)
+        elif isinstance(s, ArkosSong):
+            s.insert_order(s.n_orders, [s.orders.get(0, ch) for ch in range(s.n_channels)])
+            s.delete_order(s.n_orders - 1)
         else:
             row = [s.orders.get(0, ch) for ch in range(s.n_channels)]
             s.orders.append_order(row)
             s.orders.remove_order(s.n_orders - 1)
         s.title = "EditedTitle"
         return _sha12_text(f"{s.title}:{s.n_orders}:{sum(1 for _ in s.iter_cells())}")
+
+    def _op_to_dict() -> str:
+        return _sha12_text(base_song.to_json(sort_keys=True, include_timing=True))
+
+    def _op_to_midi() -> str:
+        return _sha12(base_song.to_midi(max_loops=1))
+
+    def _op_lint() -> str:
+        rep = lint_song(base_song, "general")
+        return _sha12_text(rep.to_json())
+
+    def _op_to_html() -> str:
+        return _sha12_text(song_to_html(base_song, include_lint="general"))
 
     op_funcs: dict[str, Callable[[], str]] = {
         "probe_path": _op_probe_path,
@@ -488,6 +581,10 @@ def _run_format_ops(
         "get_loop_info": _op_get_loop_info,
         "iter_note_events": _op_iter_note_events,
         "bulk_edit": _op_bulk_edit,
+        "to_dict": _op_to_dict,
+        "to_midi": _op_to_midi,
+        "lint": _op_lint,
+        "to_html": _op_to_html,
     }
 
     for op in ops:
@@ -520,7 +617,7 @@ def _parse_csv_arg(values: list[str] | None, allowed: tuple[str, ...], label: st
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reproducible micro-benchmark suite across all 10 pulseroll formats.")
+    parser = argparse.ArgumentParser(description="Reproducible micro-benchmark suite across all 13 pulseroll formats.")
     parser.add_argument("--format", action="append", help=f"Filter formats (comma-separated: {', '.join(ALL_FORMATS)})")
     parser.add_argument("--op", action="append", help=f"Filter operations (comma-separated: {', '.join(ALL_OPS)})")
     parser.add_argument("--repeats", type=int, default=5, help="Timed iterations per case (default: 5)")

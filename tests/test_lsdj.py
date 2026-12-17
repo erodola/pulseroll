@@ -481,3 +481,37 @@ def test_lsdj_edit_via_generic_song_api_and_container_conversion(tmp_path: Path)
     assert bank.subsong.orders.get_transpose(0, 0) == -5
     events = list(bank.iter_note_events(max_loops=1))
     assert events[0].note == "G-4"  # C-5 transposed by -5 semitones!
+
+
+# regression #225
+def test_lsdj_prev11_remove_unused_instruments_zero_diff_and_transpose_skips_noise_kit() -> None:
+    # 1. Pre-v11 (format_version=10): remove_unused_instruments() round-trips with zero diffs
+    s = LSDJSong(name="PREV11")
+    s._projects[0].format_version = 10
+    s.set_song_chain(0, 0, 0)
+    s.set_chain_step(0, 0, 0)
+    s.set_cell(0, 0, 0, note="C-5", instrument=2)
+    s.instruments[2] = LSDJInstrument(name="LEAD", instrument_type="pulse")
+    remap = s.remove_unused_instruments()
+    assert remap == {2: 0}
+    rt = LSDJSong.from_bytes(s.to_bytes())
+    assert s.diff(rt) == []
+    assert all(inst.sustain_level == 0 for inst in rt.instruments)
+
+    # 2. transpose() skips CH4 Noise and KIT cells (both explicit and inherited running KIT inst)
+    s2 = LSDJSong(name="TRSKIP")
+    s2.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    s2.instruments[1] = LSDJInstrument(name="DRM", instrument_type="kit")
+    s2.instruments[2] = LSDJInstrument(name="NOI", instrument_type="noise")
+    for ch in (0, 2, 3):
+        s2.set_song_chain(0, ch, ch)
+        s2.set_chain_step(ch, 0, ch)
+    s2.set_cell(0, 0, 0, note="C-5", instrument=0)  # Pulse -> transposes to D-5
+    s2.set_cell(0, 0, 2, note="C-5", instrument=1)  # KIT explicit -> stays C-5
+    s2.set_cell(0, 1, 2, note="D-5")                # KIT inherited -> stays D-5
+    s2.set_cell(0, 0, 3, note="B-8", instrument=2)  # Noise CH4 -> stays B-8 (no crash!)
+    s2.transpose(+2)
+    assert s2.get_cell(0, 0, 0).note == "D-5"
+    assert s2.get_cell(0, 0, 2).note == "C-5"
+    assert s2.get_cell(0, 1, 2).note == "D-5"
+    assert s2.get_cell(0, 0, 3).note == "B-8"

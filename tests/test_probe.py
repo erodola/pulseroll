@@ -161,3 +161,34 @@ def test_load_song_raises_format_error_on_truncated_real_formats_and_honors_hint
     assert detect_format(blob, filename="hint.fur") == "fur"
     with pytest.raises(FormatError):
         load_song(blob, filename="hint.fur")
+
+
+# regression #226
+def test_filename_none_accepted_across_loader_prober_and_instrument_apis() -> None:
+    from pulseroll import (
+        FTMInstrument,
+        FTMSong,
+        FurnaceInstrument,
+        FurnaceSong,
+        detect_instrument_format_from_bytes,
+        load_instrument_from_bytes,
+        probe_instrument_bytes,
+    )
+
+    fur_bytes = FurnaceSong(n_rows=4).to_bytes()
+    assert detect_format_from_bytes(fur_bytes, filename=None) == "fur"
+    assert probe_bytes(fur_bytes, filename=None).detected_format == "fur"
+    assert isinstance(load_song_from_bytes(fur_bytes, filename=None), FurnaceSong)
+    assert isinstance(FurnaceSong.from_bytes(fur_bytes, filename=None), FurnaceSong)
+
+    ftm_bytes = FTMSong(n_rows=4).to_bytes()
+    assert isinstance(FTMSong.from_bytes(ftm_bytes, filename=None), FTMSong)
+
+    fui_bytes = FurnaceInstrument(name="NoneHint").to_bytes()
+    assert detect_instrument_format_from_bytes(fui_bytes, filename=None) == "fui"
+    assert probe_instrument_bytes(fui_bytes, filename=None).detected_format == "fui"
+    assert isinstance(load_instrument_from_bytes(fui_bytes, filename=None), FurnaceInstrument)
+    assert isinstance(FurnaceInstrument.from_bytes(fui_bytes, filename=None), FurnaceInstrument)
+
+    fti_bytes = FTMInstrument(index=0, name="FtiNone").to_bytes()
+    assert isinstance(FTMInstrument.from_bytes(fti_bytes, filename=None), FTMInstrument)

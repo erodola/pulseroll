@@ -252,3 +252,213 @@ def test_cli_html_subcommand(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     stdout_doc = capsys.readouterr().out
     assert stdout_doc.startswith("<!DOCTYPE html>")
     assert 'id="instruments-panel"' not in stdout_doc
+
+
+# ---------------------------------------------------------------------------
+# Regressions folded from v1.6.1-v1.6.4 (#205, #206, #211, #218) + #225
+# ---------------------------------------------------------------------------
+
+
+
+from pulseroll import (  # noqa: E402
+    ArkosSampleData,
+    ArkosSpecialTrack,
+    LSDJInstrument,
+)
+from pulseroll.cli import build_parser  # noqa: E402
+
+_SVG_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
+
+
+# regression #205, #206
+def test_205_html_svg_xmlns_lsdj_sav_scoping_and_lazy_waves() -> None:
+    # 1. Lazy wavetables remain undecoded after to_html()
+    uge = UGESong(title="LazyWave")
+    assert all(not w.is_decoded for w in uge.wavetables)
+    doc_uge = uge.to_html()
+    assert all(not w.is_decoded for w in uge.wavetables)
+    assert 'xmlns="http://www.w3.org/2000/svg"' in doc_uge
+    # Single-subsong report omits duplicated piano_roll_svg from JSON
+    m = _JSON_TAG_RE.search(doc_uge)
+    assert m is not None
+    payload = json.loads(m.group(1))
+    assert "piano_roll_svg" not in payload["subsongs"][0]
+    # No duplicated data-tip on <rect class="pr-note">
+    assert 'data-tip="' not in doc_uge
+
+    # 2. Multi-subsong LSDJ .sav subsong asset scoping
+    p0 = LSDJSong(name="SUBZERO", container_format="sav")
+    p0.instruments[0] = LSDJInstrument(name="LEAD0")
+    p0.set_song_chain(0, 0, 0)
+    p0.set_chain_step(0, 0, 0)
+    p0.set_cell(0, 0, 0, note="C-5", instrument=0)
+
+    p1 = LSDJSong(name="SUBONE")
+    p1.instruments[0] = LSDJInstrument(name="BASS1")
+    p1.set_song_chain(0, 0, 0)
+    p1.set_chain_step(0, 0, 0)
+    p1.set_cell(0, 0, 0, note="C-4", instrument=0)
+    p0.import_project(0, p1, name="SUBONE")
+
+    doc_sub1 = p0.to_html(subsong=1)
+    assert "BASS1" in doc_sub1
+    assert "LEAD0" not in doc_sub1
+
+    # Multi-subsong report embeds both project asset blocks and SVG with xmlns
+    doc_all = p0.to_html()
+    assert "LEAD0" in doc_all and "BASS1" in doc_all
+    assert 'data-sub-pos="0"' in doc_all and 'data-sub-pos="1"' in doc_all
+    m_all = _JSON_TAG_RE.search(doc_all)
+    assert m_all is not None
+    p_all = json.loads(m_all.group(1))
+    assert 'xmlns="http://www.w3.org/2000/svg"' in p_all["subsongs"][1]["piano_roll_svg"]
+
+
+def test_206_html_ticks_max_seconds_max_notes_and_polish() -> None:
+    # Slow song (> 15 min) must NOT emit trailing dot ("0:00.") or explode tick count
+    song = FTMSong(n_rows=256, speed=200, tempo=32, title="VeryLong\ufffe\uffff")
+    song.instruments.append(FTMInstrument(index=0, name="Pad"))
+    for r in range(0, 256, 2):
+        song.set_cell(0, r, 0, note="C-4", instrument=0)
+
+    doc = song.to_html(max_notes=20, include_lint="famitone2")
+    assert "\ufffe" not in doc and "\uffff" not in doc
+    assert ">0:00.<" not in doc
+    assert ">0:00<" in doc
+    # Tick count bounded (<= 20 vertical gridlines even on >15 min song)
+    assert doc.count('class="pr-grid-v"') <= 20
+    # Visible truncation banner for max_notes=20
+    assert "Showing first 20 of" in doc
+    # Styled severity badges in CSS
+    assert ".badge.sev-err" in doc and ".badge.sev-warn" in doc and ".badge.sev-info" in doc
+
+    # max_seconds scales x-axis duration so notes are NOT squished to the left edge
+    doc_5s = song.to_html(max_seconds=5.0)
+    svgs = _SVG_RE.findall(doc_5s)
+    root = ET.fromstring(svgs[0])
+    assert int(root.attrib["width"]) <= 800
+
+    # Non-str title raises TypeError
+    with pytest.raises(TypeError, match="title"):
+        song_to_html(song, title=123)  # type: ignore[arg-type]
+
+
+# regression #211
+def test_211_html_max_seconds_zero_and_cli_lint_help() -> None:
+    ftm = FTMSong(n_rows=32, title="ZeroSec")
+    ftm.instruments.append(FTMInstrument(index=0, name="Pulse"))
+    for r in range(32):
+        ftm.set_cell(0, r, 0, note="C-4", instrument=0)
+
+    doc = song_to_html(ftm, max_seconds=0.0)
+    # Must NOT fall back to full-song scan emitting note rectangles
+    assert 'class="pr-note"' not in doc
+
+    # CLI html --help documents comma-separated --lint
+    parser = build_parser()
+    html_help = parser._subparsers._group_actions[0].choices["html"].format_help()  # type: ignore[union-attr]
+    assert "repeatable or comma-separated" in html_help
+
+
+# regression #218
+def test_218_html_report_svg_zoom_and_bounded_lint_panel() -> None:
+    ftm = FTMSong(n_rows=16, title="ZoomAndLint")
+    ftm.set_cell(0, 0, 0, note="C-4", instrument=0)
+    doc = song_to_html(ftm, include_lint="general,famitone2")
+
+    # SVG uses left-aligned preserveAspectRatio and JS scales BOTH width & height on zoom
+    assert 'preserveAspectRatio="xMinYMin meet"' in doc
+    assert 'svg.setAttribute("height", String(Math.round(svg.viewBox.baseVal.height * z)))' in doc
+    assert "applyZoom(imported, activeZoom)" in doc
+
+    # .lint-list has bounded max-height & overflow-y: auto so large lint lists don't blow up page height
+    assert ".lint-list {" in doc
+    assert "max-height: 420px; overflow-y: auto;" in doc
+
+
+# regression #225
+def test_html_report_zoom_button_sync_and_virtual_channels() -> None:
+    # 1. Subsong switch syncs zoom buttons with activeZoom (no desync)
+    ftm = FTMSong(n_rows=8, title="MultiSubZoom")
+    ftm.add_subsong("Sub1")
+    ftm.set_cell(0, 0, 0, note="C-4", instrument=0)
+    doc = song_to_html(ftm)
+    assert "syncZoomButtons(activeZoom);" in doc
+    assert "resetZoomButtons()" not in doc
+
+    # 2. Arkos event_tracks Digidrum channel gets pill, label, and fits inside fallback SVG
+    aks = ArkosSong(n_rows=8)
+    aks.instruments.append(
+        ArkosInstrument(name="Kick", instrument_type="sample", sample=ArkosSampleData(pcm_u8=b"\x80" * 32))
+    )
+    aks.subsongs[0].event_tracks[0] = ArkosSpecialTrack(index=0, cells={0: 1, 4: 1})
+    doc_aks = song_to_html(aks)
+    m_aks = _JSON_TAG_RE.search(doc_aks)
+    assert m_aks is not None
+    sub_aks = json.loads(m_aks.group(1))["subsongs"][0]
+    assert len(sub_aks["channels"]) == 3
+    assert len(sub_aks["piano_roll_channels"]) == 4
+    assert sub_aks["piano_roll_channels"][3]["label"] == "Digidrum"
+    assert "| Digidrum |" in doc_aks
+    assert "| CH3 |" not in doc_aks
+
+    # 3. VT2 TurboSound 2nd chip channels (3..5) get AY2 pills/labels
+    vt1 = VT2Song(n_rows=8)
+    vt2 = VT2Song(n_rows=8)
+    vt1.set_note(0, 0, 0, "C-4", instrument=0)
+    vt2.set_note(0, 0, 1, "E-4", instrument=0)
+    vt1.second_chip = vt2
+    doc_ts = song_to_html(vt1)
+    m_ts = _JSON_TAG_RE.search(doc_ts)
+    assert m_ts is not None
+    sub_ts = json.loads(m_ts.group(1))["subsongs"][0]
+    assert len(sub_ts["channels"]) == 3
+    pr_labels = [c["label"] for c in sub_ts["piano_roll_channels"]]
+    assert "AY2 B" in pr_labels
+    assert "| AY2 B |" in doc_ts
+
+    # 4. Unpitched fallback SVG expands .pr-bg height to include extra virtual channels
+    aks_unpitched = ArkosSong(n_rows=8)
+    aks_unpitched.instruments.append(
+        ArkosInstrument(
+            name="UnpitchedKick",
+            instrument_type="sample",
+            sample=ArkosSampleData(pcm_u8=b"\x80" * 32, digidrum_note=120),
+        )
+    )
+    aks_unpitched.subsongs[0].event_tracks[0] = ArkosSpecialTrack(index=0, cells={0: 1})
+    # Force fallback via a pitched-less song with extra channel event check on _build_piano_roll_svg
+    from pulseroll import NoteEvent
+    from pulseroll.html_report import _build_piano_roll_svg
+
+    ev_extra = NoteEvent(
+        start_seconds=0.0,
+        duration_seconds=0.2,
+        order_idx=0,
+        row=0,
+        channel=3,
+        note="DIGI",
+        midi_note=None,
+        instrument=1,
+        volume=None,
+        chip="Digidrum",
+        subsong=0,
+        end_reason="song_end",
+    )
+    svg_fb, is_fb, _, _ = _build_piano_roll_svg(
+        aks_unpitched,
+        0,
+        [ev_extra],
+        total_seconds=1.0,
+        max_seconds=None,
+        loop_intro_seconds=None,
+        labels=["A", "B", "C", "Digidrum"],
+    )
+    assert is_fb is True
+    root_fb = ET.fromstring(svg_fb)
+    bg_rect = next(el for el in root_fb if el.attrib.get("class") == "pr-bg")
+    note_rect = next(el for el in root_fb if el.attrib.get("class") == "pr-note")
+    bg_bottom = float(bg_rect.attrib["y"]) + float(bg_rect.attrib["height"])
+    note_bottom = float(note_rect.attrib["y"]) + float(note_rect.attrib["height"])
+    assert note_bottom <= bg_bottom
+    assert "Digidrum" in svg_fb

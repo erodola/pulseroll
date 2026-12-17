@@ -277,7 +277,7 @@ class SBIInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> SBIInstrument:
         """Parse an :class:`SBIInstrument` from in-memory ``.sbi`` bytes (including compressed containers)."""
@@ -290,7 +290,7 @@ class SBIInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> SBIInstrument:
         """Load an :class:`SBIInstrument` from a path or readable binary stream (including compressed containers)."""
@@ -401,7 +401,7 @@ class IBKBank:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> IBKBank:
         """Parse an :class:`IBKBank` from in-memory ``.ibk`` bytes (including compressed containers)."""
@@ -414,7 +414,7 @@ class IBKBank:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> IBKBank:
         """Load an :class:`IBKBank` from a path or readable binary stream (including compressed containers)."""

@@ -779,3 +779,154 @@ def test_v122_timeline_and_vt2_turbosound_regressions() -> None:
     with pytest.raises(ValueError, match="start_order"):
         list(fur_zero.iter_note_events(start_order=1))
     assert list(fur_zero.iter_note_events(start_order=0)) == []
+
+
+# ---------------------------------------------------------------------------
+# Regressions folded from v1.6.4 (#219) + #224 hardware pitch parity
+# ---------------------------------------------------------------------------
+
+
+from pulseroll import (  # noqa: E402
+    DMF_SYSTEM_GB,
+    DMF_SYSTEM_GENESIS,
+    DMF_SYSTEM_GENESIS_EXT,
+    DMF_SYSTEM_NES_FDS,
+    DMF_SYSTEM_PCE,
+    DMF_SYSTEM_SMS,
+    LSDJInstrument,
+    LSDJSong,
+    UGESong,
+)
+from pulseroll.formats.furnace.chips import FUR_CHIP_SN76489, FUR_CHIP_T6W28  # noqa: E402
+
+
+# regression #219, #224
+def test_219_cross_format_hardware_pitch_parity() -> None:
+    # 1. SN76489 (+24 st) on Furnace & DMF
+    fur_sn = FurnaceSong(chips=[FurnaceChip(chip_id=0x03, channels=4)], n_rows=8)
+    fur_sn.set_note(0, 0, 0, "A-4")  # 1747.82 Hz = ISO A6 = MIDI 93
+    assert list(fur_sn.iter_note_events())[0].midi_note == 93
+
+    dmf_gen = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=8)
+    dmf_gen.set_note(0, 0, 6, "D-2")  # exception.vgm: 293.60 Hz = MIDI 62
+    dmf_gen.set_note(0, 1, 6, "G-1")  # exception.vgm: 195.90 Hz = MIDI 55
+    assert [e.midi_note for e in dmf_gen.iter_note_events()] == [62, 55]
+
+    dmf_sms = DMFSong(system_id=DMF_SYSTEM_SMS, n_rows=8)
+    dmf_sms.set_note(0, 0, 0, "A-4")
+    assert list(dmf_sms.iter_note_events())[0].midi_note == 93
+
+    # 2. NES 2A03 Pulse (+12 st) vs Triangle (0 st), VRC6 (+12 st), MMC5 (+12 st), FDS (-12 st)
+    ftm = FTMSong(n_rows=8, expansion=EXP_VRC6 | EXP_MMC5 | EXP_FDS)
+    ftm.set_note(0, 0, 0, "A-4")   # 2A03 Pulse 1 -> 81
+    ftm.set_note(0, 0, 2, "A-4")   # 2A03 Triangle -> 69
+    for ch, cid in enumerate(ftm.channel_ids):
+        if cid in (5, 7, 8, 19):
+            ftm.set_note(0, 0, ch, "A-4")
+    by_cid = {ftm.channel_ids[e.channel]: e.midi_note for e in ftm.iter_note_events()}
+    assert by_cid[0] == 81   # 2A03 Pulse 1
+    assert by_cid[2] == 69   # 2A03 Triangle
+    assert by_cid[5] == 81   # VRC6 Pulse 1
+    assert by_cid[7] == 81   # VRC6 Saw
+    assert by_cid[8] == 81   # MMC5 Pulse 1
+    assert by_cid[19] == 57  # FDS (-12 st)
+
+    fur_nes = FurnaceSong(
+        chips=[FurnaceChip(0x06, 5), FurnaceChip(0x8A, 1), FurnaceChip(0x05, 6)],
+        n_rows=8,
+    )
+    fur_nes.set_note(0, 0, 0, "A-4")  # NES Pulse 1 -> 81
+    fur_nes.set_note(0, 0, 2, "A-4")  # NES Triangle -> 69
+    fur_nes.set_note(0, 0, 5, "A-4")  # Furnace FDS (+12 st; A-4 = 880 Hz) -> 81
+    fur_nes.set_note(0, 0, 6, "A-4")  # PC Engine HuC6280 -> 81
+    by_ch = {e.channel: e.midi_note for e in fur_nes.iter_note_events()}
+    assert by_ch == {0: 81, 2: 69, 5: 81, 6: 81}
+
+    dmf_pce = DMFSong(system_id=DMF_SYSTEM_PCE, n_rows=8)
+    dmf_pce.set_note(0, 0, 0, "A-4")
+    assert list(dmf_pce.iter_note_events())[0].midi_note == 81
+
+    dmf_fds = DMFSong(system_id=DMF_SYSTEM_NES_FDS, n_rows=8)
+    dmf_fds.set_note(0, 0, 0, "A-4")
+    dmf_fds.set_note(0, 0, 2, "A-4")
+    dmf_fds.set_note(0, 0, 5, "A-4")
+    assert {e.channel: e.midi_note for e in dmf_fds.iter_note_events()} == {0: 81, 2: 69, 5: 81}
+
+    # 3. Game Boy Wave CH3 (-12 st) across all 4 GB formats
+    fur_gb = FurnaceSong(chips=[FurnaceChip(0x04, 4)], n_rows=8)
+    fur_gb.set_note(0, 0, 0, "A-4")  # Pulse 1 -> 69
+    fur_gb.set_note(0, 0, 2, "A-4")  # Wave CH3 -> 57
+    assert {e.channel: e.midi_note for e in fur_gb.iter_note_events()} == {0: 69, 2: 57}
+
+    dmf_gb = DMFSong(system_id=DMF_SYSTEM_GB, n_rows=8)
+    dmf_gb.set_note(0, 0, 0, "A-4")
+    dmf_gb.set_note(0, 0, 2, "A-4")
+    assert {e.channel: e.midi_note for e in dmf_gb.iter_note_events()} == {0: 69, 2: 57}
+
+    uge = UGESong(title="GBWave")
+    uge.set_cell(0, 0, 0, note="A-5", instrument=0)  # Pulse 1 -> 69
+    uge.set_cell(0, 0, 2, note="A-5", instrument=0)  # Wave CH3 -> 57
+    assert {e.channel: e.midi_note for e in uge.iter_note_events()} == {0: 69, 2: 57}
+
+    lsdj = LSDJSong(name="WAVEFFT")
+    lsdj.set_song_chain(0, 0, 0)
+    lsdj.set_song_chain(0, 2, 1)
+    lsdj.set_chain_step(0, 0, 0)
+    lsdj.set_chain_step(1, 0, 1)
+    lsdj.instruments[0] = LSDJInstrument(name="PU", instrument_type="pulse")
+    lsdj.instruments[1] = LSDJInstrument(name="WV", instrument_type="wave")
+    lsdj.set_cell(0, 0, 0, note="A-5", instrument=0)  # PU1 A-5 = 439.92 Hz -> MIDI 69
+    lsdj.set_cell(0, 0, 2, note="A-5", instrument=1)  # WAV A-5 = 219.87 Hz -> MIDI 57
+    lsdj.set_cell(0, 1, 2, note="C-5", instrument=1)  # WAV C-5 = 130.71 Hz -> MIDI 48
+    lsdj_evs = [(e.channel, e.note, e.midi_note) for e in lsdj.iter_note_events()]
+    assert lsdj_evs == [(0, "A-5", 69), (2, "A-5", 57), (2, "C-5", 48)]
+
+    # 4. AdLib Tracker II (-12 st on every note: C-1=12, C-5=60, A-5=69)
+    a2m = A2MSong(n_rows=8)
+    a2m.set_note(0, 0, 0, "C-1")
+    a2m.set_note(0, 1, 0, "C-5")
+    a2m.set_note(0, 2, 0, "A-5")
+    assert [e.midi_note for e in a2m.iter_note_events()] == [12, 60, 69]
+
+    # 5. VT2 ChipFreq and NoteTable (ASM=2 @ 1.75MHz -> A-4=69; @ 894,887 Hz -> 57; Sound Tracker=1 -> 67)
+    vt_asm = VT2Song(n_rows=8, note_table=2, chip_freq=1_750_000)
+    vt_asm.set_note(0, 0, 0, "A-4", instrument=0)
+    assert list(vt_asm.iter_note_events())[0].midi_note == 69
+
+    vt_low = VT2Song(n_rows=8, note_table=2, chip_freq=894_887)
+    vt_low.set_note(0, 0, 0, "A-4", instrument=0)
+    assert list(vt_low.iter_note_events())[0].midi_note == 57
+
+    vt_st = VT2Song(n_rows=8, note_table=1, chip_freq=1_750_000)
+    vt_st.set_note(0, 0, 0, "A-4", instrument=0)
+    assert list(vt_st.iter_note_events())[0].midi_note == 67
+
+
+# regression #224
+def test_224_t6w28_and_sn76489_noise_pitch_parity() -> None:
+    # 1. Furnace T6W28 (0xBF) has NO +24 st shift (A-4 = 440.37 Hz = MIDI 69)
+    fur_ngp = FurnaceSong(chips=[FurnaceChip(chip_id=FUR_CHIP_T6W28, channels=4)], n_rows=8)
+    fur_ngp.set_note(0, 0, 0, "A-4")
+    fur_ngp.set_note(0, 0, 3, "A-4")  # Noise
+    assert {e.channel: e.midi_note for e in fur_ngp.iter_note_events()} == {0: 69, 3: 69}
+
+    # 2. SN76489 +24 st applies ONLY to tone channels (0..2), NOT Noise (ch 3 / ch 9 / ch 12)
+    fur_sn = FurnaceSong(chips=[FurnaceChip(chip_id=FUR_CHIP_SN76489, channels=4)], n_rows=8)
+    fur_sn.set_note(0, 0, 0, "A-4")  # Tone -> 69 + 24 = 93
+    fur_sn.set_note(0, 0, 3, "C-8")  # Noise -> 108 (NOT 132 -> None!)
+    assert {e.channel: e.midi_note for e in fur_sn.iter_note_events()} == {0: 93, 3: 108}
+
+    dmf_gen = DMFSong(system_id=DMF_SYSTEM_GENESIS, n_rows=8)
+    dmf_gen.set_note(0, 0, 6, "A-4")  # PSG tone -> 93
+    dmf_gen.set_note(0, 0, 9, "C-8")  # PSG noise -> 108
+    assert {e.channel: e.midi_note for e in dmf_gen.iter_note_events()} == {6: 93, 9: 108}
+
+    dmf_ext = DMFSong(system_id=DMF_SYSTEM_GENESIS_EXT, n_rows=8)
+    dmf_ext.set_note(0, 0, 9, "A-4")   # PSG tone -> 93
+    dmf_ext.set_note(0, 0, 12, "C-8")  # PSG noise -> 108
+    assert {e.channel: e.midi_note for e in dmf_ext.iter_note_events()} == {9: 93, 12: 108}
+
+    dmf_sms = DMFSong(system_id=DMF_SYSTEM_SMS, n_rows=8)
+    dmf_sms.set_note(0, 0, 0, "A-4")  # Tone -> 93
+    dmf_sms.set_note(0, 0, 3, "C-8")  # Noise -> 108
+    assert {e.channel: e.midi_note for e in dmf_sms.iter_note_events()} == {0: 93, 3: 108}

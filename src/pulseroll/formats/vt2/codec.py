@@ -977,8 +977,8 @@ def _load_single_vt2_module(song: VT2Song, lines: list[str]) -> None:
     song._speed = speed
     song.order_colors = order_colors
     song.extra_metadata = extra_metadata
-    song.ornaments = [ornaments_by_idx[k] for k in sorted(ornaments_by_idx)]
-    song.instruments = [samples_by_idx[k] for k in sorted(samples_by_idx)]
+    song.ornaments = [ornaments_by_idx.get(i, VT2Ornament(index=i)) for i in range(1, 16)]
+    song.instruments = [samples_by_idx.get(i, VT2Sample(index=i)) for i in range(1, 32)]
     song.pattern_env_noise = pattern_env_noise
     song.cell_env_orn = {
         (pat_idx, r_idx, ch_idx): val

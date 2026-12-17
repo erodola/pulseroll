@@ -291,3 +291,15 @@ def test_uge_legacy_v1_v3_v5_migration_roundtrip() -> None:
         b1 = song.to_bytes()
         b2 = UGESong.from_bytes(b1).to_bytes()
         assert b1 == b2
+
+
+# regression #225
+def test_uge_transpose_skips_noise_channel_by_default() -> None:
+    uge = UGESong(title="NoNoiseTranspose")
+    uge.set_cell(0, 0, 0, note="C-4", instrument=0)
+    uge.set_cell(0, 0, 2, note="E-4", instrument=0)
+    uge.set_cell(0, 0, 3, note="B-8", instrument=0)  # CH4 Noise high note would crash if transposed +2
+    uge.transpose(+2)
+    assert uge.get_cell(0, 0, 0).note == "D-4"
+    assert uge.get_cell(0, 0, 2).note == "F#4"
+    assert uge.get_cell(0, 0, 3).note == "B-8"

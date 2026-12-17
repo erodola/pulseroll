@@ -37,22 +37,30 @@ def _is_seekable(stream: object) -> bool:
         return False
 
 
-def stream_name(stream: object, filename: str | os.PathLike[str] | bytes = "") -> str:
+def coerce_filename(filename: str | os.PathLike[str] | bytes | None) -> str:
+    """Normalize an optional filename hint, treating ``None`` as ``""``."""
+    if filename is None or filename == "" or filename == b"":
+        return ""
+    return os.fsdecode(filename)
+
+
+def stream_name(stream: object, filename: str | os.PathLike[str] | bytes | None = None) -> str:
     """Return the effective file name for a stream.
 
     An explicit ``filename`` hint always wins over ``stream.name``. Returns
     ``""`` when neither provides a path-like name (e.g. ``io.BytesIO`` or an
     integer file descriptor).
     """
-    if filename:
-        return os.fsdecode(filename)
+    hint = coerce_filename(filename)
+    if hint:
+        return hint
     name = getattr(stream, "name", None)
     if isinstance(name, (str, bytes, os.PathLike)):
         return os.fsdecode(name)
     return ""
 
 
-def label(source: object, filename: str | os.PathLike[str] | bytes = "") -> str:
+def label(source: object, filename: str | os.PathLike[str] | bytes | None = None) -> str:
     """Return a human-readable identifier for ``source`` in diagnostics and error messages."""
     if is_reader(source) or is_writer(source):
         return stream_name(source, filename) or "<stream>"
@@ -61,14 +69,15 @@ def label(source: object, filename: str | os.PathLike[str] | bytes = "") -> str:
     return repr(source)
 
 
-def detection_name(source: object, filename: str) -> str:
+def detection_name(source: object, filename: str | os.PathLike[str] | bytes | None) -> str:
     """Return the effective filename hint for format detection across paths and streams."""
     if is_reader(source):
         return stream_name(source, filename)
     if isinstance(source, bytes) and b"\x00" in source:
         _validate_path_source(source)
-    if filename:
-        return os.fsdecode(filename)
+    hint = coerce_filename(filename)
+    if hint:
+        return hint
     if isinstance(source, (str, bytes, os.PathLike)):
         return os.fsdecode(source)
     return ""

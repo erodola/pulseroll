@@ -399,8 +399,9 @@ def test_vt2_spec_bounds_metadata_and_second_chip_info() -> None:
     song = load_song_from_bytes(raw)
     assert isinstance(song, VT2Song)
     assert song.order_colors == [-2147483648, -1, 0, 16777215, 2147483647]
-    assert len(song.ornaments) == 1 and len(song.ornaments[0].values) == 255
+    assert len(song.ornaments) == 15 and len(song.ornaments[0].values) == 255
     assert song.ornaments[0].loop == 1
+    assert len(song.instruments) == 31
     # Duplicate [Pattern0] must have purged stale env/noise and cell_env_orn
     assert song.pattern_env_noise == {}
     assert song.cell_env_orn == {}
@@ -508,13 +509,17 @@ def test_vt2_bulk_editing_and_variable_pattern_lengths() -> None:
     song.set_note(0, 1, 1, "E-4", instrument=9)
     remap = song.remove_unused_instruments()
     assert remap == {1: 0, 9: 1}
-    assert [s.index for s in song.instruments] == [1, 2]
+    assert len(song.instruments) == 31
+    assert [s.index for s in song.instruments] == list(range(1, 32))
+    assert song.instruments[0].lines[0].volume == 15
+    assert song.instruments[1].lines[0].volume == 8
+    assert all(s == VT2Sample(index=i + 1) for i, s in enumerate(song.instruments[2:], start=2))
     assert song.get_cell(0, 0, 0).instrument == 0
     assert song.get_cell(0, 1, 1).instrument == 1
     rt_comp = load_song_from_bytes(song.to_bytes())
     assert isinstance(rt_comp, VT2Song)
     assert len(rt_comp.instruments) == 31
-    assert rt_comp.instruments[:2] == song.instruments
+    assert song.diff(rt_comp) == []
     assert rt_comp.to_bytes() == song.to_bytes()
 
     # 2. remove_unused_tracks() remaps/prunes pattern_env_noise and cell_env_orn
@@ -720,5 +725,31 @@ def test_vt2_v092_wave1_audit_regressions() -> None:
         )
         with pytest.raises(FormatError):
             load_song_from_bytes(raw_bad_note)
+
+
+
+
+# regression #221
+def test_221_vt2_canonical_sections_and_info_crlf() -> None:
+    vt2 = VT2Song(n_rows=4, title="FreshVT2")
+    vt2.show_info = True
+    vt2.info = "Line A\nLine B\nLine C"
+    raw = vt2.to_bytes()
+    text = raw.decode("utf-8")
+
+    # All [Ornament1..15] and [Sample1..31] sections emitted for VT2 & Arkos Tracker 3 compatibility
+    for i in range(1, 16):
+        assert f"[Ornament{i}]\r\n" in text
+    for i in range(1, 32):
+        assert f"[Sample{i}]\r\n" in text
+
+    # Zero bare LF anywhere in the serialized file, including inside [Info]...[/Info]
+    assert "\n" not in text.replace("\r\n", "")
+    assert "[Info]\r\nLine A\r\nLine B\r\nLine C\r\n[/Info]\r\n" in text
+
+    rt = load_song_from_bytes(raw, filename="fresh.vt2")
+    assert isinstance(rt, VT2Song)
+    assert rt.info == "Line A\nLine B\nLine C"
+    assert rt.to_bytes() == raw
 
 

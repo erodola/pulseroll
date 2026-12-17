@@ -414,6 +414,10 @@ class UGESong(Song):
             return None
         return Effect(code, fx.param)
 
+    def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
+        del subsong_idx
+        return {0, 1, 2}
+
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         del subsong_idx, channel
         return "Game Boy DMG"
@@ -586,7 +590,7 @@ class UGESong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         """Load a hUGETracker ``.uge`` v0–v6 file into this instance."""
         data = self._read_source_bytes(source, filename=filename)

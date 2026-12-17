@@ -301,12 +301,17 @@ def _encode_events_to_smf(
 
     # Tracks 1..N: One MIDI track per chip channel
     melodic_ordinal = 0
+    built_tracks: list[tuple[bool, list[tuple[int, int, int, bytes] | None]]] = []
+    gm_perc_note_refs: list[tuple[int, int, int, int, int]] = []  # (start_tick, trk_idx, on_pos, off_pos, pitch)
+    gm_perc_track_count = 0
+
     for ch in sorted_channels:
         ch_notes = by_channel.pop(ch)
         is_gm_perc = gm_percussion and song._is_percussion_channel(sub_idx, ch)
         if is_gm_perc:
             midi_ch = 9
             track_port = 0
+            gm_perc_track_count += 1
         else:
             midi_ch = _assign_midi_channel(melodic_ordinal)
             track_port = melodic_ordinal // 15
@@ -328,8 +333,10 @@ def _encode_events_to_smf(
 
         # Track (on_pos, off_pos, on_tick) per pitch to guarantee non-overlapping, strictly positive intervals.
         active_pitch: dict[int, tuple[int, int, int]] = {}
+        trk_idx = len(built_tracks)
 
         for start_sec, end_sec, pitch, inst, vol, bend, ev_vel in ch_notes:
+            eff_pitch = max(0, min(127, song._gm_percussion_key(sub_idx, ch, pitch))) if is_gm_perc else pitch
             start_tick = _sec_to_tick(start_sec)
             end_tick = max(start_tick, _sec_to_tick(end_sec))
             if end_tick == start_tick:
@@ -337,7 +344,7 @@ def _encode_events_to_smf(
 
             # If this pitch is still active past start_tick (e.g. from rounding/1-tick clamping),
             # trim it cleanly to start_tick, or drop the superseded zero-tick predecessor.
-            prev_active = active_pitch.get(pitch)
+            prev_active = active_pitch.get(eff_pitch)
             if prev_active is not None:
                 prev_on_pos, prev_off_pos, prev_on_tick = prev_active
                 prev_entry = track_msgs[prev_off_pos]
@@ -378,13 +385,41 @@ def _encode_events_to_smf(
                     last_bend = eff_bend
 
             on_pos = len(track_msgs)
-            track_msgs.append((start_tick, _PRIO_NOTE_ON, seq, bytes((0x90 | midi_ch, pitch, note_vel))))
+            track_msgs.append((start_tick, _PRIO_NOTE_ON, seq, bytes((0x90 | midi_ch, eff_pitch, note_vel))))
             seq += 1
             off_pos = len(track_msgs)
-            track_msgs.append((end_tick, _PRIO_NOTE_OFF, seq, bytes((0x80 | midi_ch, pitch, 0))))
+            track_msgs.append((end_tick, _PRIO_NOTE_OFF, seq, bytes((0x80 | midi_ch, eff_pitch, 0))))
             seq += 1
-            active_pitch[pitch] = (on_pos, off_pos, start_tick)
+            active_pitch[eff_pitch] = (on_pos, off_pos, start_tick)
+            if is_gm_perc:
+                gm_perc_note_refs.append((start_tick, trk_idx, on_pos, off_pos, eff_pitch))
 
+        built_tracks.append((is_gm_perc, track_msgs))
+
+    # Resolve cross-track same-pitch overlaps when multiple percussion tracks share GM Channel 10.
+    if gm_perc_track_count > 1 and gm_perc_note_refs:
+        gm_perc_note_refs.sort()
+        shared_ch9_active: dict[int, tuple[int, int, int, int]] = {}  # pitch -> (trk_idx, on_pos, off_pos, on_tick)
+        for start_tick, trk_idx, on_pos, off_pos, eff_pitch in gm_perc_note_refs:
+            cur_msgs = built_tracks[trk_idx][1]
+            if cur_msgs[on_pos] is None or cur_msgs[off_pos] is None:
+                continue
+            prev_ch9 = shared_ch9_active.get(eff_pitch)
+            if prev_ch9 is not None:
+                p_trk, p_on, p_off, p_tick = prev_ch9
+                p_msgs = built_tracks[p_trk][1]
+                p_off_entry = p_msgs[p_off]
+                if p_off_entry is not None and p_off_entry[0] > start_tick:
+                    if start_tick > p_tick:
+                        p_msgs[p_off] = (start_tick, p_off_entry[1], p_off_entry[2], p_off_entry[3])
+                    else:
+                        # Simultaneous collision on identical GM drum key: drop duplicate hit cleanly.
+                        cur_msgs[on_pos] = None
+                        cur_msgs[off_pos] = None
+                        continue
+            shared_ch9_active[eff_pitch] = (trk_idx, on_pos, off_pos, start_tick)
+
+    for _is_p, track_msgs in built_tracks:
         tracks.append(_build_track_chunk([msg for msg in track_msgs if msg is not None]))
 
     header = b"MThd" + struct.pack(">IHHH", 6, 1, len(tracks), ticks_per_beat)

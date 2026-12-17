@@ -195,7 +195,7 @@ class GoatInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> GoatInstrument:
         """Parse a :class:`GoatInstrument` from in-memory ``.ins`` bytes (including compressed containers)."""
@@ -209,7 +209,7 @@ class GoatInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> GoatInstrument:
         """Load a :class:`GoatInstrument` from a standalone ``.ins`` path or stream (including compressed containers)."""

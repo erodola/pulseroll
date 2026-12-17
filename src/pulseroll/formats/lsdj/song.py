@@ -638,6 +638,26 @@ class LSDJSong(Song):
                         tr.set_cell(r, updated)
         return remap
 
+    def _default_transpose_channels(self, subsong_idx: int) -> set[int]:
+        del subsong_idx
+        return {0, 1, 2}
+
+    def _is_transposable_cell(
+        self,
+        subsong_idx: int,
+        channel: int,
+        cell: Cell | CellView,
+        running_inst: int | None,
+    ) -> bool:
+        if channel == 3:
+            return False
+        inst_idx = cell.instrument if cell.instrument is not None else running_inst
+        if inst_idx is not None and 0 <= inst_idx < LSDJ_INSTRUMENT_COUNT:
+            proj = self._projects[subsong_idx]
+            if proj.instruments[inst_idx].instrument_type in ("kit", "noise"):
+                return False
+        return True
+
     def sync_orders(self, *, subsong: int | None = None) -> None:
         """Rebuild ``subsong.orders``, timing metadata, and groove table from ``song_chains``/``chains``."""
         idx, proj = self._active_proj(subsong)
@@ -1049,7 +1069,7 @@ class LSDJSong(Song):
         self,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
     ) -> None:
         """Load an LSDJ ``.lsdsng`` project or 128 KiB ``.sav`` flashcart bank into this instance."""
         eff_name = _io.detection_name(source, filename)

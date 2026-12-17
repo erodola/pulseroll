@@ -856,7 +856,7 @@ class BTMInstrument:
         cls,
         data: bytes | bytearray | memoryview,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> BTMInstrument:
         """Parse a :class:`BTMInstrument` from in-memory ``.bti`` bytes (including compressed containers)."""
@@ -870,7 +870,7 @@ class BTMInstrument:
         cls,
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
-        filename: str = "",
+        filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
     ) -> BTMInstrument:
         """Load a :class:`BTMInstrument` from a standalone ``.bti`` path or stream (including compressed containers)."""
