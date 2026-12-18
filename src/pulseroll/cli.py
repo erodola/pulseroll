@@ -124,8 +124,10 @@ def _cmd_probe(args: argparse.Namespace) -> int:
 
     files, missing = _expand_probe_targets(args.paths, recursive=args.recursive)
     if missing:
+        from ._validation import sanitize_terminal_text
+
         for raw in missing:
-            print(f"pulseroll: error: path not found: {raw}", file=sys.stderr)
+            print(f"pulseroll: error: path not found: {sanitize_terminal_text(raw)}", file=sys.stderr)
         return 2
 
     records: list[dict[str, Any]] = []

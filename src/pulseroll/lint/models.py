@@ -95,10 +95,13 @@ class LintDiagnostic:
 
     def format_line(self) -> str:
         """Render a concise single-line text representation."""
+        from .._validation import sanitize_terminal_text
+
         loc = f" [{self.location.format()}]" if self.location is not None and self.location.format() else ""
-        base = f"{self.severity.upper():<7} {self.code} ({self.target}){loc}: {self.message}"
+        safe_msg = sanitize_terminal_text(self.message)
+        base = f"{self.severity.upper():<7} {self.code} ({self.target}){loc}: {safe_msg}"
         if self.suggestion:
-            return f"{base}\n        suggestion: {self.suggestion}"
+            return f"{base}\n        suggestion: {sanitize_terminal_text(self.suggestion)}"
         return base
 
 
