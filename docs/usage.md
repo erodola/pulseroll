@@ -340,16 +340,21 @@ from pulseroll import concatenate_songs, load_song, optimize_song, split_stems
 song = load_song("demo.fur")
 
 # 1. Playback-equivalent optimization & compaction
-optimized, report = optimize_song(song)
-print(report.format_text())  # bytes saved, deduplicated tracks, pruned orders/instruments/assets
+#    - deduplicate_instruments=True merges exact-content duplicate instruments before pruning
+#    - strip_redundant_cells=True clears redundant same-volume continuation cells (note-trigger
+#      instrument numbers are preserved because note triggers reload the instrument envelope)
+optimized, report = optimize_song(song, deduplicate_instruments=True)
+print(report.format_text())  # bytes saved, deduplicated tracks/instruments, pruned orders/assets
 
 # 2. Sync-safe stem splitting (preserves global tempo/speed/jumps/breaks from muted channels)
 ch_stems = split_stems(song, by="channel")
 chip_stems = song.split_stems(by="chip")
 custom = split_stems(song, groups={"melody": [0, 1], "rhythm": [2, 3, 4]})
 
-# 3. Seamless song concatenation (remaps tracks/instruments, neutralizes intermediate loops, preserves tempo)
-medley = concatenate_songs([song, song.copy()], gap_orders=0)
+# 3. Seamless song concatenation (remaps tracks/instruments/side-tables, neutralizes intermediate
+#    loops, preserves tempo; songs[0]'s existing bank is preserved while only referenced instruments
+#    from songs[1:] are imported — pass deduplicate_instruments=True to reuse identical instruments)
+medley = concatenate_songs([song, song.copy()], gap_orders=0, deduplicate_instruments=True)
 medley.save("medley.fur")
 ```
 

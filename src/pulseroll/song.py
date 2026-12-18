@@ -1037,6 +1037,7 @@ class Song(ABC):
         self,
         *,
         deduplicate_tracks: bool = True,
+        deduplicate_instruments: bool = False,
         prune_unreachable_orders: bool = True,
         prune_unused_tracks: bool = True,
         prune_unused_instruments: bool = True,
@@ -1049,12 +1050,22 @@ class Song(ABC):
         Delegates to :func:`pulseroll.optimize.compact_song` and returns a
         :class:`~pulseroll.optimize.CompactReport` summarizing byte savings and
         every structural optimization performed.
+
+        Set ``deduplicate_instruments=True`` to merge exact-content duplicate
+        instrument definitions before pruning unused slots.
+
+        Set ``strip_redundant_cells=True`` to also clear redundant same-volume
+        cells on continuation rows (rows with no note trigger, no instrument
+        change, and no active volume-modifying or row-delay effects). Note that
+        repeated instrument numbers on new note triggers are preserved because
+        re-triggering a note resets/reloads the instrument envelope.
         """
         from .optimize import compact_song
 
         return compact_song(
             self,
             deduplicate_tracks=deduplicate_tracks,
+            deduplicate_instruments=deduplicate_instruments,
             prune_unreachable_orders=prune_unreachable_orders,
             prune_unused_tracks=prune_unused_tracks,
             prune_unused_instruments=prune_unused_instruments,
@@ -1362,8 +1373,13 @@ class Song(ABC):
 
     def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
         """Return optional column header labels for :meth:`_render_ascii_orders`."""
-        del sub, channels
-        return None
+        names = sub.channel_names
+        if names and any(n.strip() for n in names):
+            return [
+                names[ch].strip() if 0 <= ch < len(names) and names[ch].strip() else f"Ch {ch}"
+                for ch in channels
+            ]
+        return [f"Ch {ch}" for ch in channels] if channels else None
 
     def _is_percussion_channel(self, subsong_idx: int, channel: int) -> bool:
         """Return ``True`` if ``channel`` is a noise, rhythm, DPCM, or digidrum channel."""

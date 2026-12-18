@@ -74,6 +74,9 @@ from pulseroll import (
     FTMSequence,
     FTMSong,
     FTMSubsong,
+    FUR_CHIP_NES,
+    FUR_CHIP_SN76489,
+    FUR_CHIP_YM2612,
     FormatError,
     FurnaceChip,
     FurnaceInstrument,
@@ -482,18 +485,33 @@ def main() -> None:
     ftm_s = FTMSong(n_rows=8)
     ftm_s.instruments.append(FTMInstrument(index=0, name="Lead"))
     ftm_s.set_note(0, 0, 0, "C-4", instrument=0)
-    opt_ftm, opt_rep = optimize_song(ftm_s)
+    opt_ftm, opt_rep = optimize_song(ftm_s, deduplicate_instruments=True)
     assert isinstance(opt_rep, CompactReport)
     assert isinstance(opt_ftm, FTMSong)
-    rep_in_place: CompactReport = opt_ftm.compact()
+    assert opt_rep.instruments_deduplicated == 0
+    rep_in_place: CompactReport = opt_ftm.compact(deduplicate_instruments=True)
     assert rep_in_place.bytes_after >= 0
-    _ = compact_song(opt_ftm)
+    _ = compact_song(opt_ftm, deduplicate_instruments=True)
     stems_map: dict[str, FTMSong] = split_stems(ftm_s, groups={"lead": [0], "bass": [2]})
     assert set(stems_map) == {"lead", "bass"}
     stems_meth: dict[str, FTMSong] = ftm_s.split_stems(by="chip")
     assert len(stems_meth) >= 1
-    joined: FTMSong = concatenate_songs([ftm_s, ftm_s])
+    joined: FTMSong = concatenate_songs([ftm_s, ftm_s], deduplicate_instruments=True)
     assert joined.n_orders >= ftm_s.n_orders * 2
+
+    # v1.7.1 UX QoL smoke
+    _c_nes: int = FUR_CHIP_NES
+    _c_ym: int = FUR_CHIP_YM2612
+    _c_psg: int = FUR_CHIP_SN76489
+    assert _c_nes == 0x06 and _c_ym == 0x83 and _c_psg == 0x03
+    tr_smoke = Track(16)
+    tr_smoke.set_note(0, "C-4", instrument=0, volume=15, effect="F04")
+    tr_smoke.set_note(1, "E-4", instrument=0, effects=["0481", Effect("0B", 0)])
+    assert tr_smoke.peek_cell(0).note == "C-4" and tr_smoke.peek_cell(1).get_effect(1) == Effect("0B", 0)
+    ec: int = lint_rep.error_count
+    wc: int = lint_rep.warning_count
+    ic: int = lint_rep.info_count
+    assert ec == 0 and wc >= 0 and ic >= 0
 
 
 if __name__ == "__main__":
