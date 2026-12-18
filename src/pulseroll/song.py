@@ -2114,7 +2114,16 @@ class Song(ABC):
                 )
 
         n_sel = len(ch_indices)
-        ch_headers = self._ascii_channel_headers(sub, ch_indices) if include_headers else None
+        raw_ch_headers = self._ascii_channel_headers(sub, ch_indices) if include_headers else None
+        ch_headers: list[str] | None = None
+        if raw_ch_headers is not None:
+            ch_headers = []
+            for i, hdr in enumerate(raw_ch_headers):
+                # Strip/collapse control characters (\n, \r, \t, C0/DEL) so untrusted names never split header lines.
+                cleaned = " ".join(
+                    "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in hdr).split()
+                )
+                ch_headers.append(cleaned if cleaned else f"Ch {ch_indices[i]}")
         tracks_banks = sub.tracks
         for o in order_indices:
             row_tids = [self._channel_order_track(sub, o, ch) for ch in ch_indices]

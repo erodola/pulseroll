@@ -307,6 +307,33 @@ def _vt2_sample_is_blank(smp: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_arkos_track_heights(sub: Any, *, trim_past_height: bool = False) -> None:
+    """Resync ``sub.n_rows`` and every referenced ``Track.n_rows`` to match ``.aks`` XML reload."""
+    n_ord = len(sub.orders)
+    max_sub_h = 1
+    track_heights: dict[tuple[int, int], int] = {}
+    for pos_idx in range(n_ord):
+        h = sub.positions[pos_idx].height if pos_idx < len(sub.positions) else sub.n_rows
+        if h > max_sub_h:
+            max_sub_h = h
+        row = sub.orders[pos_idx]
+        for ch, tidx in enumerate(row):
+            prev = track_heights.get((ch, tidx), 0)
+            if h > prev:
+                track_heights[(ch, tidx)] = h
+    sub.n_rows = max_sub_h
+    for (ch, tidx), h in track_heights.items():
+        tr = sub.tracks[ch].get(tidx)
+        if tr is None:
+            continue
+        all_cells = list(tr.iter_nonempty())
+        cells = {r: c for r, c in all_cells if (not trim_past_height or r < h)}
+        max_cell_row = max(cells.keys(), default=-1)
+        target_rows = max(h, max_cell_row + 1)
+        if tr.n_rows != target_rows or len(cells) != len(all_cells):
+            sub.tracks[ch][tidx] = Track._from_cells(target_rows, cells, name=tr.name)
+
+
 def _prune_unreachable_orders(song: Song, *, max_steps: int) -> int:
     fmt = song.FORMAT_NAME
     # GoatTracker and LSDJ use per-channel independent order lists / song_chains rather than lockstep rows.
@@ -325,20 +352,15 @@ def _prune_unreachable_orders(song: Song, *, max_steps: int) -> int:
                 continue
             eff = song._effective_n_orders(sub)
             n_total = len(sub.orders)
+            pruned_here = False
             if eff >= 1 and n_total > eff:
                 for pos_idx in range(n_total - 1, eff - 1, -1):
                     song.delete_order(pos_idx, subsong=s_idx)
                     removed += 1
-                # Resync sub.n_rows and Track.n_rows to the max remaining position height
-                # so in-memory heights match reloaded .aks XML cleanly.
-                max_h = max((p.height for p in sub.positions[:eff]), default=sub.n_rows)
-                if max_h < sub.n_rows:
-                    sub.n_rows = max_h
-                    for ch in range(sub.n_channels):
-                        for tid, tr in list(sub.tracks[ch].items()):
-                            if tr.n_rows > max_h:
-                                trimmed = {r: c for r, c in tr.iter_nonempty() if r < max_h}
-                                sub.tracks[ch][tid] = Track._from_cells(max_h, trimmed, name=tr.name)
+                pruned_here = True
+            # Always resync sub.n_rows and per-track Track.n_rows to max referencing position height
+            # so in-memory heights match reloaded .aks XML cleanly (even when sub.n_rows stays unchanged!).
+            _normalize_arkos_track_heights(sub, trim_past_height=pruned_here)
         return removed
 
     groups = _group_subsongs_by_orders(song, list(range(len(song.subsongs))))

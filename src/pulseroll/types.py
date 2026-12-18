@@ -309,6 +309,11 @@ class Track:
         ``instrument`` and ``volume`` integers, and either a single ``effect``
         or a sequence of ``effects`` (:class:`~pulseroll.effects.Effect` objects
         or compact strings like ``"F04"`` or ``"0481"``).
+
+        Note: Unlike :meth:`Song.set_note` (which uses ``UNSET`` to preserve
+        omitted fields on an existing cell), omitted ``instrument``, ``volume``,
+        and ``effect``/``effects`` here default to ``None`` and replace the cell
+        at ``row``.
         """
         if effect is not None and effects is not None:
             raise ValueError("Specify either effect or effects, not both.")

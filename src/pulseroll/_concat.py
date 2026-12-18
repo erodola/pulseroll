@@ -378,6 +378,116 @@ def _merge_assets(
     return _MergeContext(inst_remap=remap)
 
 
+def _furnace_upgrade_legacy_09_to_grooves(song: Any, sub: Subsong, end_order: int | None = None) -> None:
+    """Convert legacy ``09xx`` speed1 effects in ``sub`` into groove-table lookups before enabling ``song.grooves``."""
+    limit = sub.n_orders if end_order is None else min(end_order, sub.n_orders)
+    if limit <= 0:
+        return
+
+    # Fast check: does any order < limit actually contain a legacy 09xx (param >= 1)?
+    has_legacy_09 = False
+    for o in range(limit):
+        for ch in range(sub.n_channels):
+            tr = sub.tracks[ch].get(sub.orders.get(o, ch))
+            if tr is None:
+                continue
+            for _r, cell in tr.iter_nonempty():
+                if any(fx.code.upper() == "09" and fx.param is not None and fx.param >= 1 for fx in _nonnull_effects(cell.effects)):
+                    has_legacy_09 = True
+                    break
+            if has_legacy_09:
+                break
+        if has_legacy_09:
+            break
+    if not has_legacy_09:
+        return
+
+    init_speeds = list(sub.speeds) if sub.speeds else [6]
+    two_slot = len(init_speeds) == 2
+    used_tids_ch = [_collect_used_order_tids(sub, ch) for ch in range(sub.n_channels)]
+    track_orders: dict[tuple[int, int], set[int]] = {}
+    for o in range(sub.n_orders):
+        for ch in range(sub.n_channels):
+            tid = sub.orders.get(o, ch)
+            track_orders.setdefault((ch, tid), set()).add(o)
+
+    def _get_or_add_groove(pat: list[int]) -> int | None:
+        existing = next((i for i, g in enumerate(song.grooves) if g == pat), None)
+        if existing is not None:
+            return existing
+        if len(song.grooves) >= 256:
+            return None
+        idx = len(song.grooves)
+        song.grooves.append(list(pat))
+        return idx
+
+    cur_s2 = init_speeds[1] if two_slot else init_speeds[0]
+    for o in range(limit):
+        row_tracks = [sub.tracks[ch].get(sub.orders.get(o, ch)) for ch in range(sub.n_channels)]
+        max_r = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
+        per_ch_edits: list[dict[int, Cell]] = [{} for _ in range(sub.n_channels)]
+        for r in range(max_r):
+            row_09_ch: list[int] = []
+            row_0f_val: int | None = None
+            for ch in range(sub.n_channels):
+                tr = row_tracks[ch]
+                if tr is None:
+                    continue
+                c = tr._peek_fast(r)
+                if c is None or not c.effects:
+                    continue
+                for fx in _nonnull_effects(c.effects):
+                    code = fx.code.upper()
+                    if code == "0F" and fx.param is not None and fx.param >= 1:
+                        row_0f_val = fx.param
+                    elif code == "09" and fx.param is not None and fx.param >= 1:
+                        row_09_ch.append(ch)
+            if row_0f_val is not None and two_slot:
+                cur_s2 = row_0f_val
+            if not row_09_ch:
+                continue
+            for ch in set(row_09_ch):
+                tr = row_tracks[ch]
+                assert tr is not None
+                c = tr._peek_fast(r)
+                assert c is not None
+                new_fxs: list[Effect | None] = []
+                changed = False
+                for fx_opt in _norm_cell_effects(c.effects):
+                    if fx_opt is not None and fx_opt.code.upper() == "09" and fx_opt.param is not None and fx_opt.param >= 1:
+                        target_pat = [fx_opt.param, cur_s2] if two_slot else [fx_opt.param]
+                        g_idx = _get_or_add_groove(target_pat)
+                        if g_idx is not None:
+                            new_fxs.append(Effect("09", g_idx))
+                            changed = True
+                            continue
+                    new_fxs.append(fx_opt)
+                if changed:
+                    upd = c.copy()
+                    upd.effects = tuple(new_fxs)
+                    per_ch_edits[ch][r] = upd
+        for ch, edits in enumerate(per_ch_edits):
+            if not edits:
+                continue
+            tid = sub.orders.get(o, ch)
+            tr = sub.tracks[ch].get(tid)
+            if tr is None:
+                continue
+            refs = track_orders.get((ch, tid), {o})
+            if len(refs) > 1:
+                free_tid = _alloc_free_tid(sub.tracks[ch], sub.orders._max_track_idx, used_tids_ch[ch])
+                if free_tid is not None:
+                    cloned = tr.copy()
+                    sub.tracks[ch][free_tid] = cloned
+                    used_tids_ch[ch].add(free_tid)
+                    sub.orders.set(o, ch, free_tid)
+                    refs.discard(o)
+                    track_orders[(ch, free_tid)] = {o}
+                    tr = cloned
+            for r, upd_cell in edits.items():
+                tr.set_cell(r, upd_cell)
+
+
 def _merge_furnace_assets(
     dst: Song,
     src: Song,
@@ -390,48 +500,98 @@ def _merge_furnace_assets(
     assert isinstance(dst, FurnaceSong) and isinstance(src, FurnaceSong)
     max_ins = FurnaceSong.MAX_INSTRUMENTS or 256
 
-    w_offset = len(dst.wavetables)
-    s_offset = len(dst.samples)
-    g_offset = len(dst.grooves)
+    # If dst has no grooves yet but src does, upgrade any legacy 09xx in dst before adding grooves!
+    if not dst.grooves and src.grooves:
+        _furnace_upgrade_legacy_09_to_grooves(dst, dst.subsongs[0])
+
+    wave_remap: dict[int, int] = {}
     if src.wavetables:
-        if w_offset + len(src.wavetables) > 256:
-            raise ValueError("Furnace wavetable limit (256) exceeded during concatenation.")
-        dst.wavetables.extend(_copy.deepcopy(w) for w in src.wavetables)
+        for old_w, w in enumerate(src.wavetables):
+            if deduplicate:
+                match_w = next((i for i, dw in enumerate(dst.wavetables) if dw == w), None)
+                if match_w is not None:
+                    wave_remap[old_w] = match_w
+                    continue
+            if len(dst.wavetables) >= 256:
+                raise ValueError("Furnace wavetable limit (256) exceeded during concatenation.")
+            wave_remap[old_w] = len(dst.wavetables)
+            dst.wavetables.append(_copy.deepcopy(w))
+
+    sample_remap: dict[int, int] = {}
     if src.samples:
-        if s_offset + len(src.samples) > 256:
-            raise ValueError("Furnace sample limit (256) exceeded during concatenation.")
-        dst.samples.extend(_copy.deepcopy(s) for s in src.samples)
+        for old_s, s in enumerate(src.samples):
+            if deduplicate:
+                match_s = next((i for i, ds in enumerate(dst.samples) if ds == s), None)
+                if match_s is not None:
+                    sample_remap[old_s] = match_s
+                    continue
+            if len(dst.samples) >= 256:
+                raise ValueError("Furnace sample limit (256) exceeded during concatenation.")
+            sample_remap[old_s] = len(dst.samples)
+            dst.samples.append(_copy.deepcopy(s))
+
+    groove_remap: dict[int, int] = {}
     if src.grooves:
-        if g_offset + len(src.grooves) > 256:
-            raise ValueError("Furnace groove limit (256) exceeded during concatenation.")
-        dst.grooves.extend(list(g) for g in src.grooves)
+        for old_g, g in enumerate(src.grooves):
+            if deduplicate:
+                match_g = next((i for i, dg in enumerate(dst.grooves) if dg == g), None)
+                if match_g is not None:
+                    groove_remap[old_g] = match_g
+                    continue
+            if len(dst.grooves) >= 256:
+                raise ValueError("Furnace groove limit (256) exceeded during concatenation.")
+            groove_remap[old_g] = len(dst.grooves)
+            dst.grooves.append(list(g))
+
+    # If dst is in groove mode (dst.grooves non-empty) while src was in legacy mode (src.grooves empty),
+    # map any legacy 09<val> speed1 commands in src to groove entries in dst.grooves!
+    legacy_09_remap: dict[int, int] = {}
+    if dst.grooves and not src.grooves:
+        src_sub0 = src.subsongs[src.current_subsong]
+        src_spds = list(src_sub0.speeds) if src_sub0.speeds else [6]
+        src_two = len(src_spds) == 2
+        for ch in range(src_sub0.n_channels):
+            for tr in src_sub0.tracks[ch].values():
+                for _r, cell in tr.iter_nonempty():
+                    for fx in _nonnull_effects(cell.effects):
+                        if fx.code.upper() == "09" and fx.param is not None and fx.param >= 1:
+                            if fx.param not in legacy_09_remap:
+                                pat = [fx.param, src_spds[1]] if src_two else [fx.param]
+                                existing_g = next((i for i, dg in enumerate(dst.grooves) if dg == pat), None)
+                                if existing_g is None and len(dst.grooves) < 256:
+                                    existing_g = len(dst.grooves)
+                                    dst.grooves.append(pat)
+                                if existing_g is not None:
+                                    legacy_09_remap[fx.param] = existing_g
 
     remap: dict[int, int] = {}
     for old_idx in used_src:
         if old_idx < 0 or old_idx >= len(src.instruments):
             continue
         ic = _copy.deepcopy(src.instruments[old_idx])
-        if w_offset and src.wavetables:
+        if wave_remap:
             if ic.wave_synth is not None:
-                ic.wave_synth.wave1 += w_offset
-                ic.wave_synth.wave2 += w_offset
-            if ic.n163 is not None and ic.n163.wave >= 0:
-                ic.n163.wave += w_offset
+                if ic.wave_synth.wave1 in wave_remap:
+                    ic.wave_synth.wave1 = wave_remap[ic.wave_synth.wave1]
+                if ic.wave_synth.wave2 in wave_remap:
+                    ic.wave_synth.wave2 = wave_remap[ic.wave_synth.wave2]
+            if ic.n163 is not None and ic.n163.wave in wave_remap:
+                ic.n163.wave = wave_remap[ic.n163.wave]
             for m in ic.macros:
                 if m.code == 3:  # Furnace macro code 3 == Wave!
-                    m.data = [v + w_offset if v >= 0 else v for v in m.data]
-        if s_offset and src.samples:
+                    m.data = [wave_remap.get(v, v) if v >= 0 else v for v in m.data]
+        if sample_remap:
             if ic.sample_map is not None:
-                if 0 <= ic.sample_map.init_sample < len(src.samples):
-                    ic.sample_map.init_sample += s_offset
+                if ic.sample_map.init_sample in sample_remap:
+                    ic.sample_map.init_sample = sample_remap[ic.sample_map.init_sample]
                 if ic.sample_map.sample_map:
                     ic.sample_map.sample_map = [
-                        (n, smp + s_offset if 0 <= smp < len(src.samples) else smp)
+                        (n, sample_remap.get(smp, smp))
                         for n, smp in ic.sample_map.sample_map
                     ]
             for m in ic.macros:
                 if m.code == 10:  # sample macro
-                    m.data = [v + s_offset if 0 <= v < len(src.samples) else v for v in m.data]
+                    m.data = [sample_remap.get(v, v) for v in m.data]
 
         if deduplicate:
             match = _find_identical_instrument(dst.instruments, ic)
@@ -445,22 +605,21 @@ def _merge_furnace_assets(
         dst.instruments.append(ic)
         remap[old_idx] = new_idx
 
-    has_src_waves = bool(src.wavetables) and w_offset > 0
-    has_src_grooves = bool(src.grooves) and g_offset > 0
+    waves_changed = any(k != v for k, v in wave_remap.items())
+    grooves_changed = any(k != v for k, v in groove_remap.items()) or bool(legacy_09_remap)
 
     def _rewrite_fur_fx(fx: Effect) -> Effect:
         code = fx.code.upper()
-        if has_src_waves and code == "10" and fx.param is not None:
-            new_p = fx.param + w_offset
-            if new_p <= 0xFF:
-                return Effect(fx.code, new_p)
-        if has_src_grooves and code == "09" and fx.param is not None and fx.param < len(src.grooves):
-            new_g = fx.param + g_offset
-            if new_g <= 0xFF:
-                return Effect(fx.code, new_g)
+        if waves_changed and code == "10" and fx.param is not None and fx.param in wave_remap:
+            return Effect(fx.code, wave_remap[fx.param])
+        if code == "09" and fx.param is not None:
+            if groove_remap and fx.param in groove_remap:
+                return Effect(fx.code, groove_remap[fx.param])
+            if legacy_09_remap and fx.param in legacy_09_remap:
+                return Effect(fx.code, legacy_09_remap[fx.param])
         return fx
 
-    rewriter = _rewrite_fur_fx if (has_src_waves or has_src_grooves) else None
+    rewriter = _rewrite_fur_fx if (waves_changed or grooves_changed) else None
     return _MergeContext(inst_remap=remap, effect_rewriter=rewriter)
 
 
@@ -508,7 +667,8 @@ def _merge_ftm_assets(
                     src_s_obj = src_seqs.get(skey)
                     reused_s: int | None = None
                     if deduplicate and src_s_obj is not None:
-                        for ds in dst.sequences:
+                        # Prefer an identical sequence at the same slot index sidx first!
+                        for ds in sorted(dst.sequences, key=lambda seq: (0 if seq.index == sidx else 1, seq.index)):
                             if (
                                 ds.chip == src_s_obj.chip
                                 and ds.seq_type == src_s_obj.seq_type
@@ -540,14 +700,24 @@ def _merge_ftm_assets(
             for note_k, (s1, pl, dlt) in ic.dpcm_keymap.items():
                 if s1 > 0 and s1 in src_dpcm_by_1:
                     if s1 not in dpcm_remap_1:
-                        free_d = next((i for i in range(64) if i not in dst_used_dpcm), None)
-                        if free_d is None:
-                            raise ValueError("FamiTracker DPCM sample limit (64) exceeded during concatenation.")
-                        dst_used_dpcm.add(free_d)
-                        ds_smp = _copy.deepcopy(src_dpcm_by_1[s1])
-                        ds_smp.index = free_d
-                        dst.samples.append(ds_smp)
-                        dpcm_remap_1[s1] = free_d + 1
+                        src_smp = src_dpcm_by_1[s1]
+                        reused_d1: int | None = None
+                        if deduplicate:
+                            for ds_ex in sorted(dst.samples, key=lambda s: (0 if s.index == src_smp.index else 1, s.index)):
+                                if ds_ex.name == src_smp.name and ds_ex.encoded_dpcm_bytes() == src_smp.encoded_dpcm_bytes():
+                                    reused_d1 = ds_ex.index + 1
+                                    break
+                        if reused_d1 is not None:
+                            dpcm_remap_1[s1] = reused_d1
+                        else:
+                            free_d = next((i for i in range(64) if i not in dst_used_dpcm), None)
+                            if free_d is None:
+                                raise ValueError("FamiTracker DPCM sample limit (64) exceeded during concatenation.")
+                            dst_used_dpcm.add(free_d)
+                            ds_smp = _copy.deepcopy(src_smp)
+                            ds_smp.index = free_d
+                            dst.samples.append(ds_smp)
+                            dpcm_remap_1[s1] = free_d + 1
                     new_km[note_k] = (dpcm_remap_1[s1], pl, dlt)
             ic.dpcm_keymap = new_km
 
@@ -565,6 +735,10 @@ def _merge_ftm_assets(
         dst.instruments.append(ic)
         remap[old_slot] = free_slot
     dst.instruments.sort(key=lambda i: i.index)
+    # Keep dst.sequences in canonical chip block order matching serialize_ftm (2a03 -> vrc6 -> n163 -> s5b).
+    _chip_order = {"2a03": 0, "vrc6": 1, "n163": 2, "s5b": 3}
+    dst.sequences.sort(key=lambda s: _chip_order.get(s.chip, 99))
+    dst.samples.sort(key=lambda s: s.index)
     return _MergeContext(inst_remap=remap)
 
 
@@ -578,23 +752,31 @@ def _merge_dmf_assets(
     from .formats.dmf.song import DMFSong
 
     assert isinstance(dst, DMFSong) and isinstance(src, DMFSong)
-    w_offset = len(dst.wavetables)
+    wave_remap: dict[int, int] = {}
     if src.wavetables:
-        if w_offset + len(src.wavetables) > 256:
-            raise ValueError("DefleMask wavetable limit (256) exceeded during concatenation.")
-        dst.wavetables.extend(_copy.deepcopy(w) for w in src.wavetables)
+        for old_w, w in enumerate(src.wavetables):
+            if deduplicate:
+                match_w = next((i for i, dw in enumerate(dst.wavetables) if dw == w), None)
+                if match_w is not None:
+                    wave_remap[old_w] = match_w
+                    continue
+            if len(dst.wavetables) >= 256:
+                raise ValueError("DefleMask wavetable limit (256) exceeded during concatenation.")
+            wave_remap[old_w] = len(dst.wavetables)
+            dst.wavetables.append(_copy.deepcopy(w))
     if src.samples:
-        if len(dst.samples) + len(src.samples) > 256:
-            raise ValueError("DefleMask sample limit (256) exceeded during concatenation.")
-        dst.samples.extend(_copy.deepcopy(s) for s in src.samples)
+        if not (deduplicate and len(src.samples) <= len(dst.samples) and dst.samples[: len(src.samples)] == src.samples):
+            if len(dst.samples) + len(src.samples) > 256:
+                raise ValueError("DefleMask sample limit (256) exceeded during concatenation.")
+            dst.samples.extend(_copy.deepcopy(s) for s in src.samples)
 
     remap: dict[int, int] = {}
     for old_idx in used_src:
         if old_idx < 0 or old_idx >= len(src.instruments):
             continue
         ic = _copy.deepcopy(src.instruments[old_idx])
-        if w_offset and src.wavetables and ic.wave_macro is not None:
-            ic.wave_macro.values = [v + w_offset if v >= 0 else v for v in ic.wave_macro.values]
+        if wave_remap and ic.wave_macro is not None:
+            ic.wave_macro.values = [wave_remap.get(v, v) if v >= 0 else v for v in ic.wave_macro.values]
         if deduplicate:
             match = _find_identical_instrument(dst.instruments, ic)
             if match is not None:
@@ -606,16 +788,14 @@ def _merge_dmf_assets(
         dst.instruments.append(ic)
         remap[old_idx] = new_idx
 
-    has_src_waves = bool(src.wavetables) and w_offset > 0
+    waves_changed = any(k != v for k, v in wave_remap.items())
 
     def _rewrite_dmf_fx(fx: Effect) -> Effect:
-        if has_src_waves and fx.code.upper() == "10" and fx.param is not None:
-            new_p = fx.param + w_offset
-            if new_p <= 0xFF:
-                return Effect(fx.code, new_p)
+        if waves_changed and fx.code.upper() == "10" and fx.param is not None and fx.param in wave_remap:
+            return Effect(fx.code, wave_remap[fx.param])
         return fx
 
-    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_dmf_fx if has_src_waves else None)
+    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_dmf_fx if waves_changed else None)
 
 
 def _merge_btm_assets(
@@ -712,7 +892,7 @@ def _merge_a2m_assets(
     *,
     deduplicate: bool,
 ) -> _MergeContext:
-    from .formats.a2m.instruments import A2M_MAX_INSTRUMENTS, A2M_MAX_MACRO_TABLES, A2MInstrument
+    from .formats.a2m.instruments import A2M_MAX_INSTRUMENTS, A2M_MAX_MACRO_TABLES
     from .formats.a2m.song import A2MSong
 
     assert isinstance(dst, A2MSong) and isinstance(src, A2MSong)
@@ -745,12 +925,27 @@ def _merge_a2m_assets(
         vib_remap[old_k] = free_k
 
     # Identify reusable blank unreferenced slots in dst (keeping 0..n_channels-1 pinned for voice_table!).
+    # Check OPL/macro data emptiness (not name) because AT2 pre-fills blank slot names like ' st-021: '.
+    def _a2m_slot_has_no_patch(ins: Any) -> bool:
+        return bool(
+            ins.fm_data.is_zero()
+            and ins.panning == 0
+            and ins.fine_tune == 0
+            and ins.perc_voice == 0
+            and (ins.fmreg_table is None or ins.fmreg_table.is_empty())
+            and not any(ins.disabled_fmreg_cols)
+            and ins.second_voice is None
+        )
+
     used_dst = set(dst.get_used_instruments(scope="order", order="sorted"))
-    blank_ins = A2MInstrument()
     free_slots = [
         i
         for i in range(dst.n_channels, len(dst.instruments))
-        if i not in used_dst and dst.instruments[i] == blank_ins
+        if i not in used_dst and dst.instruments[i].is_empty()
+    ] + [
+        i
+        for i in range(dst.n_channels, len(dst.instruments))
+        if i not in used_dst and not dst.instruments[i].is_empty() and _a2m_slot_has_no_patch(dst.instruments[i])
     ]
 
     remap: dict[int, int] = {}
@@ -784,9 +979,8 @@ def _merge_a2m_assets(
 
 
 def _vt2_ornament_is_blank(orn: Any) -> bool:
-    return not getattr(orn, "offsets", ()) or (
-        list(orn.offsets) == [0] and getattr(orn, "loop", 0) == 0
-    )
+    vals = getattr(orn, "values", ())
+    return not vals or (list(vals) == [0] and getattr(orn, "loop", 0) == 0)
 
 
 def _merge_vt2_assets(
@@ -1037,18 +1231,7 @@ def _merge_lsdj_assets(
                 elif cmd == "G" and 0 <= val < LSDJ_GROOVE_COUNT:
                     src_grooves_used.add(val)
 
-    # Merge tables (32-slot limit)
-    free_tables = [i for i in range(LSDJ_TABLE_COUNT) if not dproj.tables[i].allocated]
-    table_remap: dict[int, int] = {}
-    for old_t in sorted(src_tables_used):
-        if not free_tables:
-            raise ValueError(f"LSDJ table limit ({LSDJ_TABLE_COUNT}) exceeded during concatenation.")
-        new_t = free_tables.pop(0)
-        dproj.tables[new_t] = _copy.deepcopy(sproj.tables[old_t])
-        dproj.tables[new_t].allocated = True
-        table_remap[old_t] = new_t
-
-    # Merge grooves (32-slot limit; groove 0 is default)
+    # Merge grooves FIRST (32-slot limit; groove 0 is default) so table dedup can compare remapped Gxx!
     dst_grooves_used: set[int] = {0}
     for pid in dproj.phrases:
         for _r, cell in dproj.phrases[pid].iter_nonempty():
@@ -1059,6 +1242,9 @@ def _merge_lsdj_assets(
     groove_remap: dict[int, int] = {}
     for old_g in sorted(src_grooves_used):
         sg = sproj.grooves[old_g]
+        if old_g in dst_grooves_used and dproj.grooves[old_g] == sg:
+            groove_remap[old_g] = old_g
+            continue
         existing_g = next((i for i in dst_grooves_used if dproj.grooves[i] == sg), None)
         if existing_g is not None:
             groove_remap[old_g] = existing_g
@@ -1070,8 +1256,63 @@ def _merge_lsdj_assets(
         dst_grooves_used.add(new_g)
         groove_remap[old_g] = new_g
 
-    # Remap Axx / Gxx inside newly merged tables
-    for new_t in table_remap.values():
+    # Merge tables (32-slot limit), deduplicating identical allocated tables when deduplicate=True!
+    free_tables = [i for i in range(LSDJ_TABLE_COUNT) if not dproj.tables[i].allocated]
+    table_remap: dict[int, int] = {}
+    newly_allocated_tables: set[int] = set()
+
+    def _lsdj_table_steps_match(dt: Any, st: Any, t_identity: bool) -> bool:
+        for ds_st, ss_st in zip(dt.steps, st.steps):
+            if ds_st.envelope != ss_st.envelope or ds_st.transpose != ss_st.transpose:
+                return False
+            for d_c, d_v, s_c, s_v in (
+                (ds_st.cmd1, ds_st.val1, ss_st.cmd1, ss_st.val1),
+                (ds_st.cmd2, ds_st.val2, ss_st.cmd2, ss_st.val2),
+            ):
+                if d_c != s_c:
+                    return False
+                if s_c == "G" and s_v in groove_remap:
+                    if d_v != groove_remap[s_v]:
+                        return False
+                elif s_c == "A":
+                    if not t_identity or d_v != s_v:
+                        return False
+                elif d_v != s_v:
+                    return False
+        return True
+
+    if deduplicate and src_tables_used and all(
+        dproj.tables[t].allocated and _lsdj_table_steps_match(dproj.tables[t], sproj.tables[t], True)
+        for t in src_tables_used
+    ):
+        for old_t in src_tables_used:
+            table_remap[old_t] = old_t
+    else:
+        for old_t in sorted(src_tables_used):
+            if deduplicate:
+                cand_order = [old_t] + [i for i in range(LSDJ_TABLE_COUNT) if i != old_t]
+                matched_t = next(
+                    (
+                        ci
+                        for ci in cand_order
+                        if dproj.tables[ci].allocated
+                        and _lsdj_table_steps_match(dproj.tables[ci], sproj.tables[old_t], False)
+                    ),
+                    None,
+                )
+                if matched_t is not None:
+                    table_remap[old_t] = matched_t
+                    continue
+            if not free_tables:
+                raise ValueError(f"LSDJ table limit ({LSDJ_TABLE_COUNT}) exceeded during concatenation.")
+            new_t = free_tables.pop(0)
+            dproj.tables[new_t] = _copy.deepcopy(sproj.tables[old_t])
+            dproj.tables[new_t].allocated = True
+            table_remap[old_t] = new_t
+            newly_allocated_tables.add(new_t)
+
+    # Remap Axx / Gxx ONLY inside newly allocated tables!
+    for new_t in newly_allocated_tables:
         for step in dproj.tables[new_t].steps:
             if step.cmd1 == "A" and step.val1 in table_remap:
                 step.val1 = table_remap[step.val1]
@@ -1089,6 +1330,17 @@ def _merge_lsdj_assets(
     free_synths = [i for i in range(LSDJ_SYNTH_COUNT) if i not in dst_used_synths]
     synth_remap: dict[int, int] = {}
 
+    def _lsdj_synth_bank_matches(dst_syn: int, src_syn: int) -> bool:
+        if dproj.synths[dst_syn] != sproj.synths[src_syn]:
+            return False
+        for w_off in range(16):
+            dw_i = dst_syn * 16 + w_off
+            sw_i = src_syn * 16 + w_off
+            if dw_i < LSDJ_WAVE_COUNT and sw_i < LSDJ_WAVE_COUNT:
+                if dproj.wavetables[dw_i].to_raw_bytes() != sproj.wavetables[sw_i].to_raw_bytes():
+                    return False
+        return True
+
     # Merge instruments (64-slot limit)
     used_dst = set(dst.get_used_instruments(scope="order", order="sorted", subsong=0))
     free_insts = [
@@ -1104,7 +1356,37 @@ def _merge_lsdj_assets(
         ic.allocated = True
         if ic.table is not None and ic.table in table_remap:
             ic.table = table_remap[ic.table]
-        if deduplicate and ic.instrument_type != "wave":
+        if ic.instrument_type == "wave":
+            old_syn = ic.synth
+            if old_syn not in synth_remap:
+                matched_syn: int | None = None
+                if deduplicate:
+                    cand_syns = ([old_syn] if old_syn in dst_used_synths else []) + [
+                        s for s in sorted(dst_used_synths) if s != old_syn
+                    ]
+                    matched_syn = next((cs for cs in cand_syns if _lsdj_synth_bank_matches(cs, old_syn)), None)
+                if matched_syn is not None:
+                    synth_remap[old_syn] = matched_syn
+                else:
+                    if not free_synths:
+                        raise ValueError(
+                            f"LSDJ synth/wave bank limit ({LSDJ_SYNTH_COUNT}) exceeded during concatenation."
+                        )
+                    new_syn = free_synths.pop(0)
+                    dproj.synths[new_syn] = _copy.deepcopy(sproj.synths[old_syn])
+                    for w_off in range(16):
+                        src_w_idx = old_syn * 16 + w_off
+                        dst_w_idx = new_syn * 16 + w_off
+                        if src_w_idx < LSDJ_WAVE_COUNT and dst_w_idx < LSDJ_WAVE_COUNT:
+                            dproj.wavetables[dst_w_idx] = _copy.deepcopy(sproj.wavetables[src_w_idx])
+                    dst_used_synths.add(new_syn)
+                    synth_remap[old_syn] = new_syn
+            new_syn = synth_remap[old_syn]
+            wave_local = ic.wave - old_syn * 16
+            ic.synth = new_syn
+            if 0 <= wave_local < 16:
+                ic.wave = new_syn * 16 + wave_local
+        if deduplicate:
             match_i = next(
                 (
                     i
@@ -1118,24 +1400,6 @@ def _merge_lsdj_assets(
                 continue
         if not free_insts:
             raise ValueError(f"LSDJ instrument limit ({LSDJ_INSTRUMENT_COUNT}) exceeded during concatenation.")
-        if ic.instrument_type == "wave":
-            old_syn = ic.synth
-            if old_syn not in synth_remap:
-                if not free_synths:
-                    raise ValueError(f"LSDJ synth/wave bank limit ({LSDJ_SYNTH_COUNT}) exceeded during concatenation.")
-                new_syn = free_synths.pop(0)
-                dproj.synths[new_syn] = _copy.deepcopy(sproj.synths[old_syn])
-                for w_off in range(16):
-                    src_w_idx = old_syn * 16 + w_off
-                    dst_w_idx = new_syn * 16 + w_off
-                    if src_w_idx < LSDJ_WAVE_COUNT and dst_w_idx < LSDJ_WAVE_COUNT:
-                        dproj.wavetables[dst_w_idx] = _copy.deepcopy(sproj.wavetables[src_w_idx])
-                synth_remap[old_syn] = new_syn
-            new_syn = synth_remap[old_syn]
-            wave_local = ic.wave - old_syn * 16
-            ic.synth = new_syn
-            if 0 <= wave_local < 16:
-                ic.wave = new_syn * 16 + wave_local
         new_i = free_insts.pop(0)
         dproj.instruments[new_i] = ic
         if old_i < len(sproj._raw_instrument_names) and new_i < len(dproj._raw_instrument_names):
@@ -1238,14 +1502,35 @@ def _merge_goattracker_assets(
     assert isinstance(dst, GoatTrackerSong) and isinstance(src, GoatTrackerSong)
 
     # 1. Merge ALL 4 full tables (wave, pulse, filter, speed) preserving internal 1-based jump pointers!
+    #    When deduplicate=True, reuse an existing matching slice in dst_tbl before appending.
     offsets: dict[str, int] = {}
     for attr in ("wave_table", "pulse_table", "filter_table", "speed_table"):
         dst_tbl = getattr(dst, attr)
         src_tbl = getattr(src, attr)
+        if not src_tbl:
+            offsets[attr] = 0
+            continue
+        reused_off: int | None = None
+        if deduplicate and len(src_tbl) <= len(dst_tbl):
+            for start in range(len(dst_tbl) - len(src_tbl) + 1):
+                matched_slice = True
+                for j, entry in enumerate(src_tbl):
+                    de = dst_tbl[start + j]
+                    if entry.is_jump and entry.right > 0:
+                        if not (de.left == entry.left and de.right == entry.right + start):
+                            matched_slice = False
+                            break
+                    elif de != entry:
+                        matched_slice = False
+                        break
+                if matched_slice:
+                    reused_off = start
+                    break
+        if reused_off is not None:
+            offsets[attr] = reused_off
+            continue
         off = len(dst_tbl)
         offsets[attr] = off
-        if not src_tbl:
-            continue
         if off + len(src_tbl) > 255:
             raise ValueError(
                 f"GoatTracker {attr} limit (255) exceeded during concatenation ({off} + {len(src_tbl)})."
@@ -1542,6 +1827,8 @@ def _neutralize_and_offset_section_jumps(
 
 def _row_already_has_family(song: Song, sub: Subsong, order_idx: int, row: int, fx: Effect) -> bool:
     """Return True if ANY channel on ``(order_idx, row)`` already sets an effect from ``fx``'s global family."""
+    fmt = song.FORMAT_NAME
+    fx_code = fx.code.upper()
     for ch in range(sub.n_channels):
         tid = song._channel_order_track(sub, order_idx, ch)
         if tid is None:
@@ -1553,6 +1840,20 @@ def _row_already_has_family(song: Song, sub: Subsong, order_idx: int, row: int, 
         if c is None or not c.effects:
             continue
         for existing in _nonnull_effects(c.effects):
+            ex_code = existing.code.upper()
+            # FTM Fxx splits into TWO distinct families at speed_split_point (speed < split_pt vs tempo >= split_pt).
+            if fmt == "ftm" and fx_code == "F" and ex_code == "F":
+                split_pt = int(getattr(song, "speed_split_point", 0x20))
+                if existing.param is not None and fx.param is not None:
+                    if (existing.param >= split_pt) == (fx.param >= split_pt):
+                        return True
+                continue
+            # BTM 0Fxx splits into TWO distinct families at 0x20 (speed < 0x20 vs BPM >= 0x20).
+            if fmt == "btm" and fx_code == "0F" and ex_code == "0F":
+                if existing.param is not None and fx.param is not None:
+                    if (existing.param >= 0x20) == (fx.param >= 0x20):
+                        return True
+                continue
             if song._is_global_effect(existing) and song._same_global_effect_family(existing, fx):
                 return True
     return False
@@ -1610,17 +1911,53 @@ def _inject_section_tempo_init(
         from .formats.furnace.song import FurnaceSong
 
         assert isinstance(out, FurnaceSong)
-        if len(cur_speeds) > 1:
-            # Preserve full multi-speed groove (e.g. [4, 4, 3, 3]) via groove table + 09xx!
-            existing_g = next((i for i, g in enumerate(out.grooves) if g == cur_speeds), None)
-            if existing_g is None:
-                if len(out.grooves) < 256:
+        is_uniform_speed = len(set(cur_speeds)) == 1
+        if not is_uniform_speed:
+            # Asymmetric multi-speed pattern (e.g. [4, 3] or [4, 4, 3, 3]).
+            if not out.grooves and len(cur_speeds) == 2 and len(out_sub.speeds) == 2:
+                # Stay in legacy 2-speed mode without flipping out.grooves to non-empty!
+                if 1 <= cur_speeds[0] <= 0xFF:
+                    effects_to_inject.append(Effect("09", cur_speeds[0]))
+                if 1 <= cur_speeds[1] <= 0xFF:
+                    effects_to_inject.append(Effect("0F", cur_speeds[1]))
+            elif not _row_already_has_family(out, out_sub, section_start, 0, Effect("09", 0)):
+                # Only mutate out.grooves AFTER confirming row 0 does not already set 09xx,
+                # and upgrade any prior legacy 09xx speed1 commands before enabling groove mode!
+                if not out.grooves:
+                    _furnace_upgrade_legacy_09_to_grooves(out, out_sub, end_order=section_start)
+                existing_g = next((i for i, g in enumerate(out.grooves) if g == cur_speeds), None)
+                if existing_g is None and len(out.grooves) < 256:
                     existing_g = len(out.grooves)
                     out.grooves.append(list(cur_speeds))
-            if existing_g is not None:
-                effects_to_inject.append(Effect("09", existing_g))
+                if existing_g is not None:
+                    effects_to_inject.append(Effect("09", existing_g))
         elif cur_spd1 != prev_spd1 or prev_spd1 != prev_spd2:
-            if 1 <= cur_spd1 <= 0xFF:
+            # Uniform speed (e.g. [6], [6, 6], [8, 8]): never create a groove needlessly!
+            if not out.grooves:
+                if len(out_sub.speeds) == 2:
+                    if 1 <= cur_spd1 <= 0xFF:
+                        effects_to_inject.append(Effect("09", cur_spd1))
+                        effects_to_inject.append(Effect("0F", cur_spd1))
+                elif len(out_sub.speeds) == 1:
+                    if 1 <= cur_spd1 <= 0xFF:
+                        effects_to_inject.append(Effect("0F", cur_spd1))
+                elif not _row_already_has_family(out, out_sub, section_start, 0, Effect("09", 0)):
+                    _furnace_upgrade_legacy_09_to_grooves(out, out_sub, end_order=section_start)
+                    existing_g = next((i for i, g in enumerate(out.grooves) if g == [cur_spd1]), None)
+                    if existing_g is None and len(out.grooves) < 256:
+                        existing_g = len(out.grooves)
+                        out.grooves.append([cur_spd1])
+                    if existing_g is not None:
+                        effects_to_inject.append(Effect("09", existing_g))
+            elif prev_spd1 != prev_spd2 or len(out_sub.speeds) >= 2:
+                if not _row_already_has_family(out, out_sub, section_start, 0, Effect("09", 0)):
+                    existing_g = next((i for i, g in enumerate(out.grooves) if g == [cur_spd1]), None)
+                    if existing_g is None and len(out.grooves) < 256:
+                        existing_g = len(out.grooves)
+                        out.grooves.append([cur_spd1])
+                    if existing_g is not None:
+                        effects_to_inject.append(Effect("09", existing_g))
+            elif 1 <= cur_spd1 <= 0xFF:
                 effects_to_inject.append(Effect("0F", cur_spd1))
 
         if isinstance(cur_sub, FurnaceSubsong):
@@ -2291,7 +2628,7 @@ def _copy_whole_pattern_side_tables(
         assert isinstance(dst, VT2Song) and isinstance(src, VT2Song)
         if old_p in src.pattern_env_noise:
             dst.pattern_env_noise[new_p] = dict(src.pattern_env_noise[old_p])
-        for (p, r, ch), (env, orn) in src.cell_env_orn.items():
+        for (p, r, ch), (env, orn) in list(src.cell_env_orn.items()):
             if p == old_p:
                 new_orn = ornament_remap.get(orn, orn) if orn is not None else None
                 dst.cell_env_orn[(new_p, r, ch)] = (env, new_orn)
@@ -2641,7 +2978,15 @@ def _concatenate_songs(
             )
 
     if title is not None:
-        result.title = title
+        if fmt == "lsdj":
+            from .formats.lsdj.song import LSDJSong
+
+            assert isinstance(result, LSDJSong)
+            lsdj_name = title[:8].rstrip(" ")
+            result.project_name = lsdj_name
+            result.title = lsdj_name
+        else:
+            result.title = title
     if author is not None:
         result.author = author
     return result  # type: ignore[no-any-return]
