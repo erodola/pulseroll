@@ -1033,5 +1033,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
         return 0
     except (PulserollError, OSError, ValueError, TypeError, RuntimeError) as exc:
-        print(f"pulseroll: error: {exc}", file=sys.stderr)
+        from ._validation import sanitize_terminal_text
+
+        print(f"pulseroll: error: {sanitize_terminal_text(str(exc))}", file=sys.stderr)
         return 2

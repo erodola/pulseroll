@@ -209,7 +209,7 @@ def _is_md_song(song: Song) -> bool:
 
 
 def _is_sid_song(song: Song) -> bool:
-    if song.FORMAT_NAME == "goattracker":
+    if song.FORMAT_NAME in ("goattracker", "sf2"):
         return True
     if song.FORMAT_NAME == "fur":
         return any(int(getattr(c, "chip_id", 0)) in FUR_SID_CHIP_IDS for c in _fur_chips(song))

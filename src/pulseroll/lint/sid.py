@@ -425,7 +425,7 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
 
 def _sid_channels(song: Song) -> set[int]:
     """Return 0-based channel indices belonging to SID chips (skipping non-SID chips and C64+PCM DAC channel)."""
-    if song.FORMAT_NAME == "goattracker":
+    if song.FORMAT_NAME in ("goattracker", "sf2"):
         return set(range(song.subsongs[0].n_channels)) if song.subsongs else set()
     if song.FORMAT_NAME == "dmf":
         return {0, 1, 2} if int(getattr(song, "system_id", 0)) in (DMF_SYSTEM_C64_8580, DMF_SYSTEM_C64_6581) else set()
@@ -447,7 +447,7 @@ def _sid_channels(song: Song) -> set[int]:
 
 def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
     if not _is_sid_song(song):
-        return _incompatible_diag("sid_hardware", song, "a Commodore 64 SID module (.sng, Furnace SID, or DMF C64)")
+        return _incompatible_diag("sid_hardware", song, "a Commodore 64 SID module (.sng, .sf2, Furnace SID, or DMF C64)")
     diags: list[LintDiagnostic] = []
 
     sid_chans = _sid_channels(song)
@@ -466,7 +466,7 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         sub = song.subsongs[sub_idx]
         is_pal = (
             bool(getattr(song, "pal", True))
-            if song.FORMAT_NAME == "goattracker"
+            if song.FORMAT_NAME in ("goattracker", "sf2")
             else (abs(sub.tick_hz - 50.0) <= 1.5)
         )
         if abs(sub.tick_hz - 50.0) > 1.5 and abs(sub.tick_hz - 60.0) > 1.5:
@@ -509,6 +509,21 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     noise_lockup_found = True
                 elif bin((wave >> 4) & 0x07).count("1") >= 2:
                     combined_found = True
+    elif song.FORMAT_NAME == "sf2":
+        get_tbl = getattr(song, "get_table", None)
+        wave_tbl = get_tbl("Wave") if callable(get_tbl) else None
+        if wave_tbl is not None:
+            for row in getattr(wave_tbl, "rows", ()):
+                if not row:
+                    continue
+                wave = int(row[0])
+                if wave == 0x7F:
+                    continue
+                if 0x10 <= wave <= 0xFF:
+                    if (wave & 0x80) and (wave & 0x70):
+                        noise_lockup_found = True
+                    elif bin((wave >> 4) & 0x07).count("1") >= 2:
+                        combined_found = True
     elif song.FORMAT_NAME == "fur":
         for inst in song.instruments:
             c64 = getattr(inst, "c64", None)
@@ -554,7 +569,9 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     "Instrument/wavetable combines Noise ($80) with Tri/Saw/Pulse, which "
                     "locks up the MOS 6581/8580 SID LFSR until reset via the test bit."
                 ),
-                location=LintLocation(section="wave_table" if song.FORMAT_NAME == "goattracker" else "instruments"),
+                location=LintLocation(
+                    section="wave_table" if song.FORMAT_NAME in ("goattracker", "sf2") else "instruments"
+                ),
                 suggestion="Avoid combining Noise with other waveforms, or reset via the SID test bit.",
             )
         )
@@ -565,7 +582,9 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 code="SID003",
                 target="sid_hardware",
                 message="Combined SID waveforms (e.g. pulse+saw/tri) differ markedly in timbre and volume between 6581 and 8580.",
-                location=LintLocation(section="wave_table" if song.FORMAT_NAME == "goattracker" else "instruments"),
+                location=LintLocation(
+                    section="wave_table" if song.FORMAT_NAME in ("goattracker", "sf2") else "instruments"
+                ),
             )
         )
     return diags

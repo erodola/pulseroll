@@ -4,6 +4,27 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-18
+
+Native **SID Factory II (`.sf2`)** Commodore 64 SID module support (`#121`) with day-1 parity across probing, timing, MIDI, HTML, linting, optimization, stem splitting, concatenation, and CLI, plus post-v1.7.4 deep-edge fixes (`#261`).
+
+### Added
+- **SID Factory II (`.sf2`) Commodore 64 SID format support (`#121`)**:
+  - Added `SF2Song` and format-native driver/data models (`SF2DriverDescriptor`, `SF2DriverCommon`, `SF2MusicData`, `SF2TableDefinition`, `SF2Table`, `SF2Instrument`, `SF2OrderStep`, `SF2OrderList`, `SF2AuxiliaryData`) in `pulseroll.formats.sf2` and lazily re-exported them at top-level `pulseroll`.
+  - Parses and writes C64 PRG `.sf2` containers (`0x1337` magic word at PRG load address, cleanly disambiguated from SoundFont 2 `RIFF`/`sfbk` `.sf2` files in `probe.py`) across standard and multi-SID drivers (Drivers 11–16, including 3/6/9/12-channel 1SID–4SID layouts) while preserving embedded 6502 C64 driver code, header blocks, IRQ stub, and auxiliary editor metadata untouched on save (100% byte-for-byte save stability on unmodified real `.sf2` modules).
+  - Supports multi-subsong modules, per-channel variable-length `SF2OrderList` sequences with signed transpositions (`-32..+93`) and loop (`0xFF`) / stop (`0xFE`) terminators, packed sequences (`C00`–`C3F` command table calls, `L00` per-row tie/legato notes, `"off"`, `"keyon"`), column-major and row-major driver tables, PAL/NTSC + multispeed timing driven by the `Tempo` table (`(val & 0x7F) + 1` frames/row + Driver 11.02+ `Td` tempo programs), and full day-1 parity across `to_midi()`, `to_json()`, `to_html()`, `lint_song(target="sid_hardware")`, `optimize_song()`, `split_stems()` (per-channel and per-SID chip), `concatenate_songs()`, and CLI commands.
+  - Added 4 real `.sf2` test fixtures (Drivers 11, 12, 16, and 11.05 2SID) and comprehensive unit/integration tests in `tests/test_sf2.py`.
+
+### Fixed
+- **Post-v1.7.4 deep-edge fixes (`#261`)**:
+  - **LSDJ `grooves[0]` + `tempo` boundary & gap normalization**: jointly planned global `Txx` and per-channel `Gxx` resets with exact zero-drift bridge grooves around occupied row-0 cells, prevented bridge groove allocation from overwriting newly merged `target_g0` slots, and normalized per-channel grooves on row 0 of `gap_orders` chains.
+  - **LSDJ `H00` hop padding & cross-version concat**: padded LSDJ sections to exact per-channel tick lockstep (using `H00`-truncated silent phrases for `< 16`-row remainders) and upgraded/re-canonicalized cross-version (`v22 + v7` / `v7 + v22`) instruments to `max(format_version)` for clean zero-diff round-trips.
+  - **GoatTracker 2 funktempo & Ch1/Ch2 `Fxx` fallback**: checked `cur_spd != prev_spd or prev_spd != prev_spd2` so funktempo ending on `cur_spd` does not leak into the next section, and fell back across all channels when Ch0 row 0 holds a non-global effect.
+  - **Furnace `0Fxx` after groove `09xx` parity**: updated `FurnaceSong` timing simulation to preserve `sub.speeds` across `09xx` groove activations so subsequent `0Fxx` exits groove mode back to `sub.speeds` (matching live `Furnace 0.6.8.3`), and upgraded post-`09xx` / mismatched-base `0Fxx` commands in `_furnace_upgrade_legacy_09_to_grooves()`.
+  - **Furnace `tick_hz > 102 Hz` & `virtual_tempo > 255`**: emitted `C0xx..C3xx` when `tick_hz > 102 Hz` (with `F0`/`C0..C3` shared tick-rate family detection) and GCD-reduced `virtual_tempo_num`/`den > 255` into `1..255` (emitting both `FDxx` and `FExx` on scaled boundaries, or raising `ValueError` if irreducible).
+  - **FTM `C00` halt at `row == 0`**: placed `B<next_section_start>` on the exit row of Order `o - 1` when `o > section_start, r == 0`, and dropped 0-row intermediate sections halting at `(0, 0)`.
+  - **HTML & CLI terminal sanitization**: stripped/escaped `\r`, `\x7f` (DEL), and C1 controls (`\x80-\x9f`) in `html_report.py` (`_esc()` and `_safe_json_for_script()`), and wrapped fallback CLI errors in `sanitize_terminal_text()`.
+
 ## [1.7.4] - 2026-12-18
 
 Live-engine (`liblsdj.dylib`, `gt2reloc`, `Furnace 0.6.8.3`) and 38-fixture stress-test fixes for `concatenate_songs()` (`#258`), plus targeted `optimize_song()`, `to_midi()`, `to_html()`, and CLI/lint fixes (`#259`).

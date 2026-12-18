@@ -135,6 +135,18 @@ from pulseroll import (
     RADSong,
     RowView,
     SBIInstrument,
+    SF2AuxiliaryData,
+    SF2DriverCommon,
+    SF2DriverDescriptor,
+    SF2Instrument,
+    SF2MusicData,
+    SF2OrderList,
+    SF2OrderStep,
+    SF2Song,
+    SF2Table,
+    SF2TableDefinition,
+    SF2_MAGIC,
+    SF2_SID_8580,
     SampleBuffer,
     Song,
     SongDifference,
@@ -532,6 +544,27 @@ def main() -> None:
     _si: int = lsdj_bank_info.projects[0].subsong_index
     _ = (FurnaceMacro(code=FUR_MACRO_VOL, data=[15]), GBFeature(), NESFeature(), SampleMapFeature())
     assert _sr >= 0 and _si == 0
+
+    # v1.8.0 SID Factory II (.sf2) smoke
+    sf2_s = SF2Song(n_channels=3, n_rows=16, tempo_ticks=6)
+    sf2_s.set_note(0, 0, 0, "C-4", instrument=0)
+    sf2_s.set_effect(0, 0, 0, "C00")
+    sf2_bytes: bytes = sf2_s.to_bytes()
+    sf2_reloaded: SF2Song = SF2Song.from_bytes(sf2_bytes)
+    assert sf2_reloaded.driver_version[0] == 11 and SF2_MAGIC == 0x1337 and SF2_SID_8580 == 1
+    _sf2_types = (
+        SF2AuxiliaryData,
+        SF2DriverCommon,
+        SF2DriverDescriptor,
+        SF2Instrument,
+        SF2MusicData,
+        SF2OrderList,
+        SF2OrderStep,
+        SF2Table,
+        SF2TableDefinition,
+    )
+    assert len(_sf2_types) == 9
+    assert sf2_reloaded.get_duration() > 0.0
 
 
 if __name__ == "__main__":

@@ -7,9 +7,9 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/pulseroll)](https://pypi.org/project/pulseroll/)
 [![License](https://img.shields.io/pypi/l/pulseroll)](https://pypi.org/project/pulseroll/)
 [![Last Commit](https://img.shields.io/github/last-commit/erodola/pulseroll)](https://github.com/erodola/pulseroll/commits/main)
-[![Formats](https://img.shields.io/badge/formats-13-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
+[![Formats](https://img.shields.io/badge/formats-14-4c8bf5)](https://erodola.github.io/pulseroll/formats.html)
 
-**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **13 classic and modern chiptune formats**.
+**pulseroll** is a zero-dependency Python (`>=3.10`) reference library for reading, inspecting, editing, timing, diffing, and writing structured chip-synth and hardware-register tracker modules across **14 classic and modern chiptune formats**.
 
 Built in the same direct, format-faithful spirit as [nodmod](https://github.com/erodola/nodmod) (its sister library for sample-based tracker formats), `pulseroll` models chip-tracker structures natively without forcing leaky abstractions:
 
@@ -27,7 +27,7 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 
 **Documentation:** <https://erodola.github.io/pulseroll/> · **Changelog:** <https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md>
 
-## 13-Format Capability Matrix
+## 14-Format Capability Matrix
 
 | Format | Class | Extensions | Target Hardware / Chips | Channels & FX | Format Highlights |
 |---|---|---|---|---|---|
@@ -44,6 +44,7 @@ Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`
 | **Little Sound DJ** | `LSDJSong` | `.lsdsng`, `.sav` | Game Boy DMG (`PU1`, `PU2`, `WAV`, `NOI`) | 4 ch, 1 FX | v0–v22+, `.sav` multi-project SRAM banks (up to 32 + working RAM), chains/phrases/tables/synths, 32 grooves, 191-block bank budget |
 | **hUGETracker** | `UGESong` | `.uge` | Game Boy DMG / GB Studio | 4 ch, 1 FX | v0–v6 (byte-exact v6), 3×15 Duty/Wave/Noise + v6 subpatterns, 16×32-nibble waves, 16 routines, VBlank & timer tempo |
 | **Arkos Tracker 2/3** | `ArkosSong` | `.aks` | Multi-PSG AY-3-8912 / YM2149F | 3×N ch, 1–4 FX | AT2 `1.x` & AT3 `3.0` (XML or ZIP, anti-XXE), multi-subsong, speed/event tracks, PSG + digi PCM, 12-bit effects |
+| **SID Factory II** | `SF2Song` | `.sf2` | Commodore 64 SID (1SID / Multi-SID) | 3–12 ch, 1–2 FX | C64 PRG (`0x1337`), preserves embedded 6502 driver & IRQ stub, driver-defined tables, `SF2OrderList` transposes, `Tempo` grooves & Driver 11 `Td` |
 
 See the full [Supported Formats](https://erodola.github.io/pulseroll/formats.html) and [Timing Model](https://erodola.github.io/pulseroll/timing.html) guides for format-level details.
 
@@ -70,7 +71,7 @@ from pulseroll import detect_format, load_song, probe_file
 fmt = detect_format("track.fur")
 info = probe_file("track.fur")
 
-# Auto-detect and load any of the 16 supported extensions
+# Auto-detect and load any of the 17 supported extensions
 song = load_song("track.fur")
 view = song.view()
 print(view.format, view.title, view.n_channels, song.get_duration())

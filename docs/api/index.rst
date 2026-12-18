@@ -18,6 +18,7 @@ Public symbols exported by :mod:`pulseroll`.
    lsdj
    uge
    arkos
+   sf2
 
 Loading & Probing
 -----------------

@@ -422,6 +422,9 @@ def _mute_channel_single_chip(
     if fmt == "goattracker":
         _mute_goattracker_stem(stem, sub_idx, keep_channels, relocate_global_effects=relocate_global_effects)
         return
+    if fmt == "sf2":
+        _mute_sf2_stem(stem, sub_idx, keep_channels)
+        return
     if fmt in ("ahx", "hvl", "uge"):
         _mute_shared_pool_stem(stem, sub_idx, keep_channels, relocate_global_effects=relocate_global_effects)
         return
@@ -896,6 +899,71 @@ def _mute_goattracker_stem(
             silent_cache[old_pid] = new_pid
             step.pattern = new_pid
 
+    stem.sync_orders_from_order_lists(subsong=sub_idx)
+
+
+def _mute_sf2_stem(stem: Song, sub_idx: int, keep_channels: set[int]) -> None:
+    from .formats.sf2.song import SF2Song
+
+    if not isinstance(stem, SF2Song):
+        return
+    pool = stem.sequences
+    max_seq_id = stem.music_data.sequence_count - 1
+    sub_ols = stem.order_lists[sub_idx]
+    mute_channels = [ch for ch in range(len(sub_ols)) if ch not in keep_channels]
+    used_sids: set[int] = {
+        step.sequence
+        for ols in stem.order_lists
+        for ol in ols
+        for step in ol.steps
+    }
+    silent_cache: dict[int, int] = {}
+    empty_sid_by_len: dict[int, int] = {}
+
+    def _get_empty_sid(n_rows: int) -> int:
+        cached = empty_sid_by_len.get(n_rows)
+        if cached is not None:
+            return cached
+        for sid, tr in sorted(pool.items()):
+            if tr.n_rows == n_rows and all(c.is_empty() for _, c in tr.iter_nonempty()):
+                empty_sid_by_len[n_rows] = sid
+                return sid
+        new_sid = _alloc_free_track_id(pool, max_seq_id, used_tids=used_sids)
+        if new_sid is None:
+            raise ValueError("SF2 sequence pool is full; cannot allocate silent stem sequence.")
+        pool[new_sid] = Track(n_rows)
+        used_sids.add(new_sid)
+        empty_sid_by_len[n_rows] = new_sid
+        return new_sid
+
+    for mch in mute_channels:
+        for step in sub_ols[mch].steps:
+            old_sid = step.sequence
+            if old_sid in silent_cache:
+                step.sequence = silent_cache[old_sid]
+                continue
+            src = pool.get(old_sid)
+            if src is None:
+                continue
+            timing_cells: dict[int, Cell] = {}
+            for r, cell in src.iter_nonempty():
+                tfx = [fx for fx in _nonnull_effects(cell.effects) if _is_timing_critical_effect(stem, fx)]
+                if tfx:
+                    timing_cells[r] = Cell(note="", instrument=None, volume=None, effects=tuple(tfx))
+            if not timing_cells:
+                new_sid = _get_empty_sid(src.n_rows)
+            else:
+                alloc_sid = _alloc_free_track_id(pool, max_seq_id, used_tids=used_sids)
+                if alloc_sid is None:
+                    raise ValueError("SF2 sequence pool is full; cannot clone timing-only stem sequence.")
+                pool[alloc_sid] = Track._from_cells(src.n_rows, timing_cells)
+                used_sids.add(alloc_sid)
+                new_sid = alloc_sid
+            silent_cache[old_sid] = new_sid
+            step.sequence = new_sid
+
+    stem._orig_ol_snapshots.clear()
+    stem._orig_seq_snapshots.clear()
     stem.sync_orders_from_order_lists(subsong=sub_idx)
 
 

@@ -151,6 +151,14 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
   - `F80`–`FFF`: Per-channel tempo for the issuing channel only (enabling exact tuplet/polyrhythm synchronization).
   - `Exx`: Funktempo selecting alternating `(left, right)` tick counts from `speed_table[xx - 1]` (or reusing the current funktempo speeds, initially `(9, 6) * speed_multiplier`, when `xx == 0`) across all channels.
 
+### SID Factory II (`.sf2`)
+
+- **Global Tempo table + per-channel variable sequences**: `SF2Song.iter_playback_rows()` steps all active voices in lockstep against the driver's global `Tempo` table while each channel advances independently through its own `SF2OrderList` (with per-step signed transpositions `-32..+93`, variable sequence lengths `1..1024`, and `0xFF` loop vs `0xFE` stop terminators).
+- **Clock & groove formula**: Base frame rate is `50.0` Hz PAL (`pal=True`) or `60.0` Hz NTSC (`pal=False`), multiplied by `speed_multiplier` (`1..16`). Starting from `Init[subsong][0]` (or `0` when no `Init` table is present), each byte `v != 0x7F` in the `Tempo` table consumes `(v & 0x7F) + 1` frames per row and wraps back to the current tempo program's start index upon encountering `0x7F`.
+- **Effects**:
+  - `C00`–`C3F`: Invokes row `0..63` of the driver's `Commands` table. On Driver 11.02+, command type `0x0D` (`Td -- XX`) switches the global tempo program to index `XX`, `0x02` enables portamento, and Driver 11.04+ high-nibble `T` applies sub-row note delay (`1..15` ticks).
+  - `L00`: Per-row tie/legato note (`**`), suppressing hard restart / note retrigger on that row.
+
 ### BambooTracker (`.btm`)
 
 - **Tempo vs groove modes**:
