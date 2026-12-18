@@ -10,7 +10,7 @@ from ..._validation import HEX_DIGITS_UPPER, parse_note, semitone_to_note, valid
 from ...effects import Effect
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
-from ...timing import LoopRules, TimingEvent, TimingSetup
+from ...timing import EventKind, LoopRules, TimingEvent, TimingSetup
 from ...types import Cell, RawBlock, Subsong
 from ...views import CellView
 from .blocks import (
@@ -483,27 +483,67 @@ class FurnaceSong(Song):
         eff_start = sub.start_order if start_order_override is None else start_order_override
         slot_parity = self._has_asymmetric_slot_speeds(subsong_idx, has_grooves=has_grooves)
         init_speeds = tuple(sub.speeds)
-        state = {"speed_count": len(init_speeds)}
+        base_speeds: list[int] = list(init_speeds) if init_speeds else [6]
+        speed_count = len(base_speeds)
+        in_groove = False
 
         def _rows_for(order_idx: int) -> int:
             return sub.n_rows
 
         def _row_events(order_idx: int, row: int) -> list[TimingEvent]:
+            nonlocal speed_count, in_groove
             fxs = self._collect_row_effects(sub, order_idx, row, skip_codes=frozenset({".."}))
             if not fxs:
                 return []
-            events = extract_timing_events(
-                fxs,
-                has_grooves=has_grooves,
-                speed_count=int(state["speed_count"]),
-            )
-            if has_grooves:
-                for fx in fxs:
-                    if fx.code == "09":
-                        val = 0 if fx.param is None else fx.param
-                        if 0 <= val < len(grooves_tuple):
-                            state["speed_count"] = len(grooves_tuple[val])
-            return events
+            if not has_grooves:
+                return extract_timing_events(
+                    fxs,
+                    has_grooves=False,
+                    speed_count=len(base_speeds),
+                )
+            # In Furnace 0.6.8.3 groove mode: 09xx activates grooves[xx] without overwriting
+            # sub.speeds; a subsequent 0Fxx exits groove mode and mutates sub.speeds in-place.
+            out_events: list[TimingEvent] = []
+            for fx in fxs:
+                code = fx.code
+                val = 0 if fx.param is None else fx.param
+                if code == "09":
+                    if 0 <= val < len(grooves_tuple) and grooves_tuple[val]:
+                        in_groove = True
+                        speed_count = len(grooves_tuple[val])
+                        out_events.append(TimingEvent(EventKind.SET_GROOVE, arg=val))
+                elif code == "0F":
+                    if val >= 1:
+                        n_base = len(base_speeds)
+                        if n_base == 2:
+                            base_speeds[1] = val
+                        else:
+                            base_speeds[0] = val
+                        if in_groove:
+                            was_len = speed_count
+                            in_groove = False
+                            speed_count = n_base
+                            if was_len == n_base:
+                                for slot_i, sp_v in enumerate(base_speeds):
+                                    out_events.append(TimingEvent(EventKind.SET_SPEED, arg=sp_v, arg2=slot_i))
+                            else:
+                                out_events.append(TimingEvent(EventKind.SET_SPEED, arg=base_speeds[0], arg2=-1))
+                                for slot_i in range(1, n_base):
+                                    out_events.append(
+                                        TimingEvent(EventKind.SET_SPEED, arg=base_speeds[slot_i], arg2=slot_i)
+                                    )
+                        else:
+                            slot = 1 if n_base == 2 else (0 if n_base >= 3 else -1)
+                            out_events.append(TimingEvent(EventKind.SET_SPEED, arg=val, arg2=slot))
+                else:
+                    out_events.extend(
+                        extract_timing_events(
+                            [fx],
+                            has_grooves=True,
+                            speed_count=speed_count,
+                        )
+                    )
+            return out_events
 
         return TimingSetup(
             n_orders=sub.n_orders,
@@ -516,6 +556,7 @@ class FurnaceSong(Song):
             start_order=eff_start,
             restart_order=sub.restart_order,
             loop_rules=LoopRules(reset_loops_on_order_change=True),
+            state_key=(lambda: (tuple(base_speeds), in_groove)) if has_grooves else None,
             slot_parity_sensitive=slot_parity,
         )
 

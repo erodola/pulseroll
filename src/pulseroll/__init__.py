@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.7.4"
+__version__ = "1.8.0"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -310,6 +310,27 @@ if TYPE_CHECKING:
         RADOPLOperator,
         RADRiff,
         RADSong,
+    )
+    from .formats.sf2 import (
+        DEFAULT_SF2_NTSC_HZ,
+        DEFAULT_SF2_PAL_HZ,
+        SF2_DRIVER11_CMD_NAMES,
+        SF2_EFFECT_NAMES,
+        SF2_MAGIC,
+        SF2_REGION_NTSC,
+        SF2_REGION_PAL,
+        SF2_SID_6581,
+        SF2_SID_8580,
+        SF2AuxiliaryData,
+        SF2DriverCommon,
+        SF2DriverDescriptor,
+        SF2Instrument,
+        SF2MusicData,
+        SF2OrderList,
+        SF2OrderStep,
+        SF2Song,
+        SF2Table,
+        SF2TableDefinition,
     )
     from .formats.uge import (
         UGE_CHANNEL_COUNT,
@@ -688,6 +709,27 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     ".formats.opl": ("IBKBank", "SBIInstrument"),
     ".formats.rad": ("RADInstrument", "RADOPLOperator", "RADRiff", "RADSong"),
+    ".formats.sf2": (
+        "DEFAULT_SF2_NTSC_HZ",
+        "DEFAULT_SF2_PAL_HZ",
+        "SF2_DRIVER11_CMD_NAMES",
+        "SF2_EFFECT_NAMES",
+        "SF2_MAGIC",
+        "SF2_REGION_NTSC",
+        "SF2_REGION_PAL",
+        "SF2_SID_6581",
+        "SF2_SID_8580",
+        "SF2AuxiliaryData",
+        "SF2DriverCommon",
+        "SF2DriverDescriptor",
+        "SF2Instrument",
+        "SF2MusicData",
+        "SF2OrderList",
+        "SF2OrderStep",
+        "SF2Song",
+        "SF2Table",
+        "SF2TableDefinition",
+    ),
     ".formats.uge": (
         "UGE_CHANNEL_COUNT",
         "UGE_CHANNEL_NAMES",
@@ -829,6 +871,8 @@ __all__ = [
     "CompactReport",
     "DEFAULT_GT_NTSC_HZ",
     "DEFAULT_GT_PAL_HZ",
+    "DEFAULT_SF2_NTSC_HZ",
+    "DEFAULT_SF2_PAL_HZ",
     "DEFAULT_LSDJ_FORMAT_VERSION",
     "DEFAULT_LSDJ_TEMPO",
     "DEFAULT_VT2_CHIP_FREQ",
@@ -1042,6 +1086,23 @@ __all__ = [
     "RawFeatureBlock",
     "RowView",
     "SBIInstrument",
+    "SF2AuxiliaryData",
+    "SF2DriverCommon",
+    "SF2DriverDescriptor",
+    "SF2Instrument",
+    "SF2MusicData",
+    "SF2OrderList",
+    "SF2OrderStep",
+    "SF2Song",
+    "SF2Table",
+    "SF2TableDefinition",
+    "SF2_DRIVER11_CMD_NAMES",
+    "SF2_EFFECT_NAMES",
+    "SF2_MAGIC",
+    "SF2_REGION_NTSC",
+    "SF2_REGION_PAL",
+    "SF2_SID_6581",
+    "SF2_SID_8580",
     "SNESFeature",
     "SampleBuffer",
     "SampleMapFeature",

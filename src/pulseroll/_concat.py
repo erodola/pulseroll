@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy as _copy
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -48,6 +49,7 @@ _MAX_ORDERS_BY_FORMAT: dict[str, int] = {
     "arkos": 256,
     "lsdj": 256,
     "goattracker": 255,
+    "sf2": 128,
 }
 
 
@@ -89,6 +91,10 @@ def _effects_same_global_family(song: Song, existing: Effect, fx: Effect) -> boo
                 return (existing.param >= 0x20) == (fx.param >= 0x20)
             return True
         if (fx_code == "0O" and ex_code == "0F") or (ex_code == "0O" and fx_code == "0F"):
+            return True
+    if fmt == "fur":
+        tick_rate_codes = ("F0", "C0", "C1", "C2", "C3")
+        if fx_code in tick_rate_codes and ex_code in tick_rate_codes:
             return True
     return song._is_global_effect(existing) and song._same_global_effect_family(existing, fx)
 
@@ -246,6 +252,28 @@ def _check_concat_compatible(songs: Sequence[Song], resolved_subs: Sequence[tupl
                     f"{fmt.upper()} speed_multiplier mismatch at song[{idx}]: "
                     f"{first.speed_multiplier} != {s.speed_multiplier}."
                 )
+        elif fmt == "sf2":
+            from .formats.sf2.song import SF2Song
+
+            assert isinstance(first, SF2Song) and isinstance(s, SF2Song)
+            if first.pal != s.pal or first.speed_multiplier != s.speed_multiplier:
+                raise ValueError(
+                    f"SF2 timing mismatch at song[{idx}]: "
+                    f"(pal={first.pal}, speed_multiplier={first.speed_multiplier}) != "
+                    f"(pal={s.pal}, speed_multiplier={s.speed_multiplier})."
+                )
+            if first.driver_version[0] != s.driver_version[0]:
+                raise ValueError(
+                    f"SF2 driver family mismatch at song[{idx}]: "
+                    f"Driver {first.driver_version[0]} != Driver {s.driver_version[0]}."
+                )
+            d_it = first._get_instrument_table()
+            s_it = s._get_instrument_table()
+            if (d_it is not None and s_it is not None) and d_it.definition.column_count != s_it.definition.column_count:
+                raise ValueError(
+                    f"SF2 instrument table column mismatch at song[{idx}]: "
+                    f"{d_it.definition.column_count} != {s_it.definition.column_count}."
+                )
         elif fmt == "vt2":
             from .formats.vt2.song import VT2Song
 
@@ -387,6 +415,8 @@ def _merge_assets(
         return _merge_arkos_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
     if fmt == "goattracker":
         return _merge_goattracker_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "sf2":
+        return _merge_sf2_assets(dst, src, src_sub_idx, used_src, deduplicate=deduplicate_instruments)
 
     # AHX / HVL (contiguous 0-based instruments, max 63)
     max_ins = type(dst).MAX_INSTRUMENTS
@@ -408,31 +438,46 @@ def _merge_assets(
     return _MergeContext(inst_remap=remap)
 
 
-def _furnace_upgrade_legacy_09_to_grooves(song: Any, sub: Subsong, end_order: int | None = None) -> None:
-    """Convert legacy ``09xx`` speed1 effects in ``sub`` into groove-table lookups before enabling ``song.grooves``."""
+def _furnace_upgrade_legacy_09_to_grooves(
+    song: Any,
+    sub: Subsong,
+    end_order: int | None = None,
+    *,
+    start_order: int = 0,
+    base_speeds: Sequence[int] | None = None,
+    upgrade_all_0f: bool = False,
+    legacy_09: bool = True,
+) -> None:
+    """Convert legacy ``09xx`` / mismatched-base ``0Fxx`` speed effects into groove-table lookups."""
+    lo_ord = max(0, start_order)
     limit = sub.n_orders if end_order is None else min(end_order, sub.n_orders)
-    if limit <= 0:
+    if limit <= lo_ord:
         return
 
-    # Fast check: does any order < limit actually contain a legacy 09xx (param >= 1)?
-    has_legacy_09 = False
-    for o in range(limit):
+    # Fast check: does any order in [lo_ord, limit) contain a relevant 09xx or 0Fxx?
+    has_target_fx = False
+    for o in range(lo_ord, limit):
         for ch in range(sub.n_channels):
             tr = sub.tracks[ch].get(sub.orders.get(o, ch))
             if tr is None:
                 continue
             for _r, cell in tr.iter_nonempty():
-                if any(fx.code.upper() == "09" and fx.param is not None and fx.param >= 1 for fx in _nonnull_effects(cell.effects)):
-                    has_legacy_09 = True
+                for fx in _nonnull_effects(cell.effects):
+                    uc = fx.code.upper()
+                    if fx.param is not None and fx.param >= 1:
+                        if (legacy_09 and uc == "09") or (upgrade_all_0f and uc == "0F"):
+                            has_target_fx = True
+                            break
+                if has_target_fx:
                     break
-            if has_legacy_09:
+            if has_target_fx:
                 break
-        if has_legacy_09:
+        if has_target_fx:
             break
-    if not has_legacy_09:
+    if not has_target_fx:
         return
 
-    init_speeds = list(sub.speeds) if sub.speeds else [6]
+    init_speeds = list(base_speeds) if base_speeds else (list(sub.speeds) if sub.speeds else [6])
     two_slot = len(init_speeds) == 2
     used_tids_ch = [_collect_used_order_tids(sub, ch) for ch in range(sub.n_channels)]
     track_orders: dict[tuple[int, int], set[int]] = {}
@@ -451,13 +496,17 @@ def _furnace_upgrade_legacy_09_to_grooves(song: Any, sub: Subsong, end_order: in
         song.grooves.append(list(pat))
         return idx
 
+    cur_s1 = init_speeds[0]
     cur_s2 = init_speeds[1] if two_slot else init_speeds[0]
-    for o in range(limit):
+    seen_09 = False
+    for o in range(lo_ord, limit):
         row_tracks = [sub.tracks[ch].get(sub.orders.get(o, ch)) for ch in range(sub.n_channels)]
         max_r = max((tr.n_rows for tr in row_tracks if tr is not None), default=sub.n_rows)
         per_ch_edits: list[dict[int, Cell]] = [{} for _ in range(sub.n_channels)]
         for r in range(max_r):
             row_09_ch: list[int] = []
+            row_0f_ch: list[int] = []
+            row_09_val: int | None = None
             row_0f_val: int | None = None
             for ch in range(sub.n_channels):
                 tr = row_tracks[ch]
@@ -470,13 +519,28 @@ def _furnace_upgrade_legacy_09_to_grooves(song: Any, sub: Subsong, end_order: in
                     code = fx.code.upper()
                     if code == "0F" and fx.param is not None and fx.param >= 1:
                         row_0f_val = fx.param
-                    elif code == "09" and fx.param is not None and fx.param >= 1:
+                        row_0f_ch.append(ch)
+                    elif legacy_09 and code == "09" and fx.param is not None and fx.param >= 1:
+                        row_09_val = fx.param
                         row_09_ch.append(ch)
-            if row_0f_val is not None and two_slot:
-                cur_s2 = row_0f_val
-            if not row_09_ch:
+            if row_09_val is not None:
+                cur_s1 = row_09_val
+                seen_09 = True
+            if row_0f_val is not None:
+                if two_slot:
+                    cur_s2 = row_0f_val
+                else:
+                    cur_s1 = row_0f_val
+            upgrade_this_0f = bool(row_0f_ch) and (upgrade_all_0f or (seen_09 and two_slot))
+            if not row_09_ch and not upgrade_this_0f:
                 continue
-            for ch in set(row_09_ch):
+            target_pat = [cur_s1, cur_s2] if two_slot else [cur_s1]
+            g_idx = _get_or_add_groove(target_pat)
+            if g_idx is None:
+                continue
+            touched_ch = set(row_09_ch) | (set(row_0f_ch) if upgrade_this_0f else set())
+            emitted_row_groove = False
+            for ch in sorted(touched_ch):
                 tr = row_tracks[ch]
                 assert tr is not None
                 c = tr._peek_fast(r)
@@ -484,11 +548,21 @@ def _furnace_upgrade_legacy_09_to_grooves(song: Any, sub: Subsong, end_order: in
                 new_fxs: list[Effect | None] = []
                 changed = False
                 for fx_opt in _norm_cell_effects(c.effects):
-                    if fx_opt is not None and fx_opt.code.upper() == "09" and fx_opt.param is not None and fx_opt.param >= 1:
-                        target_pat = [fx_opt.param, cur_s2] if two_slot else [fx_opt.param]
-                        g_idx = _get_or_add_groove(target_pat)
-                        if g_idx is not None:
+                    if fx_opt is not None and fx_opt.param is not None and fx_opt.param >= 1:
+                        u_code = fx_opt.code.upper()
+                        if legacy_09 and u_code == "09":
                             new_fxs.append(Effect("09", g_idx))
+                            emitted_row_groove = True
+                            changed = True
+                            continue
+                        if u_code == "0F" and upgrade_this_0f:
+                            if not emitted_row_groove and not row_09_ch:
+                                new_fxs.append(Effect("09", g_idx))
+                                emitted_row_groove = True
+                            else:
+                                # Same-row 09xx already carries the combined [cur_s1, cur_s2] groove;
+                                # drop the redundant 0Fxx so Furnace does not exit groove mode!
+                                new_fxs.append(None)
                             changed = True
                             continue
                     new_fxs.append(fx_opt)
@@ -1474,6 +1548,17 @@ def _merge_lsdj_assets(
             ic.synth = new_syn
             if 0 <= wave_local < 16:
                 ic.wave = new_syn * 16 + wave_local
+            elif dproj.format_version >= 16:
+                ic.wave = (new_syn << 4) | (ic.wave & 0x0F)
+        if sproj.format_version != dproj.format_version:
+            ic._raw_bytes = b""
+            ic._adsr_speed_bits = 4 if dproj.format_version >= 13 else 3
+            ic = LSDJInstrument.from_raw_bytes(
+                ic.to_raw_bytes(format_version=dproj.format_version),
+                name=ic.name,
+                allocated=ic.allocated,
+                format_version=dproj.format_version,
+            )
         if deduplicate:
             match_i = next(
                 (
@@ -1504,6 +1589,128 @@ def _merge_lsdj_assets(
 
     rewriter = _rewrite_lsdj_fx if (table_remap or groove_remap) else None
     return _MergeContext(inst_remap=remap, effect_rewriter=rewriter, groove_remap=groove_remap)
+
+
+def _merge_sf2_assets(
+    dst: Song,
+    src: Song,
+    src_sub_idx: int,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.sf2.song import SF2Song
+
+    assert isinstance(dst, SF2Song) and isinstance(src, SF2Song)
+
+    # 1. Merge Commands table rows referenced by Cxx effects in src's active subsong
+    cmd_remap: dict[int, int] = {}
+    dst_cmd_tbl = dst._get_commands_table()
+    src_cmd_tbl = src._get_commands_table()
+    if (
+        dst_cmd_tbl is not None
+        and src_cmd_tbl is not None
+        and dst_cmd_tbl.definition.column_count == src_cmd_tbl.definition.column_count
+    ):
+        used_src_cmds: set[int] = set()
+        for ol in src.order_lists[src_sub_idx]:
+            for st in ol.steps:
+                tr = src.sequences.get(st.sequence)
+                if tr is None:
+                    continue
+                for _r, cell in tr.iter_nonempty():
+                    for fx in _nonnull_effects(cell.effects):
+                        if fx.code.upper() == "C" and fx.param is not None:
+                            used_src_cmds.add(fx.param)
+        used_dst_cmds: set[int] = set()
+        for ol in dst.order_lists[0]:
+            for st in ol.steps:
+                tr = dst.sequences.get(st.sequence)
+                if tr is None:
+                    continue
+                for _r, cell in tr.iter_nonempty():
+                    for fx in _nonnull_effects(cell.effects):
+                        if fx.code.upper() == "C" and fx.param is not None:
+                            used_dst_cmds.add(fx.param)
+
+        free_cmds = [
+            i
+            for i in range(len(dst_cmd_tbl.rows))
+            if i not in used_dst_cmds and not any(dst_cmd_tbl.rows[i])
+        ]
+        for old_c in sorted(used_src_cmds):
+            if not (0 <= old_c < len(src_cmd_tbl.rows)):
+                continue
+            s_row = list(src_cmd_tbl.rows[old_c])
+            match_c = next(
+                (i for i in sorted(used_dst_cmds) if 0 <= i < len(dst_cmd_tbl.rows) and dst_cmd_tbl.rows[i] == s_row),
+                None,
+            )
+            if match_c is not None:
+                cmd_remap[old_c] = match_c
+                continue
+            if not free_cmds:
+                raise ValueError(f"SF2 command table limit ({len(dst_cmd_tbl.rows)}) exceeded during concatenation.")
+            new_c = free_cmds.pop(0)
+            dst_cmd_tbl.rows[new_c] = s_row
+            s_txt = src_cmd_tbl.get_text(old_c)
+            if s_txt:
+                dst_cmd_tbl.set_text(new_c, s_txt)
+            used_dst_cmds.add(new_c)
+            cmd_remap[old_c] = new_c
+
+    # 2. Merge referenced instruments into free empty slots
+    used_dst_insts = set(dst.get_used_instruments(scope="order", order="sorted", subsong=0))
+    free_insts = [
+        i
+        for i, inst in enumerate(dst.instruments)
+        if i not in used_dst_insts and inst.is_empty()
+    ]
+    remap: dict[int, int] = {}
+    for old_i in used_src:
+        if not (0 <= old_i < len(src.instruments)):
+            continue
+        ic = src.instruments[old_i].copy()
+        if deduplicate:
+            match_i = next(
+                (
+                    i
+                    for i, existing in enumerate(dst.instruments)
+                    if i in used_dst_insts and existing.raw_bytes == ic.raw_bytes
+                ),
+                None,
+            )
+            if match_i is not None:
+                remap[old_i] = match_i
+                continue
+        if not free_insts:
+            raise ValueError(f"SF2 instrument limit ({len(dst.instruments)}) exceeded during concatenation.")
+        new_i = free_insts.pop(0)
+        dst.instruments[new_i] = ic
+        used_dst_insts.add(new_i)
+        remap[old_i] = new_i
+
+    # Sync merged instrument & command table texts into dst.table_list and dst.auxiliary.table_texts
+    dst_inst_tbl = dst._get_instrument_table()
+    if dst_inst_tbl is not None:
+        for idx_i, inst_obj in enumerate(dst.instruments):
+            if inst_obj.name or idx_i < len(dst_inst_tbl.row_texts):
+                dst_inst_tbl.set_text(idx_i, inst_obj.name)
+    for tbl_obj in dst.table_list:
+        if tbl_obj.row_texts:
+            tid_t = tbl_obj.definition.table_id
+            if tid_t in dst.auxiliary.table_texts and dst.auxiliary.table_texts[tid_t]:
+                dst.auxiliary.table_texts[tid_t][0] = list(tbl_obj.row_texts)
+            else:
+                dst.auxiliary.table_texts[tid_t] = [list(tbl_obj.row_texts)]
+
+    def _rewrite_sf2_fx(fx: Effect) -> Effect:
+        if fx.code.upper() == "C" and fx.param is not None and fx.param in cmd_remap:
+            return Effect("C", cmd_remap[fx.param])
+        return fx
+
+    rewriter = _rewrite_sf2_fx if cmd_remap else None
+    return _MergeContext(inst_remap=remap, effect_rewriter=rewriter)
 
 
 def _merge_arkos_assets(
@@ -1928,9 +2135,9 @@ def _neutralize_and_offset_section_jumps(
                         if fmt == "lsdj" and fx_item.param != 0xFF:
                             new_fx.append(fx_item)
                             continue
-                        if fmt == "ftm" and r > 0:
+                        if fmt == "ftm" and (r > 0 or o > section_start):
                             # FTM Cxx halts BEFORE executing row r's ticks; remove Cxx from row r and
-                            # schedule B<next_section_start> on row r - 1 so row r is NOT played!
+                            # schedule B<next_section_start> on row r - 1 (or prev order's last row when r == 0)!
                             changed = True
                             continue
                         if is_last_order and r == tr.n_rows - 1:
@@ -1949,12 +2156,18 @@ def _neutralize_and_offset_section_jumps(
                     upd.effects = tuple(new_fx)
                     edits[r] = upd
 
-            # For FTM intermediate Cxx halts on r > 0, place B<next_section_start> on row r - 1!
+            # For FTM intermediate Cxx halts:
+            # - r > 0: place B<next_section_start> on (o, r - 1)
+            # - r == 0 and o > section_start: place B<next_section_start> on Order (o - 1)'s exit row
             if not is_final and fmt == "ftm" and next_section_start is not None:
                 for r, cell in tr.iter_nonempty():
-                    if r > 0 and any(fx.code.upper() == "C" for fx in _nonnull_effects(cell.effects)):
-                        jmp = _make_jump(next_section_start)
-                        if jmp is not None and not _row_already_has_family(song, sub, o, r - 1, jmp):
+                    if not any(fx.code.upper() == "C" for fx in _nonnull_effects(cell.effects)):
+                        continue
+                    jmp = _make_jump(next_section_start)
+                    if jmp is None:
+                        continue
+                    if r > 0:
+                        if not _row_already_has_family(song, sub, o, r - 1, jmp):
                             prev_cell = edits.get(r - 1, tr.peek_cell(r - 1))
                             ok_prev, prev_fx = _cell_has_free_effect_slot(song, sub, ch, prev_cell, jmp)
                             if ok_prev:
@@ -1989,6 +2202,42 @@ def _neutralize_and_offset_section_jumps(
                                         upd_alt.effects = alt_fx
                                         tr_alt.set_cell(r - 1, upd_alt)
                                         break
+                    elif o > section_start:
+                        prev_o = o - 1
+                        # Find earliest Dxx break on prev_o (if any), else last row of prev_o.
+                        exit_r = sub.n_rows - 1
+                        for ch_p in range(sub.n_channels):
+                            tr_p = sub.tracks[ch_p].get(sub.orders.get(prev_o, ch_p))
+                            if tr_p is None:
+                                continue
+                            for r_p, c_p in tr_p.iter_nonempty():
+                                if r_p < exit_r and any(fx.code.upper() == "D" for fx in _nonnull_effects(c_p.effects)):
+                                    exit_r = r_p
+                        if exit_r >= 0 and not _row_already_has_family(song, sub, prev_o, exit_r, jmp):
+                            for ch_p in range(sub.n_channels):
+                                tid_p = sub.orders.get(prev_o, ch_p)
+                                tr_p = sub.tracks[ch_p].get(tid_p)
+                                if tr_p is None or exit_r >= tr_p.n_rows:
+                                    continue
+                                cell_p = tr_p.peek_cell(exit_r)
+                                ok_p, fx_p = _cell_has_free_effect_slot(song, sub, ch_p, cell_p, jmp)
+                                if ok_p:
+                                    p_refs = track_orders.get((ch_p, tid_p), {prev_o})
+                                    if len(p_refs) > 1:
+                                        free_p = _alloc_free_tid(
+                                            sub.tracks[ch_p], sub.orders._max_track_idx, used_tids_ch[ch_p]
+                                        )
+                                        if free_p is not None:
+                                            tr_p = tr_p.copy()
+                                            sub.tracks[ch_p][free_p] = tr_p
+                                            used_tids_ch[ch_p].add(free_p)
+                                            sub.orders.set(prev_o, ch_p, free_p)
+                                            p_refs.discard(prev_o)
+                                            track_orders[(ch_p, free_p)] = {prev_o}
+                                    upd_p = cell_p.copy()
+                                    upd_p.effects = fx_p
+                                    tr_p.set_cell(exit_r, upd_p)
+                                    break
 
             if not edits:
                 continue
@@ -2043,6 +2292,21 @@ def _furnace_section_uses_speed_fx(song: Song, sub_idx: int) -> bool:
             for _r, cell in tr.iter_nonempty():
                 for fx in _nonnull_effects(cell.effects):
                     if fx.code.upper() in ("0F", "09") and fx.param is not None and fx.param >= 1:
+                        return True
+    return False
+
+
+def _furnace_section_uses_0f(song: Song, sub_idx: int) -> bool:
+    """Return True if any order track in ``song.subsongs[sub_idx]`` contains ``0Fxx`` (xx >= 1)."""
+    sub = song.subsongs[sub_idx]
+    for o in range(sub.n_orders):
+        for ch in range(sub.n_channels):
+            tr = sub.tracks[ch].get(sub.orders.get(o, ch))
+            if tr is None:
+                continue
+            for _r, cell in tr.iter_nonempty():
+                for fx in _nonnull_effects(cell.effects):
+                    if fx.code.upper() == "0F" and fx.param is not None and fx.param >= 1:
                         return True
     return False
 
@@ -2291,15 +2555,41 @@ def _inject_section_tempo_init(
                 effects_to_inject.append(Effect("0F", cur_spd1))
 
         if isinstance(cur_sub, FurnaceSubsong):
-            if cur_sub.virtual_tempo_num != prev_vtn and 1 <= cur_sub.virtual_tempo_num <= 0xFF:
-                effects_to_inject.append(Effect("FD", cur_sub.virtual_tempo_num))
-            if cur_sub.virtual_tempo_den != prev_vtd and 1 <= cur_sub.virtual_tempo_den <= 0xFF:
-                effects_to_inject.append(Effect("FE", cur_sub.virtual_tempo_den))
+            tgt_vtn = max(1, cur_sub.virtual_tempo_num)
+            tgt_vtd = max(1, cur_sub.virtual_tempo_den)
+            if tgt_vtn * max(1, prev_vtd) != max(1, prev_vtn) * tgt_vtd:
+                was_scaled = tgt_vtn > 0xFF or tgt_vtd > 0xFF or prev_vtn > 0xFF or prev_vtd > 0xFF
+                if tgt_vtn > 0xFF or tgt_vtd > 0xFF:
+                    g_vt = math.gcd(tgt_vtn, tgt_vtd)
+                    tgt_vtn //= g_vt
+                    tgt_vtd //= g_vt
+                if tgt_vtn > 0xFF or tgt_vtd > 0xFF:
+                    raise ValueError(
+                        f"Cannot represent Furnace virtual tempo {cur_sub.virtual_tempo_num}/"
+                        f"{cur_sub.virtual_tempo_den} via FDxx/FExx (range 1..255) during concatenation."
+                    )
+                if was_scaled or tgt_vtn != prev_vtn:
+                    effects_to_inject.append(Effect("FD", tgt_vtn))
+                if was_scaled or tgt_vtd != prev_vtd:
+                    effects_to_inject.append(Effect("FE", tgt_vtd))
 
         if abs(cur_init_hz - prev_end_hz) > 0.05:
             bpm = round(cur_init_hz * 2.5)
-            if 1 <= bpm <= 0xFF:
+            if 1 <= bpm <= 0xFF and abs((bpm / 2.5) - cur_init_hz) <= 0.05:
                 effects_to_inject.append(Effect("F0", bpm))
+            else:
+                hz_int = round(cur_init_hz)
+                if 1 <= hz_int <= 0x3FF:
+                    hi = (hz_int >> 8) & 0x03
+                    lo = hz_int & 0xFF
+                    effects_to_inject.append(Effect(f"C{hi}", lo))
+                elif 1 <= bpm <= 0xFF:
+                    effects_to_inject.append(Effect("F0", bpm))
+                else:
+                    raise ValueError(
+                        f"Cannot represent Furnace tick rate {cur_init_hz:.2f} Hz via "
+                        "F0xx/C0xx..C3xx during concatenation."
+                    )
     elif fmt == "dmf":
         # Always sync BOTH speed1 (0Fxx) and speed2 (09xx) when either differs from prev!
         if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0xFF:
@@ -2521,10 +2811,9 @@ def _concat_goattracker(
                 )
 
         if preserve_tempo:
-            prev_spd, _, _, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
+            prev_spd, prev_spd2, _, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
             cur_spd = src.subsongs[src_idx].speeds[0]
-            if cur_spd != prev_spd and 3 <= cur_spd <= 0x7F and out.order_lists[0][0].steps:
-                first_step = out.order_lists[0][0].steps[last_step_offsets[0]]
+            if (cur_spd != prev_spd or prev_spd != prev_spd2) and 3 <= cur_spd <= 0x7F:
                 # Check if row 0 of section k already sets speed on any channel.
                 row0_sets_speed = False
                 for ch_c in range(n_ch):
@@ -2539,34 +2828,47 @@ def _concat_goattracker(
                                 row0_sets_speed = True
                                 break
                 if not row0_sets_speed:
-                    # Clone first_step.pattern if reused anywhere else in order_lists!
-                    pat_id = first_step.pattern
-                    ref_count = sum(
-                        1 for ol in out.order_lists[0] for st in ol.steps if st.pattern == pat_id
-                    )
-                    if ref_count > 1 or first_step.repeat > 1:
-                        clone_p = _alloc_free_tid(pool, MAX_GT_PATTERNS - 1, used_pids)
-                        if clone_p is not None and pat_id in pool:
-                            pool[clone_p] = pool[pat_id].copy()
-                            used_pids.add(clone_p)
-                            if first_step.repeat > 1:
-                                # Split repeat=R into (repeat=1 with tempo init) + (repeat=R-1 original)
-                                first_step.repeat -= 1
-                                out.order_lists[0][0].steps.insert(
-                                    last_step_offsets[0],
-                                    GoatOrderStep(pattern=clone_p, repeat=1, transpose=first_step.transpose),
-                                )
-                                first_step = out.order_lists[0][0].steps[last_step_offsets[0]]
-                            else:
-                                first_step.pattern = clone_p
-                    tr0 = pool.get(first_step.pattern)
-                    if tr0 is not None and tr0.n_rows > 0:
-                        c0 = tr0.peek_cell(0)
-                        ok, nfx = _cell_has_free_effect_slot(out, out.subsongs[0], 0, c0, Effect("F", cur_spd))
-                        if ok:
-                            upd = c0.copy()
-                            upd.effects = nfx
-                            tr0.set_cell(0, upd)
+                    fx_spd = Effect("F", cur_spd)
+                    for ch_try in range(n_ch):
+                        if last_step_offsets[ch_try] >= len(out.order_lists[0][ch_try].steps):
+                            continue
+                        first_step = out.order_lists[0][ch_try].steps[last_step_offsets[ch_try]]
+                        tr_probe = pool.get(first_step.pattern)
+                        if tr_probe is None or tr_probe.n_rows <= 0:
+                            continue
+                        c_probe = tr_probe.peek_cell(0)
+                        ok_probe, _ = _cell_has_free_effect_slot(out, out.subsongs[0], ch_try, c_probe, fx_spd)
+                        if not ok_probe:
+                            continue
+                        # Clone first_step.pattern if reused anywhere else in order_lists!
+                        pat_id = first_step.pattern
+                        ref_count = sum(
+                            1 for ol in out.order_lists[0] for st in ol.steps if st.pattern == pat_id
+                        )
+                        if ref_count > 1 or first_step.repeat > 1:
+                            clone_p = _alloc_free_tid(pool, MAX_GT_PATTERNS - 1, used_pids)
+                            if clone_p is not None and pat_id in pool:
+                                pool[clone_p] = pool[pat_id].copy()
+                                used_pids.add(clone_p)
+                                if first_step.repeat > 1:
+                                    # Split repeat=R into (repeat=1 with tempo init) + (repeat=R-1 original)
+                                    first_step.repeat -= 1
+                                    out.order_lists[0][ch_try].steps.insert(
+                                        last_step_offsets[ch_try],
+                                        GoatOrderStep(pattern=clone_p, repeat=1, transpose=first_step.transpose),
+                                    )
+                                    first_step = out.order_lists[0][ch_try].steps[last_step_offsets[ch_try]]
+                                else:
+                                    first_step.pattern = clone_p
+                        tr0 = pool.get(first_step.pattern)
+                        if tr0 is not None and tr0.n_rows > 0:
+                            c0 = tr0.peek_cell(0)
+                            ok, nfx = _cell_has_free_effect_slot(out, out.subsongs[0], ch_try, c0, fx_spd)
+                            if ok:
+                                upd = c0.copy()
+                                upd.effects = nfx
+                                tr0.set_cell(0, upd)
+                                break
 
         if k == len(songs) - 1:
             for ch in range(n_ch):
@@ -2580,23 +2882,307 @@ def _concat_goattracker(
     return out
 
 
-def _simulate_lsdj_end_grooves(song: Song, sub_idx: int) -> list[int]:
-    """Simulate one non-looping pass of an LSDJ subsong and return each channel's ending groove index."""
-    end_g = [0, 0, 0, 0]
-    for step in song._simulate_playback_rows(
-        sub_idx,
-        max_loops=1,
-        max_steps=250_000,
-        include_cells=False,
-        include_raw_cells=True,
-        steady_state_loops=False,
-    ):
-        for ch, _o, _r, cell in step.raw_cells or ():
-            if 0 <= ch < 4 and cell.effects:
+def _concat_sf2(
+    songs: Sequence[Song],
+    resolved_subs: Sequence[tuple[int, Subsong]],
+    *,
+    gap_orders: int,
+    preserve_tempo: bool,
+    deduplicate_instruments: bool,
+) -> Song:
+    from .formats.sf2.instruments import MAX_SF2_SEQUENCE_EVENTS, SF2OrderStep
+    from .formats.sf2.song import SF2Song
+
+    out = songs[0].copy()
+    assert isinstance(out, SF2Song)
+    sub0_idx = resolved_subs[0][0]
+    out.order_lists = [out.order_lists[sub0_idx]]
+    out.subsongs = [out.subsongs[sub0_idx]]
+    out.auxiliary.song_names = [out.subsongs[0].name]
+    out.current_subsong = 0
+    out._orig_ol_snapshots.clear()
+    out._orig_seq_snapshots.clear()
+
+    # Copy Init row sub0_idx -> row 0 if sub0_idx != 0
+    init_tbl = out.get_table("Init")
+    if init_tbl is not None and sub0_idx != 0 and sub0_idx < len(init_tbl.rows):
+        init_tbl.rows[0] = list(init_tbl.rows[sub0_idx])
+
+    pool = out.sequences
+    max_seq_id = out.music_data.sequence_count - 1
+    used_sids: set[int] = {st.sequence for ol in out.order_lists[0] for st in ol.steps}
+    n_ch = out.music_data.track_count
+    silent_by_rows: dict[int, int] = {}
+
+    def _get_silent_seq(n_rows: int) -> int:
+        if n_rows in silent_by_rows:
+            return silent_by_rows[n_rows]
+        sid = _alloc_free_tid(pool, max_seq_id, used_sids)
+        if sid is None:
+            raise ValueError(f"SF2 sequence pool limit ({out.music_data.sequence_count}) exceeded during concatenation.")
+        pool[sid] = Track(n_rows)
+        used_sids.add(sid)
+        silent_by_rows[n_rows] = sid
+        return sid
+
+    def _pad_section_rows(sec_start_steps: list[int]) -> None:
+        ch_rows = [
+            sum(
+                pool[st.sequence].n_rows if st.sequence in pool else out.subsongs[0].n_rows
+                for st in out.order_lists[0][ch].steps[sec_start_steps[ch] :]
+            )
+            for ch in range(n_ch)
+        ]
+        target = max(ch_rows, default=0)
+        if target <= 0:
+            return
+        for ch in range(n_ch):
+            missing = target - ch_rows[ch]
+            while missing > 0:
+                chunk = min(MAX_SF2_SEQUENCE_EVENTS, missing)
+                out.order_lists[0][ch].steps.append(SF2OrderStep(sequence=_get_silent_seq(chunk), transpose=0))
+                missing -= chunk
+
+    def _alloc_sf2_tempo_cmd(target_groove: tuple[int, ...]) -> int | None:
+        """Allocate a Driver 11.02+ Td -- XX command pointing to ``target_groove`` in ``out``'s Tempo table."""
+        if out.driver_version < (11, 2, 0) or out.driver_version[0] != 11:
+            return None
+        tempo_tbl = out.get_table("Tempo")
+        cmd_tbl = out._get_commands_table()
+        if tempo_tbl is None or cmd_tbl is None or cmd_tbl.definition.column_count < 3:
+            return None
+        raw_pat = [((t - 1) & 0x7F) for t in target_groove] + [0x7F]
+        n_trows = len(tempo_tbl.rows)
+        t_idx: int | None = None
+        for i in range(n_trows - len(raw_pat) + 1):
+            if [tempo_tbl.rows[i + j][0] for j in range(len(raw_pat))] == raw_pat:
+                t_idx = i
+                break
+        if t_idx is None:
+            last_used = -1
+            for i, row in enumerate(tempo_tbl.rows):
+                if row and row[0] != 0:
+                    last_used = i
+            cand = last_used + 1
+            if cand + len(raw_pat) > n_trows:
+                return None
+            for j, bval in enumerate(raw_pat):
+                tempo_tbl.rows[cand + j] = [bval]
+            t_idx = cand
+
+        target_cmd = [0x0D, 0x00, t_idx]
+        for ci, crow in enumerate(cmd_tbl.rows):
+            if crow == target_cmd:
+                return ci
+        used_cmds = {
+            fx.param
+            for ol in out.order_lists[0]
+            for st in ol.steps
+            if st.sequence in pool
+            for _r, cell in pool[st.sequence].iter_nonempty()
+            for fx in _nonnull_effects(cell.effects)
+            if fx.code.upper() == "C" and fx.param is not None
+        }
+        for ci, crow in enumerate(cmd_tbl.rows):
+            if ci not in used_cmds and not any(crow):
+                cmd_tbl.rows[ci] = target_cmd
+                return ci
+        return None
+
+    def _inject_sf2_row0_cmd(step_offsets: list[int], cmd_idx: int) -> None:
+        fx = Effect("C", cmd_idx)
+        for ch_try in range(n_ch):
+            if step_offsets[ch_try] >= len(out.order_lists[0][ch_try].steps):
+                continue
+            st0 = out.order_lists[0][ch_try].steps[step_offsets[ch_try]]
+            tr0 = pool.get(st0.sequence)
+            if tr0 is None or tr0.n_rows <= 0:
+                continue
+            c0 = tr0.peek_cell(0)
+            if any(e.code.upper() == "C" for e in _nonnull_effects(c0.effects)):
+                continue
+            ref_cnt = sum(1 for ol in out.order_lists[0] for s in ol.steps if s.sequence == st0.sequence)
+            if ref_cnt > 1:
+                new_s = _alloc_free_tid(pool, max_seq_id, used_sids)
+                if new_s is None:
+                    continue
+                pool[new_s] = tr0.copy()
+                used_sids.add(new_s)
+                st0.sequence = new_s
+                tr0 = pool[new_s]
+            upd = tr0.peek_cell(0).copy()
+            fxs = list(_nonnull_effects(upd.effects))
+            fxs.insert(0, fx)
+            upd.effects = tuple(fxs[:2])
+            tr0.set_cell(0, upd)
+            return
+
+    _pad_section_rows([0] * n_ch)
+    prev_groove = out.get_tempo_groove(subsong=0)
+    last_step_offsets = [0] * n_ch
+
+    for k in range(1, len(songs)):
+        src = songs[k]
+        assert isinstance(src, SF2Song)
+        src_idx = resolved_subs[k][0]
+        ctx = _merge_assets(out, src, src_idx, deduplicate_instruments=deduplicate_instruments)
+
+        if gap_orders > 0:
+            gap_sid = _get_silent_seq(out.subsongs[0].n_rows)
+            for ch in range(n_ch):
+                for _ in range(gap_orders):
+                    out.order_lists[0][ch].steps.append(SF2OrderStep(sequence=gap_sid, transpose=0))
+
+        sec_start_steps = [len(out.order_lists[0][ch].steps) for ch in range(n_ch)]
+        last_step_offsets = list(sec_start_steps)
+        src_pool = src.sequences
+        sid_remap: dict[int, int] = {}
+
+        for ch in range(n_ch):
+            for st in src.order_lists[src_idx][ch].steps:
+                old_s = st.sequence
+                if old_s not in sid_remap:
+                    new_s = _alloc_free_tid(pool, max_seq_id, used_sids)
+                    if new_s is None:
+                        raise ValueError(
+                            f"SF2 sequence pool limit ({out.music_data.sequence_count}) exceeded during concatenation."
+                        )
+                    src_tr = src_pool.get(old_s)
+                    pool[new_s] = (
+                        _remap_track_copy(src_tr, ctx)
+                        if src_tr is not None
+                        else Track(out.subsongs[0].n_rows)
+                    )
+                    used_sids.add(new_s)
+                    sid_remap[old_s] = new_s
+                out.order_lists[0][ch].steps.append(
+                    SF2OrderStep(sequence=sid_remap[old_s], transpose=st.transpose)
+                )
+
+        _pad_section_rows(sec_start_steps)
+
+        cur_groove = src.get_tempo_groove(subsong=src_idx)
+        if preserve_tempo and cur_groove != prev_groove:
+            cmd_i = _alloc_sf2_tempo_cmd(cur_groove)
+            if cmd_i is not None:
+                _inject_sf2_row0_cmd(sec_start_steps, cmd_i)
+        prev_groove = cur_groove
+
+        if k == len(songs) - 1:
+            for ch in range(n_ch):
+                src_ol = src.order_lists[src_idx][ch]
+                if src_ol.loop_step is None:
+                    out.order_lists[0][ch].loop_step = None
+                else:
+                    out.order_lists[0][ch].loop_step = min(
+                        last_step_offsets[ch] + src_ol.loop_step,
+                        max(0, len(out.order_lists[0][ch].steps) - 1),
+                    )
+
+    out.sync_orders_from_order_lists(subsong=0)
+    return out
+
+
+def _simulate_lsdj_slice_state(
+    proj: Any,
+    start_ch: Sequence[int],
+    end_ch: Sequence[int],
+    init_g_ch: Sequence[int],
+    init_gpos_ch: Sequence[int],
+) -> tuple[list[int], list[int], list[int], list[tuple[int, int, int, int] | None]]:
+    """Simulate each LSDJ channel independently across song rows ``[start_ch[ch], end_ch[ch])``.
+
+    Returns ``(ch_ticks, end_g, end_gpos, last_loc)`` where ``last_loc[ch]`` is
+    ``(song_row, chain_step_idx, phrase_row, row_ticks)`` of the last executed row on ``ch``.
+    """
+    from .formats.lsdj.song import _active_groove_ticks
+
+    groove_tables = [_active_groove_ticks(g) for g in proj.grooves]
+    ch_ticks = [0, 0, 0, 0]
+    end_g = [init_g_ch[c] & 0x1F for c in range(4)]
+    end_gpos = [init_gpos_ch[c] for c in range(4)]
+    last_loc: list[tuple[int, int, int, int] | None] = [None, None, None, None]
+
+    for ch in range(4):
+        # Flatten chain steps in [start_ch[ch], end_ch[ch]) as (song_row, step_idx, phrase_id)
+        steps: list[tuple[int, int, int]] = []
+        for sr in range(start_ch[ch], end_ch[ch]):
+            cid = proj.song_chains[sr][ch]
+            if cid is None:
+                break
+            for st_i, st in enumerate(proj.chains[cid].steps):
+                if st.phrase is None:
+                    break
+                steps.append((sr, st_i, st.phrase))
+        if not steps:
+            continue
+
+        g_idx = end_g[ch]
+        g_tbl = groove_tables[g_idx] if g_idx < len(groove_tables) else (6,)
+        g_pos = end_gpos[ch] % len(g_tbl)
+        s_idx = 0
+        r_pos = 0
+        hop_src_row = -1
+        hop_rem = 0
+        ticks = 0
+        guard = 0
+        max_guard = max(2048, len(steps) * 512)
+
+        while s_idx < len(steps) and guard < max_guard:
+            guard += 1
+            sr, st_i, pid = steps[s_idx]
+            tr = proj.phrases.get(pid)
+            cell = None if tr is None else tr._peek_fast(r_pos)
+            hop_param: int | None = None
+            if cell is not None and cell.effects:
+                for fx in cell.effects:
+                    if fx is not None and fx.code.upper() == "H" and fx.param is not None:
+                        hop_param = fx.param
+            if hop_param is not None:
+                if hop_param == 0xFF:
+                    break
+                hi = (hop_param >> 4) & 0x0F
+                lo = hop_param & 0x0F
+                if hi == 0:
+                    s_idx += 1
+                    r_pos = lo
+                    hop_src_row = -1
+                    hop_rem = 0
+                    continue
+                if hop_src_row != r_pos:
+                    hop_src_row = r_pos
+                    hop_rem = hi
+                if hop_rem > 0:
+                    hop_rem -= 1
+                    r_pos = lo
+                    continue
+                hop_src_row = -1
+
+            if cell is not None and cell.effects:
                 for fx in cell.effects:
                     if fx is not None and fx.code.upper() == "G" and fx.param is not None:
-                        end_g[ch] = fx.param & 0x1F
-    return end_g
+                        g_new = fx.param & 0x1F
+                        if g_new != g_idx:
+                            g_idx = g_new
+                            g_tbl = groove_tables[g_idx] if g_idx < len(groove_tables) else (6,)
+                            g_pos = 0
+
+            row_t = g_tbl[g_pos % len(g_tbl)]
+            ticks += row_t
+            last_loc[ch] = (sr, st_i, r_pos, row_t)
+            g_pos = (g_pos + 1) % len(g_tbl)
+            r_pos += 1
+            if r_pos >= 16:
+                r_pos = 0
+                s_idx += 1
+                hop_src_row = -1
+                hop_rem = 0
+
+        ch_ticks[ch] = ticks
+        end_g[ch] = g_idx
+        end_gpos[ch] = g_pos
+
+    return ch_ticks, end_g, end_gpos, last_loc
 
 
 def _concat_lsdj(
@@ -2607,8 +3193,14 @@ def _concat_lsdj(
     preserve_tempo: bool,
     deduplicate_instruments: bool = False,
 ) -> Song:
-    from .formats.lsdj.instruments import LSDJ_CHAIN_COUNT, LSDJ_PHRASE_COUNT, LSDJ_SONG_ROW_COUNT
-    from .formats.lsdj.song import LSDJSong
+    from .formats.lsdj.instruments import (
+        LSDJ_CHAIN_COUNT,
+        LSDJ_GROOVE_COUNT,
+        LSDJ_GROOVE_LENGTH,
+        LSDJ_PHRASE_COUNT,
+        LSDJ_SONG_ROW_COUNT,
+    )
+    from .formats.lsdj.song import LSDJSong, _active_groove_ticks
 
     src0 = songs[0]
     assert isinstance(src0, LSDJSong)
@@ -2619,6 +3211,29 @@ def _concat_lsdj(
     out.subsongs[0].channel_names = list(src0.subsongs[sub0_idx].channel_names)
 
     dproj = out._projects[0]
+
+    # Upgrade output format_version to max across all inputs so cross-version concat (e.g. v7 + v22)
+    # never truncates v11+ ADSR fields or mis-encodes v16+ wave/synth nibbles on save/reload!
+    target_fmt_ver = max(
+        songs[i]._projects[resolved_subs[i][0]].format_version  # type: ignore[attr-defined]
+        for i in range(len(songs))
+    )
+    if dproj.format_version < target_fmt_ver:
+        from .formats.lsdj.instruments import LSDJInstrument
+
+        old_ver = dproj.format_version
+        dproj.format_version = target_fmt_ver
+        for idx_i, inst in enumerate(dproj.instruments):
+            inst._raw_bytes = b""
+            inst._adsr_speed_bits = 4 if target_fmt_ver >= 13 else 3
+            if inst.instrument_type == "wave" and old_ver < 16 <= target_fmt_ver:
+                inst.wave = (inst.synth << 4) | (inst.wave & 0x0F)
+            dproj.instruments[idx_i] = LSDJInstrument.from_raw_bytes(
+                inst.to_raw_bytes(format_version=target_fmt_ver),
+                name=inst.name,
+                allocated=inst.allocated,
+                format_version=target_fmt_ver,
+            )
 
     def _channel_active_rows(proj_obj: Any, ch: int) -> int:
         r = 0
@@ -2677,6 +3292,44 @@ def _concat_lsdj(
     free_pids = [pid for pid in range(LSDJ_PHRASE_COUNT) if pid not in dproj.phrases]
     shared_empty_pid: int | None = None
     silent_chain_by_steps: dict[int, int] = {}
+    hop_silent_chain_by_rows: dict[int, int] = {}
+    reserved_grooves: set[int] = {0}
+
+    def _used_grooves_in_dproj() -> set[int]:
+        used_g = set(reserved_grooves)
+        for tr_obj in dproj.phrases.values():
+            for _r_g, cell_g in tr_obj.iter_nonempty():
+                for fx_g in _nonnull_effects(cell_g.effects):
+                    if fx_g.code.upper() == "G" and fx_g.param is not None:
+                        used_g.add(fx_g.param & 0x1F)
+        for tbl_g in dproj.tables:
+            if tbl_g.allocated:
+                for st_g in tbl_g.steps:
+                    if st_g.cmd1.upper() == "G":
+                        used_g.add(st_g.val1 & 0x1F)
+                    if st_g.cmd2.upper() == "G":
+                        used_g.add(st_g.val2 & 0x1F)
+        return used_g
+
+    def _alloc_groove_pattern(ticks_seq: Sequence[int]) -> int | None:
+        if not ticks_seq or len(ticks_seq) > LSDJ_GROOVE_LENGTH:
+            return None
+        if any(t < 1 or t > 0x0F for t in ticks_seq):
+            return None
+        padded = list(ticks_seq) + [0] * (LSDJ_GROOVE_LENGTH - len(ticks_seq))
+        target_tup = _active_groove_ticks(padded)
+        used_g = _used_grooves_in_dproj()
+        for gi in sorted(used_g):
+            if gi < len(dproj.grooves) and _active_groove_ticks(dproj.grooves[gi]) == target_tup:
+                return gi
+        for gi in range(1, LSDJ_GROOVE_COUNT):
+            if gi not in used_g:
+                while len(dproj.grooves) <= gi:
+                    dproj.grooves.append([6, 6] + [0] * (LSDJ_GROOVE_LENGTH - 2))
+                dproj.grooves[gi] = padded
+                reserved_grooves.add(gi)
+                return gi
+        return None
 
     def _get_silent_chain(n_steps: int) -> int:
         nonlocal shared_empty_pid
@@ -2698,49 +3351,140 @@ def _concat_lsdj(
         silent_chain_by_steps[n_steps] = cid
         return cid
 
-    def _chain_step_count(proj_obj: Any, cid: int) -> int:
-        return max(1, len(proj_obj.chains[cid].active_steps()))
+    def _get_hop_silent_chain(n_rows: int) -> int:
+        """Return a 1-step silent chain whose phrase executes exactly ``n_rows`` (``1..15``) via ``H00``."""
+        assert 1 <= n_rows <= 15
+        if n_rows in hop_silent_chain_by_rows:
+            return hop_silent_chain_by_rows[n_rows]
+        if not free_pids:
+            raise ValueError("LSDJ phrase bank full during concatenation.")
+        if not free_cids:
+            raise ValueError("LSDJ chain bank full during concatenation.")
+        pid = free_pids.pop(0)
+        tr_hop = Track(16)
+        tr_hop.set_cell(n_rows, Cell(effects=(Effect("H", 0x00),)))
+        dproj.phrases[pid] = tr_hop
+        dproj.phrase_allocated[pid] = True
+        cid = free_cids.pop(0)
+        dproj.chains[cid].steps[0].phrase = pid
+        dproj.chains[cid].allocated = True
+        hop_silent_chain_by_rows[n_rows] = cid
+        return cid
 
-    def _pad_section_channels_exact(sec_start_ch: list[int], cur_ch: list[int]) -> None:
-        """Pad every ever-active channel in ``[sec_start_ch[ch], cur_ch[ch])`` to exact phrase-step lockstep."""
-        ch_steps = [
-            sum(
-                _chain_step_count(dproj, cid)
-                for r_i in range(sec_start_ch[ch], cur_ch[ch])
-                if (cid := dproj.song_chains[r_i][ch]) is not None
-            )
-            if ever_active_ch[ch]
-            else 0
-            for ch in range(4)
-        ]
-        target_steps = max(ch_steps, default=0)
-        if target_steps <= 0:
-            return
+    def _pad_section_channels_exact(
+        sec_start_ch: list[int],
+        cur_ch: list[int],
+        init_g_ch: Sequence[int],
+        init_gpos_ch: Sequence[int],
+    ) -> tuple[list[int], list[int], list[tuple[int, int, int, int] | None]]:
+        """Pad every ever-active channel in ``[sec_start_ch[ch], cur_ch[ch])`` to exact tick lockstep."""
+        ch_ticks, end_g, end_gpos, last_loc = _simulate_lsdj_slice_state(
+            dproj, sec_start_ch, cur_ch, init_g_ch, init_gpos_ch
+        )
+        target_ticks = max((ch_ticks[ch] for ch in range(4) if ever_active_ch[ch]), default=0)
+        if target_ticks <= 0:
+            return end_g, end_gpos, last_loc
+
+        padded_any = False
         for ch in range(4):
             if not ever_active_ch[ch]:
                 continue
-            missing = target_steps - ch_steps[ch]
+            missing = target_ticks - ch_ticks[ch]
+            if missing <= 0:
+                continue
+            padded_any = True
+            g_tbl = _active_groove_ticks(dproj.grooves[end_g[ch]])
+            g_pos = end_gpos[ch] % len(g_tbl)
+            full_phrases = 0
+
+            def _flush_full_phrases() -> None:
+                nonlocal full_phrases
+                while full_phrases > 0:
+                    chunk = min(16, full_phrases)
+                    if cur_ch[ch] >= LSDJ_SONG_ROW_COUNT:
+                        raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
+                    dproj.song_chains[cur_ch[ch]][ch] = _get_silent_chain(chunk)
+                    cur_ch[ch] += 1
+                    full_phrases -= chunk
+
             while missing > 0:
-                chunk = min(16, missing)
+                cum = [0]
+                for r_i in range(16):
+                    cum.append(cum[-1] + g_tbl[(g_pos + r_i) % len(g_tbl)])
+                if missing >= cum[16]:
+                    full_phrases += 1
+                    missing -= cum[16]
+                    g_pos = (g_pos + 16) % len(g_tbl)
+                    continue
+                _flush_full_phrases()
+                exact_r = next((r_i for r_i in range(1, 16) if cum[r_i] == missing), None)
+                if exact_r is not None:
+                    if cur_ch[ch] >= LSDJ_SONG_ROW_COUNT:
+                        raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
+                    dproj.song_chains[cur_ch[ch]][ch] = _get_hop_silent_chain(exact_r)
+                    cur_ch[ch] += 1
+                    missing = 0
+                    g_pos = (g_pos + exact_r) % len(g_tbl)
+                    break
+                # Sub-row tick remainder (different grooves across channels): synthesize an exact
+                # custom padding groove (1..15 ticks per row) with H00 right after those rows!
+                rem_steps: list[int] = []
+                rem_left = missing
+                while rem_left > 0 and len(rem_steps) < 15:
+                    step_t = min(15, rem_left)
+                    rem_steps.append(step_t)
+                    rem_left -= step_t
+                custom_g = _alloc_groove_pattern(rem_steps) if rem_left == 0 else None
+                if custom_g is not None:
+                    if not free_pids or not free_cids:
+                        raise ValueError("LSDJ phrase/chain bank full during concatenation.")
+                    if cur_ch[ch] >= LSDJ_SONG_ROW_COUNT:
+                        raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
+                    pid_c = free_pids.pop(0)
+                    tr_c = Track(16)
+                    tr_c.set_cell(0, Cell(effects=(Effect("G", custom_g),)))
+                    if len(rem_steps) < 16:
+                        tr_c.set_cell(len(rem_steps), Cell(effects=(Effect("H", 0x00),)))
+                    dproj.phrases[pid_c] = tr_c
+                    dproj.phrase_allocated[pid_c] = True
+                    cid_c = free_cids.pop(0)
+                    dproj.chains[cid_c].steps[0].phrase = pid_c
+                    dproj.chains[cid_c].allocated = True
+                    dproj.song_chains[cur_ch[ch]][ch] = cid_c
+                    cur_ch[ch] += 1
+                    end_g[ch] = custom_g
+                    g_tbl = _active_groove_ticks(dproj.grooves[custom_g])
+                    g_pos = 0
+                    missing = 0
+                    break
+                # Fallback: closest row count <= missing (at least 1 row)
+                best_r = max((r_i for r_i in range(1, 16) if cum[r_i] <= missing), default=1)
                 if cur_ch[ch] >= LSDJ_SONG_ROW_COUNT:
                     raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
-                dproj.song_chains[cur_ch[ch]][ch] = _get_silent_chain(chunk)
+                dproj.song_chains[cur_ch[ch]][ch] = _get_hop_silent_chain(best_r)
                 cur_ch[ch] += 1
-                missing -= chunk
+                missing = 0
+                g_pos = (g_pos + best_r) % len(g_tbl)
+                break
+            _flush_full_phrases()
 
-    def _write_lsdj_row0_fx(sec_row_ch: list[int], ch: int, fx: Effect) -> bool:
-        """Copy-on-write clone chain & phrase at ``(sec_row_ch[ch], ch)`` if shared, and set row-0 effect ``fx``."""
-        r_c = sec_row_ch[ch]
-        if r_c >= LSDJ_SONG_ROW_COUNT:
+        if padded_any:
+            _, end_g, end_gpos, last_loc = _simulate_lsdj_slice_state(
+                dproj, sec_start_ch, cur_ch, init_g_ch, init_gpos_ch
+            )
+        return end_g, end_gpos, last_loc
+
+    def _write_lsdj_cell_fx(song_row: int, ch: int, step_idx: int, phrase_row: int, fx: Effect) -> bool:
+        """Copy-on-write clone chain & phrase at ``(song_row, ch, step_idx)`` if shared, and set ``fx`` at ``phrase_row``."""
+        if song_row < 0 or song_row >= LSDJ_SONG_ROW_COUNT or not (0 <= step_idx < 16) or not (0 <= phrase_row < 16):
             return False
-        ch_cid = dproj.song_chains[r_c][ch]
+        ch_cid = dproj.song_chains[song_row][ch]
         if ch_cid is None:
             return False
-        p0 = dproj.chains[ch_cid].steps[0].phrase
+        p0 = dproj.chains[ch_cid].steps[step_idx].phrase
         if p0 is None or p0 not in dproj.phrases:
             return False
         tr0 = dproj.phrases[p0]
-        # Clone chain & phrase if referenced elsewhere so fx doesn't leak onto later repeats!
         c_refs = sum(
             1
             for r_i in range(LSDJ_SONG_ROW_COUNT)
@@ -2753,7 +3497,7 @@ def _concat_lsdj(
             nc0 = free_cids.pop(0)
             dproj.chains[nc0] = dproj.chains[ch_cid].copy()
             dproj.chains[nc0].allocated = True
-            dproj.song_chains[r_c][ch] = nc0
+            dproj.song_chains[song_row][ch] = nc0
             ch_cid = nc0
         p_refs = sum(
             1
@@ -2768,104 +3512,238 @@ def _concat_lsdj(
             np0 = free_pids.pop(0)
             dproj.phrases[np0] = tr0.copy()
             dproj.phrase_allocated[np0] = True
-            dproj.chains[ch_cid].steps[0].phrase = np0
+            dproj.chains[ch_cid].steps[step_idx].phrase = np0
             p0 = np0
             tr0 = dproj.phrases[p0]
-        upd = tr0.peek_cell(0).copy()
+        upd = tr0.peek_cell(phrase_row).copy()
         upd.effects = (fx,)
-        tr0.set_cell(0, upd)
+        tr0.set_cell(phrase_row, upd)
         return True
 
-    def _inject_lsdj_row0_grooves(
+    def _write_lsdj_row0_fx(sec_row_ch: list[int], ch: int, fx: Effect) -> bool:
+        return _write_lsdj_cell_fx(sec_row_ch[ch], ch, 0, 0, fx)
+
+    def _peek_lsdj_cell(song_row: int, ch: int, step_idx: int, phrase_row: int) -> Cell | None:
+        if song_row < 0 or song_row >= LSDJ_SONG_ROW_COUNT or not (0 <= step_idx < 16) or not (0 <= phrase_row < 16):
+            return None
+        cid = dproj.song_chains[song_row][ch]
+        if cid is None:
+            return None
+        pid = dproj.chains[cid].steps[step_idx].phrase
+        if pid is None or pid not in dproj.phrases:
+            return None
+        return dproj.phrases[pid].peek_cell(phrase_row)
+
+    def _plan_bridge_groove(
+        ch: int,
         sec_row_ch: list[int],
         target_g0: int,
-        prev_end_groove_ch: Sequence[int],
-    ) -> None:
-        """Ensure every active channel enters ``sec_row_ch`` with groove ``target_g0`` unless row 0 sets ``Gxx``."""
-        for ch in range(4):
-            if not ever_active_ch[ch] or prev_end_groove_ch[ch] == target_g0:
-                continue
-            r_c = sec_row_ch[ch]
-            cc = dproj.song_chains[r_c][ch] if r_c < LSDJ_SONG_ROW_COUNT else None
-            if cc is None:
-                continue
-            pp = dproj.chains[cc].steps[0].phrase
-            if pp is None or pp not in dproj.phrases:
-                continue
-            fxs = _nonnull_effects(dproj.phrases[pp].peek_cell(0).effects)
-            if any(fx.code.upper() == "G" for fx in fxs):
-                continue
-            if not fxs:
-                _write_lsdj_row0_fx(sec_row_ch, ch, Effect("G", target_g0 & 0x1F))
+        prev_end_g: int,
+        prev_end_gpos: int,
+        prev_last_loc: tuple[int, int, int, int] | None,
+    ) -> tuple[bool, int, list[int] | None, list[int]] | None:
+        """Plan an exact zero-drift groove transition around an occupied row-0 cell on channel ``ch``.
 
-    def _inject_lsdj_row0_tempo(
+        Returns ``(needs_prev_bridge, r_fix, bridge_ticks_or_none, rot_target_ticks)`` or ``None``.
+        """
+        tgt_tbl = list(_active_groove_ticks(dproj.grooves[target_g0]))
+        prev_tbl = list(_active_groove_ticks(dproj.grooves[prev_end_g]))
+        m = len(tgt_tbl)
+        r_c = sec_row_ch[ch]
+        cid = dproj.song_chains[r_c][ch] if r_c < LSDJ_SONG_ROW_COUNT else None
+        if cid is None:
+            return None
+        pid = dproj.chains[cid].steps[0].phrase
+        if pid is None or pid not in dproj.phrases:
+            return None
+        tr0 = dproj.phrases[pid]
+
+        # Collect candidate free rows r_fix in 1..15 BEFORE any Hxx or Gxx on phrase 0.
+        free_rows: list[int] = []
+        for r_i in range(1, 16):
+            c_i = tr0.peek_cell(r_i)
+            fxs_i = _nonnull_effects(c_i.effects)
+            if any(fx.code.upper() in ("H", "G") for fx in fxs_i):
+                break
+            if not fxs_i:
+                free_rows.append(r_i)
+        if not free_rows:
+            return None
+
+        # Prefer a row aligned with target groove period (so target_g0 itself can be reused without a new slot!).
+        ordered_rows = [r_i for r_i in free_rows if r_i % m == 0] + [r_i for r_i in free_rows if r_i % m != 0]
+
+        # Case 1: prev groove's next step ALREADY matches target_g0[0] -> no edit needed on prev section!
+        if prev_tbl[prev_end_gpos % len(prev_tbl)] == tgt_tbl[0]:
+            for r_fix in ordered_rows:
+                # Check rows 1..r_fix-1 also match prev_tbl continuation
+                if all(
+                    prev_tbl[(prev_end_gpos + off) % len(prev_tbl)] == tgt_tbl[off % m]
+                    for off in range(r_fix)
+                ):
+                    shift = r_fix % m
+                    rot = tgt_tbl[shift:] + tgt_tbl[:shift]
+                    return False, r_fix, None, rot
+
+        # Case 2: write a bridge groove [prev_last_ticks, tgt[0], ..., tgt[r_fix - 1]] on prev section's
+        # last played row (if its effect slot is empty), then switch to rotated target_g0 on row r_fix!
+        if prev_last_loc is not None:
+            p_sr, p_st, p_row, p_ticks = prev_last_loc
+            prev_c = _peek_lsdj_cell(p_sr, ch, p_st, p_row)
+            if prev_c is not None and not _nonnull_effects(prev_c.effects) and 1 <= p_ticks <= 0x0F:
+                for r_fix in ordered_rows:
+                    if 1 + r_fix <= LSDJ_GROOVE_LENGTH:
+                        bridge = [p_ticks] + [tgt_tbl[off % m] for off in range(r_fix)]
+                        shift = r_fix % m
+                        rot = tgt_tbl[shift:] + tgt_tbl[:shift]
+                        return True, r_fix, bridge, rot
+        return None
+
+    def _apply_bridge_groove(
+        ch: int,
         sec_row_ch: list[int],
-        t_byte: int,
+        target_g0: int,
+        prev_end_g: int,
+        prev_end_gpos: int,
+        prev_last_loc: tuple[int, int, int, int] | None,
+    ) -> bool:
+        plan = _plan_bridge_groove(ch, sec_row_ch, target_g0, prev_end_g, prev_end_gpos, prev_last_loc)
+        if plan is None:
+            return False
+        needs_prev_bridge, r_fix, bridge_ticks, rot_ticks = plan
+        tgt_tbl = list(_active_groove_ticks(dproj.grooves[target_g0]))
+        rot_g = target_g0 if rot_ticks == tgt_tbl else _alloc_groove_pattern(rot_ticks)
+        if rot_g is None:
+            return False
+        if needs_prev_bridge:
+            assert prev_last_loc is not None and bridge_ticks is not None
+            bridge_g = _alloc_groove_pattern(bridge_ticks)
+            if bridge_g is None:
+                return False
+            p_sr, p_st, p_row, _ = prev_last_loc
+            if not _write_lsdj_cell_fx(p_sr, ch, p_st, p_row, Effect("G", bridge_g & 0x1F)):
+                return False
+        return _write_lsdj_cell_fx(sec_row_ch[ch], ch, 0, r_fix, Effect("G", rot_g & 0x1F))
+
+    def _inject_lsdj_boundary_tempo_and_grooves(
+        sec_row_ch: list[int],
         *,
+        target_g0: int,
+        target_bpm: int,
+        prev_end_bpm: int,
         prev_end_groove_ch: Sequence[int],
+        prev_end_gpos_ch: Sequence[int],
+        prev_last_loc_ch: Sequence[tuple[int, int, int, int] | None],
+        strict: bool,
     ) -> None:
-        """Inject ``T<t_byte>`` on row 0 of the section starting at ``sec_row_ch[ch]``."""
-        # Skip if row 0 of this section already sets Txx on any channel.
-        for ch_c in range(4):
-            if not ever_active_ch[ch_c]:
-                continue
-            r_c = sec_row_ch[ch_c]
-            cc = dproj.song_chains[r_c][ch_c] if r_c < LSDJ_SONG_ROW_COUNT else None
-            if cc is None:
-                continue
-            pp = dproj.chains[cc].steps[0].phrase
-            if pp is not None and pp in dproj.phrases:
-                c0 = dproj.phrases[pp]._peek_fast(0)
+        """Jointly inject global ``Txx`` and per-channel ``Gxx`` resets at a section boundary without self-collision."""
+        tgt_tbl = _active_groove_ticks(dproj.grooves[target_g0])
+        need_tempo = target_bpm != prev_end_bpm
+        if need_tempo:
+            for ch_c in range(4):
+                if not ever_active_ch[ch_c]:
+                    continue
+                c0 = _peek_lsdj_cell(sec_row_ch[ch_c], ch_c, 0, 0)
                 if c0 is not None and any(fx.code.upper() == "T" for fx in _nonnull_effects(c0.effects)):
-                    return
+                    need_tempo = False
+                    break
 
-        # Pass 1: prefer any active channel whose row-0 cell has no effect!
+        need_g_ch = [False, False, False, False]
+        row0_fxs_ch: list[tuple[Effect, ...]] = [(), (), (), ()]
         for ch in range(4):
             if not ever_active_ch[ch]:
                 continue
-            r_c = sec_row_ch[ch]
-            cc = dproj.song_chains[r_c][ch] if r_c < LSDJ_SONG_ROW_COUNT else None
-            if cc is None:
+            c0 = _peek_lsdj_cell(sec_row_ch[ch], ch, 0, 0)
+            if c0 is None:
                 continue
-            pp = dproj.chains[cc].steps[0].phrase
-            if pp is None or pp not in dproj.phrases:
+            fxs0 = _nonnull_effects(c0.effects)
+            row0_fxs_ch[ch] = fxs0
+            if any(fx.code.upper() == "G" for fx in fxs0):
                 continue
-            if not _nonnull_effects(dproj.phrases[pp].peek_cell(0).effects):
-                if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("T", t_byte)):
-                    return
+            prev_tbl = _active_groove_ticks(dproj.grooves[prev_end_groove_ch[ch]])
+            same_groove = prev_end_groove_ch[ch] == target_g0 or prev_tbl == tgt_tbl
+            same_phase = (prev_end_gpos_ch[ch] % len(tgt_tbl)) == 0 or len(tgt_tbl) == 1
+            if not (same_groove and same_phase):
+                need_g_ch[ch] = True
 
-        # Pass 2: fallback — replace a genuinely redundant Gxx on channel ch ONLY when channel ch
-        # actually ended the previous section on that exact same groove index!
+        # Step 1: Place global Txx FIRST on the least-conflicting channel so Gxx never starves Txx!
+        if need_tempo:
+            t_byte = target_bpm & 0xFF
+            placed_tempo = False
+            # Priority 1: empty row-0 channel that does NOT need a groove reset
+            for ch in range(4):
+                if ever_active_ch[ch] and not need_g_ch[ch] and not row0_fxs_ch[ch]:
+                    if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("T", t_byte)):
+                        row0_fxs_ch[ch] = (Effect("T", t_byte),)
+                        placed_tempo = True
+                        break
+            # Priority 2: channel with a genuinely redundant Gxx (same groove & phase as incoming)
+            if not placed_tempo:
+                for ch in range(4):
+                    if not ever_active_ch[ch] or need_g_ch[ch]:
+                        continue
+                    fxs0 = row0_fxs_ch[ch]
+                    if (
+                        len(fxs0) == 1
+                        and fxs0[0].code.upper() == "G"
+                        and fxs0[0].param is not None
+                        and (fxs0[0].param & 0x1F) == prev_end_groove_ch[ch]
+                    ):
+                        if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("T", t_byte)):
+                            row0_fxs_ch[ch] = (Effect("T", t_byte),)
+                            placed_tempo = True
+                            break
+            # Priority 3: empty row-0 channel that ALSO needs a groove reset, if bridge-groove can handle it!
+            if not placed_tempo:
+                for ch in range(4):
+                    if ever_active_ch[ch] and need_g_ch[ch] and not row0_fxs_ch[ch]:
+                        if (
+                            _plan_bridge_groove(
+                                ch,
+                                sec_row_ch,
+                                target_g0,
+                                prev_end_groove_ch[ch],
+                                prev_end_gpos_ch[ch],
+                                prev_last_loc_ch[ch],
+                            )
+                            is not None
+                        ):
+                            if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("T", t_byte)):
+                                row0_fxs_ch[ch] = (Effect("T", t_byte),)
+                                placed_tempo = True
+                                break
+            if not placed_tempo and strict:
+                raise ValueError(
+                    f"Cannot inject LSDJ tempo command T{t_byte:02X} at section boundary: "
+                    "all active channels have non-redundant row-0 effects."
+                )
+
+        # Step 2: Inject per-channel Gxx resets (direct on empty row 0, or bridge groove around occupied row 0).
         for ch in range(4):
-            if not ever_active_ch[ch]:
+            if not need_g_ch[ch]:
                 continue
-            r_c = sec_row_ch[ch]
-            cc = dproj.song_chains[r_c][ch] if r_c < LSDJ_SONG_ROW_COUNT else None
-            if cc is None:
-                continue
-            pp = dproj.chains[cc].steps[0].phrase
-            if pp is None or pp not in dproj.phrases:
-                continue
-            fxs = _nonnull_effects(dproj.phrases[pp].peek_cell(0).effects)
-            if (
-                len(fxs) == 1
-                and fxs[0].code.upper() == "G"
-                and fxs[0].param is not None
-                and (fxs[0].param & 0x1F) == prev_end_groove_ch[ch]
+            if not row0_fxs_ch[ch]:
+                if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("G", target_g0 & 0x1F)):
+                    continue
+            if _apply_bridge_groove(
+                ch,
+                sec_row_ch,
+                target_g0,
+                prev_end_groove_ch[ch],
+                prev_end_gpos_ch[ch],
+                prev_last_loc_ch[ch],
             ):
-                if _write_lsdj_row0_fx(sec_row_ch, ch, Effect("T", t_byte)):
-                    return
+                continue
+            if strict:
+                raise ValueError(
+                    f"Cannot inject LSDJ groove reset G{target_g0:02X} on channel {ch} at section boundary: "
+                    "row 0 is occupied and no bridge-groove transition slot is available."
+                )
 
-        raise ValueError(
-            f"Cannot inject LSDJ tempo command T{t_byte:02X} at section boundary: "
-            "all active channels have non-redundant row-0 effects."
-        )
-
-    # Pad section 0 to exact phrase-step lockstep across all ever-active channels!
-    _pad_section_channels_exact([0, 0, 0, 0], cursor_ch)
-
-    # Track per-channel active groove index (in dproj's groove table) across sections!
-    cur_end_groove_ch = _simulate_lsdj_end_grooves(songs[0], resolved_subs[0][0])
+    # Pad section 0 to exact tick lockstep across all ever-active channels!
+    cur_end_groove_ch, cur_end_gpos_ch, cur_last_loc_ch = _pad_section_channels_exact(
+        [0, 0, 0, 0], cursor_ch, [0, 0, 0, 0], [0, 0, 0, 0]
+    )
 
     for k in range(1, len(songs)):
         src = songs[k]
@@ -2873,8 +3751,12 @@ def _concat_lsdj(
         s_idx = resolved_subs[k][0]
         sproj = src._projects[s_idx]
         ctx = _merge_assets(out, src, s_idx, deduplicate_instruments=deduplicate_instruments)
+        target_g0 = ctx.groove_remap.get(0, 0)
+        reserved_grooves.add(target_g0)
+        reserved_grooves.update(ctx.groove_remap.values())
 
         if gap_orders > 0:
+            gap_start_ch = list(cursor_ch)
             gap_cid = _get_silent_chain(1)
             for ch in range(4):
                 if not ever_active_ch[ch]:
@@ -2884,6 +3766,21 @@ def _concat_lsdj(
                 for _ in range(gap_orders):
                     dproj.song_chains[cursor_ch[ch]][ch] = gap_cid
                     cursor_ch[ch] += 1
+            # Normalize every active channel's groove on row 0 of the gap chain so gap chains stay
+            # in exact lockstep across channels and enter section k already on target_g0!
+            if preserve_tempo:
+                tgt_tbl_gap = _active_groove_ticks(dproj.grooves[target_g0])
+                for ch in range(4):
+                    if not ever_active_ch[ch]:
+                        continue
+                    prev_tbl_gap = _active_groove_ticks(dproj.grooves[cur_end_groove_ch[ch]])
+                    if cur_end_groove_ch[ch] != target_g0 or (
+                        len(tgt_tbl_gap) > 1 and (cur_end_gpos_ch[ch] % len(prev_tbl_gap)) != 0
+                    ):
+                        _write_lsdj_row0_fx(gap_start_ch, ch, Effect("G", target_g0 & 0x1F))
+            _, cur_end_groove_ch, cur_end_gpos_ch, cur_last_loc_ch = _simulate_lsdj_slice_state(
+                dproj, gap_start_ch, cursor_ch, cur_end_groove_ch, cur_end_gpos_ch
+            )
 
         is_final = k == len(songs) - 1
         c_remap: dict[int, int] = {}
@@ -2939,46 +3836,47 @@ def _concat_lsdj(
                 dproj.song_chains[cursor_ch[ch]][ch] = c_remap[old_c]
                 cursor_ch[ch] += 1
 
-        # Pad ALL sections (INCLUDING the final section!) to exact phrase-step lockstep across ever-active channels!
-        _pad_section_channels_exact(sec_start_ch, cursor_ch)
+        # Pad ALL sections (INCLUDING the final section!) to exact tick lockstep across ever-active channels!
+        # Simulate using target_g0 entry state when preserve_tempo=True (since groove reset runs at section boundary).
+        entry_g_ch = [target_g0 if preserve_tempo else cur_end_groove_ch[c] for c in range(4)]
+        entry_gpos_ch = [0 if preserve_tempo else cur_end_gpos_ch[c] for c in range(4)]
+        next_end_g_ch, next_end_gpos_ch, next_last_loc_ch = _pad_section_channels_exact(
+            sec_start_ch, cursor_ch, entry_g_ch, entry_gpos_ch
+        )
 
-        target_g0 = ctx.groove_remap.get(0, 0)
-        # Inject section k groove resets (per-channel) and tempo (global) against previous section's ending state!
+        # Jointly inject section k tempo (global) and groove resets (per-channel) without self-collision!
         if preserve_tempo:
-            _inject_lsdj_row0_grooves(sec_start_ch, target_g0, cur_end_groove_ch)
             _, _, prev_end_hz, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
             prev_end_bpm = round(prev_end_hz / 0.4)
-            if sproj.tempo != prev_end_bpm:
-                _inject_lsdj_row0_tempo(
-                    sec_start_ch,
-                    sproj.tempo & 0xFF,
-                    prev_end_groove_ch=cur_end_groove_ch,
-                )
+            _inject_lsdj_boundary_tempo_and_grooves(
+                sec_start_ch,
+                target_g0=target_g0,
+                target_bpm=sproj.tempo,
+                prev_end_bpm=prev_end_bpm,
+                prev_end_groove_ch=cur_end_groove_ch,
+                prev_end_gpos_ch=cur_end_gpos_ch,
+                prev_last_loc_ch=cur_last_loc_ch,
+                strict=True,
+            )
 
-        # Advance tracked per-channel ending grooves for section k!
-        sec_k_raw_g = _simulate_lsdj_end_grooves(src, s_idx)
-        for ch in range(4):
-            if not ever_active_ch[ch]:
-                continue
-            if _channel_active_rows(sproj, ch) > 0:
-                cur_end_groove_ch[ch] = ctx.groove_remap.get(sec_k_raw_g[ch], sec_k_raw_g[ch])
-            elif preserve_tempo:
-                cur_end_groove_ch[ch] = target_g0
+        cur_end_groove_ch = next_end_g_ch
+        cur_end_gpos_ch = next_end_gpos_ch
+        cur_last_loc_ch = next_last_loc_ch
 
     # Loop-wrap restoration on section 0 if final section ends on a different groove or BPM than section 0!
     if preserve_tempo:
-        _inject_lsdj_row0_grooves([0, 0, 0, 0], 0, cur_end_groove_ch)
         _, _, final_end_hz, _, _ = _simulate_section_end_state(songs[-1], resolved_subs[-1][0])
         final_end_bpm = round(final_end_hz / 0.4)
-        if dproj.tempo != final_end_bpm:
-            try:
-                _inject_lsdj_row0_tempo(
-                    [0, 0, 0, 0],
-                    dproj.tempo & 0xFF,
-                    prev_end_groove_ch=cur_end_groove_ch,
-                )
-            except ValueError:
-                pass
+        _inject_lsdj_boundary_tempo_and_grooves(
+            [0, 0, 0, 0],
+            target_g0=0,
+            target_bpm=dproj.tempo,
+            prev_end_bpm=final_end_bpm,
+            prev_end_groove_ch=cur_end_groove_ch,
+            prev_end_gpos_ch=cur_end_gpos_ch,
+            prev_last_loc_ch=cur_last_loc_ch,
+            strict=False,
+        )
 
     out.sync_orders(subsong=0)
     return out
@@ -3256,6 +4154,26 @@ def _concat_order_matrix_songs(
             del out_jumps[last_o]
             out_sub.orders.remove_order(last_o)
 
+    def _ftm_order_has_row0_halt(sub_obj: Subsong, order_idx: int) -> bool:
+        if order_idx < 0 or order_idx >= sub_obj.n_orders:
+            return False
+        for ch_h in range(sub_obj.n_channels):
+            tr_h = sub_obj.tracks[ch_h].get(sub_obj.orders.get(order_idx, ch_h))
+            if tr_h is None or tr_h.n_rows <= 0:
+                continue
+            c_h = tr_h._peek_fast(0)
+            if c_h is not None and any(fx.code.upper() == "C" for fx in _nonnull_effects(c_h.effects)):
+                return True
+        return False
+
+    dropped_sections: set[int] = set()
+    drop_sec0_orders = 0
+    if fmt == "ftm" and len(songs) > 1 and out_sub.n_orders > 0 and _ftm_order_has_row0_halt(out_sub, 0):
+        # Intermediate FTM section 0 halts at (0, 0) before any ticks play; defer removing its orders
+        # until songs[1:] have been appended (OrderMatrix requires >= 1 row at all times).
+        drop_sec0_orders = out_sub.n_orders
+        dropped_sections.add(0)
+
     section_ranges: list[tuple[int, int, int]] = [(0, out_sub.n_orders, 0)]
     section_groove_remaps: list[dict[int, int]] = [{}]
 
@@ -3275,6 +4193,13 @@ def _concat_order_matrix_songs(
                 out_sub.orders.append_order(list(gap_row), transposes=tr_zeros)
 
         src_n_orders = src._effective_n_orders(src_sub)
+        if fmt == "ftm" and k < len(songs) - 1 and src_n_orders > 0 and _ftm_order_has_row0_halt(src_sub, 0):
+            # Intermediate FTM section k halts at (0, 0) -> 0 playable rows; drop its orders!
+            sec_start = out_sub.n_orders
+            section_ranges.append((sec_start, sec_start, sec_start))
+            dropped_sections.add(k)
+            continue
+
         if src_jumps and k < len(songs) - 1:
             while src_n_orders > 0 and (src_n_orders - 1) in src_jumps:
                 src_n_orders -= 1
@@ -3283,6 +4208,21 @@ def _concat_order_matrix_songs(
             raise ValueError(f"{fmt.upper()} order limit ({max_orders}) exceeded during concatenation.")
 
         sec_start = out_sub.n_orders
+        # If all preceding sections were 0-row FTM halts, initialize out_sub's native FTM speed/tempo/groove
+        # directly from this first live section!
+        if fmt == "ftm" and sec_start == drop_sec0_orders and dropped_sections:
+            from .formats.famitracker.blocks import FTMSubsong
+
+            if isinstance(out_sub, FTMSubsong) and isinstance(src_sub, FTMSubsong):
+                out_sub.tempo = src_sub.tempo
+                out_sub.use_groove = src_sub.use_groove
+                out_sub.speed = (
+                    ctx.groove_remap.get(src_sub.speed, src_sub.speed)
+                    if src_sub.use_groove
+                    else src_sub.speed
+                )
+                out_sub.tick_hz = src_sub.tick_hz
+                out_sub.speeds = list(src_sub.speeds)
 
         if is_whole:
             used_w = _collect_used_order_tids(out_sub, 0, skip_orders=set(out_jumps or ()))
@@ -3400,9 +4340,44 @@ def _concat_order_matrix_songs(
         sec_end = out_sub.n_orders
         section_ranges.append((sec_start, sec_end, sec_start))
 
+        # On Furnace, if section k uses 0Fxx and its base speed table disagrees with out_sub.speeds
+        # (different slot count, or groove mode is active with different base speeds), upgrade section k's
+        # 0Fxx/09xx into grooves so live Furnace 0.6.8.3 doesn't exit groove mode back to out_sub.speeds!
+        if (
+            fmt == "fur"
+            and preserve_tempo
+            and _furnace_section_uses_0f(src, src_idx)
+            and (
+                len(src_sub.speeds) != len(out_sub.speeds)
+                or (bool(getattr(out, "grooves", ())) and list(src_sub.speeds) != list(out_sub.speeds))
+            )
+        ):
+            from .formats.furnace.song import FurnaceSong
+
+            assert isinstance(out, FurnaceSong) and isinstance(src, FurnaceSong)
+            if not out.grooves:
+                _furnace_upgrade_legacy_09_to_grooves(out, out_sub, end_order=sec_start)
+            _furnace_upgrade_legacy_09_to_grooves(
+                out,
+                out_sub,
+                start_order=sec_start,
+                end_order=sec_end,
+                base_speeds=list(src_sub.speeds),
+                upgrade_all_0f=True,
+                legacy_09=not bool(src.grooves),
+            )
+
         # Preserve restart_order (loop point) from final section on VT2, AHX, and HVL!
         if fmt in ("vt2", "ahx", "hvl") and k == len(songs) - 1:
             out_sub.restart_order = min(sec_start + src_sub.restart_order, max(0, out_sub.n_orders - 1))
+
+    if drop_sec0_orders > 0 and out_sub.n_orders > drop_sec0_orders:
+        for _ in range(drop_sec0_orders):
+            out_sub.orders.remove_order(0)
+        section_ranges = [
+            (0, 0, 0) if i == 0 else (max(0, s - drop_sec0_orders), max(0, e - drop_sec0_orders), max(0, o - drop_sec0_orders))
+            for i, (s, e, o) in enumerate(section_ranges)
+        ]
 
     for idx_s, (s_start, s_end, s_offset) in enumerate(section_ranges):
         is_final = idx_s == len(section_ranges) - 1
@@ -3448,37 +4423,44 @@ def _concat_order_matrix_songs(
         active_fur_sc: int | None = (
             _simulate_furnace_end_speed_count(songs[0], resolved_subs[0][0]) if fmt == "fur" else None
         )
+        live_sections = [i for i in range(len(songs)) if i not in dropped_sections]
+        prev_live_k: int | None = 0 if 0 not in dropped_sections else None
         for k in range(1, len(songs)):
+            if k in dropped_sections:
+                continue
             s_start = section_ranges[k][0]
-            if s_start < out_sub.n_orders:
+            if prev_live_k is not None and s_start < out_sub.n_orders:
                 entry_sc = _inject_section_tempo_init(
                     out,
                     out_sub,
                     s_start,
-                    songs[k - 1],
-                    resolved_subs[k - 1][0],
+                    songs[prev_live_k],
+                    resolved_subs[prev_live_k][0],
                     songs[k],
                     resolved_subs[k][0],
                     prev_speed_count_override=active_fur_sc,
-                    prev_groove_remap=section_groove_remaps[k - 1],
+                    prev_groove_remap=section_groove_remaps[prev_live_k],
                     cur_groove_remap=section_groove_remaps[k],
                 )
                 if fmt == "fur":
                     active_fur_sc = _advance_fur_speed_count(k, s_start, entry_sc)
+            prev_live_k = k
         # Loop-wrap restoration at (order=0, row=0) when the final section wraps back to order 0
         # with a different ending speed/tempo/groove than section 0's initial state!
+        first_live_k = live_sections[0] if live_sections else 0
+        last_live_k = live_sections[-1] if live_sections else len(songs) - 1
         if out_sub.n_orders > 0 and out_sub.restart_order == 0:
             _inject_section_tempo_init(
                 out,
                 out_sub,
                 0,
-                songs[-1],
-                resolved_subs[-1][0],
-                songs[0],
-                resolved_subs[0][0],
+                songs[last_live_k],
+                resolved_subs[last_live_k][0],
+                songs[first_live_k],
+                resolved_subs[first_live_k][0],
                 prev_speed_count_override=active_fur_sc,
-                prev_groove_remap=section_groove_remaps[-1],
-                cur_groove_remap=section_groove_remaps[0],
+                prev_groove_remap=section_groove_remaps[last_live_k],
+                cur_groove_remap=section_groove_remaps[first_live_k],
             )
 
     return out
@@ -3552,6 +4534,14 @@ def _concatenate_songs(
     fmt = songs[0].FORMAT_NAME
     if fmt == "goattracker":
         result: Any = _concat_goattracker(
+            songs,
+            resolved_subs,
+            gap_orders=gap,
+            preserve_tempo=tempo_flag,
+            deduplicate_instruments=dedup_ins_flag,
+        )
+    elif fmt == "sf2":
+        result = _concat_sf2(
             songs,
             resolved_subs,
             gap_orders=gap,

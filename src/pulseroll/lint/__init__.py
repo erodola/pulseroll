@@ -132,7 +132,7 @@ register_lint_target(
     "sid_hardware",
     _check_sid_hardware,
     description="Commodore 64 MOS 6581/8580 SID constraints (3-voice single SID, PAL B-7 overflow, combined/noise-lockup waveforms, PAL/NTSC clock).",
-    applicable_formats=("goattracker", "fur", "dmf"),
+    applicable_formats=("goattracker", "sf2", "fur", "dmf"),
 )
 register_lint_target(
     "arkos_psg",

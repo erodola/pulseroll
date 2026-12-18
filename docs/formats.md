@@ -18,6 +18,7 @@
 | Little Sound DJ | `LSDJSong` | `.lsdsng`, `.sav` | 4 (Game Boy DMG) | 1 per channel | Yes (`.sav` banks) | Supported (`v1.4.0`) |
 | hUGETracker | `UGESong` | `.uge` | 4 (Game Boy DMG) | 1 per channel | No | Supported (`v1.5.0`) |
 | Arkos Tracker 2/3 | `ArkosSong` | `.aks` | 3×N (Multi-PSG AY/YM) | 1–4 per channel | Yes | Supported (`v1.5.0`) |
+| SID Factory II | `SF2Song` | `.sf2` | 3 (SID) / 6–12 (Multi-SID) | 1–2 per channel (`Cxx`, `L00`) | Yes | Supported (`v1.8.0`) |
 
 ### FamiTracker / 0CC / Dn-FamiTracker (`.ftm`, `.0cc`, `.dnm`)
 - Supports versioned FTM, 0CC-FamiTracker, and Dn-FamiTracker blocks (`PARAMS` v1–v9, `INFO`, `HEADER` v1–v4, `INSTRUMENTS` v1–v6, `SEQUENCES` v1–v6 + `VRC6`/`N163`/`S5B`, `FRAMES` v1–v3, lazy sparse `PATTERNS` v1–v6, lazy `DPCM SAMPLES`, `COMMENTS`, `GROOVES`, `BOOKMARKS`, `PARAMS_EXTRA`, `TUNING`, `PARAMS_EMU`) plus raw pass-through of unknown blocks.
@@ -64,6 +65,11 @@
 - Multi-PSG (AY-3-8912 / YM2149F) XML tracker format supporting both Arkos Tracker 2 legacy (`formatVersion 1.x`, `<aks:song>`) and Arkos Tracker 3 modern (`formatVersion 3.0`, `<song>`) schemas in either plain UTF-8 XML or ZIP-compressed `.aks` containers, writing canonical AT3 `3.0` XML (or deterministic ZIP when `compressed=True`) with strict DTD/ENTITY anti-XXE rejection.
 - Supports multi-subsong modules, arbitrary multi-PSG configurations (`3 * N` channels with per-PSG clock/reference/mixing settings), variable per-position heights (`1..256`), per-channel linker transpositions (`OrderMatrix.get_transpose()`), sparse `speed_tracks` and `event_tracks` (with canonical AT3 default `digidrum_note == 72`), PSG and base64 8-bit PCM digi `ArkosInstrument` definitions, `ArkosArpeggio` and `ArkosPitchTable` expressions, and lossless 12-bit encoding of all 17 Arkos effects via 2-character codes (`<letter><hi_nibble>` + `param`).
 
+### SID Factory II (`.sf2`)
+- Binary Commodore 64 PRG container format (`0x1337` magic word at PRG load address, cleanly disambiguated from SoundFont 2 `RIFF`/`sfbk` `.sf2` containers) supporting standard and multi-SID SF2 drivers (Drivers 11–16, including 1SID/2SID/3SID/4SID layouts).
+- Preserves the embedded 6502 C64 player driver binary, self-describing driver header blocks (`SF2DriverDescriptor`, `SF2DriverCommon`, `SF2TableDefinition`, `SF2MusicData`), C64 IRQ stub, and auxiliary editor metadata (`SF2AuxiliaryData`: hardware preferences, song names, table text descriptions, play markers, editing preferences) untouched on save.
+- Exposes per-channel variable-length `SF2OrderList` / `SF2OrderStep` sequences with signed semitone transpositions (`-32..+93`) and loop (`0xFF`) / stop (`0xFE`) markers, packed shared-pool sequences (`Cxx` command calls, `L00` tie/legato notes, `"off"`, `"keyon"`), driver-defined 2D `SF2Table` views (Instruments, Commands, Wave, Pulse, Filter, HR, Arp, Tempo, Init), PAL/NTSC + multispeed timing driven by the `Tempo` table (`(val & 0x7F) + 1` frames per row + Driver 11.02+ `Td` tempo programs), and full parity across `to_midi()`, `to_html()`, `lint_song(target="sid_hardware")`, `optimize_song()`, `split_stems()`, and `concatenate_songs()`.
+
 ### Furnace (`.fur`)
 - Supports both zlib-compressed and uncompressed containers, legacy `INFO` (`<240`, `SONG`, `PATR`, `INST`, `SMPL`, preserving `time_base` and unfolded `raw_tick_hz` across round-trips) and modern `INF2` (`>=240`, `SNG2`, `PATN`, `INS2`, `SMP2`, `WAVE`, `GROV`, `FLAG`, `CFLG`, `CMNT`, `ADI2`).
 - Typed feature dataclasses for `FM` (OPN2/OPM/OPL/OPLL/OPZ), `MA`/`O1`–`O4` macros, `64` (C64/SID), `GB` (Game Boy), `SM` (Amiga/sample map), `LD` (OPL drums), `SN` (SNES), `N1` (Namco 163), `FD` (FDS/Virtual Boy), `WS` (wavetable synth), and `NE` (NES DPCM map), plus lossless `RawFeatureBlock` pass-through for all other chip features.
@@ -71,7 +77,7 @@
 
 ## Compressed Single-Module Containers
 
-All 13 module formats can be probed and loaded transparently when wrapped in `.gz`, `.bz2`,
+All 14 module formats can be probed and loaded transparently when wrapped in `.gz`, `.bz2`,
 `.xz`, `.lzma`, or single-module `.zip` containers (skipping non-module metadata files such
 as `.txt`, `.nfo`, `file_id.diz`, and `__MACOSX`, rejecting multi-module `.zip` archives with
 `UnsupportedFormatError`, and enforcing bounded `max_decompressed_bytes` decompression limits).

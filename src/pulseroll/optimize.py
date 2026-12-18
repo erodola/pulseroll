@@ -267,6 +267,11 @@ def _count_active_instruments(song: Song) -> int:
                 ):
                     count += 1
             return count
+    if fmt == "sf2":
+        from .formats.sf2.song import SF2Song
+
+        if isinstance(song, SF2Song):
+            return sum(1 for inst in song.instruments if not inst.is_empty())
     if fmt == "goattracker":
         from .formats.goattracker.instruments import GoatInstrument
         from .formats.goattracker.song import GoatTrackerSong
@@ -339,8 +344,8 @@ def _normalize_arkos_track_heights(sub: Any, *, trim_past_height: bool = False) 
 
 def _prune_unreachable_orders(song: Song, *, max_steps: int) -> int:
     fmt = song.FORMAT_NAME
-    # GoatTracker and LSDJ use per-channel independent order lists / song_chains rather than lockstep rows.
-    if fmt in ("goattracker", "lsdj"):
+    # GoatTracker, SF2, and LSDJ use per-channel independent order lists / song_chains rather than lockstep rows.
+    if fmt in ("goattracker", "sf2", "lsdj"):
         return 0
 
     if fmt == "arkos":
@@ -719,6 +724,8 @@ def _deduplicate_tracks(song: Song) -> int:
         return _dedup_lsdj(song)
     if fmt == "goattracker":
         return _dedup_goattracker(song)
+    if fmt == "sf2":
+        return _dedup_sf2(song)
     if fmt in ("ahx", "hvl", "uge"):
         return _dedup_shared_pool_song(song)
     if fmt == "arkos":
@@ -894,6 +901,45 @@ def _dedup_goattracker(song: Song) -> int:
                         if step.pattern in remap:
                             step.pattern = remap[step.pattern]
             song.sync_orders_from_order_lists(subsong=s_idx)
+
+    return deduped
+
+
+def _dedup_sf2(song: Song) -> int:
+    from .formats.sf2.song import SF2Song
+
+    if not isinstance(song, SF2Song):
+        return 0
+    pool = song.sequences
+    used: set[int] = set()
+    for sub_ols in song.order_lists:
+        for ol in sub_ols:
+            for step in ol.steps:
+                used.add(step.sequence)
+
+    fp_to_canon: dict[Any, int] = {}
+    remap: dict[int, int] = {}
+    deduped = 0
+    for sid in sorted(used):
+        tr = pool.get(sid)
+        fp = _track_fingerprint(tr, song.subsongs[0].n_rows)
+        if fp in fp_to_canon:
+            remap[sid] = fp_to_canon[fp]
+            deduped += 1
+        else:
+            fp_to_canon[fp] = sid
+
+    if remap:
+        seen_steps: set[int] = set()
+        for s_idx, sub_ols in enumerate(song.order_lists):
+            for ol in sub_ols:
+                for step in ol.steps:
+                    if id(step) not in seen_steps:
+                        seen_steps.add(id(step))
+                        if step.sequence in remap:
+                            step.sequence = remap[step.sequence]
+            song.sync_orders_from_order_lists(subsong=s_idx)
+        song._orig_ol_snapshots.clear()
 
     return deduped
 

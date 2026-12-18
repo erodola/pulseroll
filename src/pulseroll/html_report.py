@@ -50,7 +50,8 @@ _CHANNEL_PALETTE: tuple[str, ...] = (
 )
 
 
-_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffe\uffff]")
+_JSON_CTRL_ESCAPE_RE = re.compile(r"[\x7f-\x9f]")
 
 
 def _esc(val: Any) -> str:
@@ -61,7 +62,7 @@ def _esc(val: Any) -> str:
 def _safe_json_for_script(obj: Any) -> str:
     """Serialize ``obj`` to JSON safe for embedding inside an HTML ``<script>`` tag."""
     raw = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return (
+    escaped = (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -70,6 +71,7 @@ def _safe_json_for_script(obj: Any) -> str:
         .replace("\ufffe", "\\ufffe")
         .replace("\uffff", "\\uffff")
     )
+    return _JSON_CTRL_ESCAPE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", escaped)
 
 
 def _fmt_dur(seconds: float) -> str:

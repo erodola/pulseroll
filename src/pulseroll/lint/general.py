@@ -37,6 +37,11 @@ def _is_nonempty_fixed_slot_instrument(song: Song, inst: Any, slot: int) -> bool
     if fmt == "lsdj":
         name = getattr(inst, "name", "")
         return isinstance(name, str) and bool(name.strip())
+    if fmt == "sf2":
+        is_emp = getattr(inst, "is_empty", None)
+        if callable(is_emp):
+            return not bool(is_emp())
+        return bool(getattr(inst, "name", "") or any(getattr(inst, "raw_bytes", ())))
     if fmt == "goattracker":
         name = getattr(inst, "name", "")
         return bool(
@@ -200,7 +205,7 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
         valid_inst_slots = set(range(15))
     elif song.FORMAT_NAME == "lsdj":
         valid_inst_slots = set(range(64))
-    elif song.FORMAT_NAME == "arkos":
+    elif song.FORMAT_NAME in ("arkos", "sf2"):
         valid_inst_slots = set(range(len(song.instruments)))
     elif song.instruments:
         valid_inst_slots = {song._instrument_slot(i, inst) for i, inst in enumerate(song.instruments)}
