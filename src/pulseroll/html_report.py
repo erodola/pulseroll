@@ -111,8 +111,13 @@ def _channel_labels(
     labels: list[str] = []
     for ch in range(sub.n_channels):
         if is_vt2 and 0 <= ch < 3:
-            prefix = "AY1" if has_aux else "AY"
-            labels.append(f"{prefix} {('A', 'B', 'C')[ch]}")
+            default_vt2 = ("A", "B", "C")[ch]
+            custom_hdr = headers[ch].strip() if headers and ch < len(headers) else ""
+            if custom_hdr and custom_hdr != default_vt2:
+                labels.append(custom_hdr)
+            else:
+                prefix = "AY1" if has_aux else "AY"
+                labels.append(f"{prefix} {default_vt2}")
         elif headers and ch < len(headers) and headers[ch].strip():
             labels.append(headers[ch].strip())
         else:
@@ -123,10 +128,21 @@ def _channel_labels(
                 labels.append(f"CH{ch}")
     if extra_chips:
         max_extra = max(extra_chips)
+        aux_song = song._auxiliary_song()
         for ch in range(sub.n_channels, max_extra + 1):
             ev_chip = extra_chips.get(ch)
             if (is_vt2 and has_aux or ev_chip == "AY-3-8910 #2") and 0 <= ch - sub.n_channels < 3:
-                labels.append(f"AY2 {('A', 'B', 'C')[ch - sub.n_channels]}")
+                aux_ch = ch - sub.n_channels
+                default_vt2 = ("A", "B", "C")[aux_ch]
+                aux_hdr = ""
+                if aux_song is not None and aux_song.subsongs:
+                    aux_sub = aux_song.subsongs[0]
+                    if aux_ch < len(aux_sub.channel_names):
+                        aux_hdr = aux_sub.channel_names[aux_ch].strip()
+                if aux_hdr and aux_hdr != default_vt2:
+                    labels.append(aux_hdr)
+                else:
+                    labels.append(f"AY2 {default_vt2}")
             else:
                 name = song._midi_channel_name(sub_idx, ch, ev_chip)
                 labels.append(name.strip() if name and name.strip() else f"CH{ch}")
@@ -290,30 +306,31 @@ def _build_piano_roll_svg(
                 f'fill="{_channel_color(ev.channel)}"><title>{_esc(tip)}</title></rect>'
             )
     elif max_seconds is None or max_seconds > 0.0:
-        n_ord = max(1, song._effective_n_orders(sub))
-        total_slots = max(1, n_ord * max(1, sub.n_rows))
-        for o in range(n_ord):
-            for ch in range(sub.n_channels):
-                tid = song._channel_order_track(sub, o, ch)
-                if tid is None:
-                    continue
-                tr = sub.get_track(ch, tid)
-                if tr is None:
-                    continue
-                for r, cell in tr.iter_nonempty():
-                    total_count += 1
-                    if rendered >= max_notes:
+        n_ord = song._effective_n_orders(sub)
+        if n_ord > 0:
+            total_slots = max(1, n_ord * max(1, sub.n_rows))
+            for o in range(n_ord):
+                for ch in range(sub.n_channels):
+                    tid = song._channel_order_track(sub, o, ch)
+                    if tid is None:
                         continue
-                    rendered += 1
-                    pos = o * max(1, sub.n_rows) + r
-                    x = left_pad + (pos / total_slots) * plot_w
-                    y = top_pad + ch * lane_h + 4.0
-                    tip = f"{cell.note or 'cell'} | ch={ch} | ord={o} row={r}"
-                    parts.append(
-                        f'<rect class="pr-note" data-ch="{ch}" '
-                        f'x="{x:.1f}" y="{y:.1f}" width="3.5" height="{lane_h - 8.0:.1f}" rx="1.5" '
-                        f'fill="{_channel_color(ch)}"><title>{_esc(tip)}</title></rect>'
-                    )
+                    tr = sub.get_track(ch, tid)
+                    if tr is None:
+                        continue
+                    for r, cell in tr.iter_nonempty():
+                        total_count += 1
+                        if rendered >= max_notes:
+                            continue
+                        rendered += 1
+                        pos = o * max(1, sub.n_rows) + r
+                        x = left_pad + (pos / total_slots) * plot_w
+                        y = top_pad + ch * lane_h + 4.0
+                        tip = f"{cell.note or 'cell'} | ch={ch} | ord={o} row={r}"
+                        parts.append(
+                            f'<rect class="pr-note" data-ch="{ch}" '
+                            f'x="{x:.1f}" y="{y:.1f}" width="3.5" height="{lane_h - 8.0:.1f}" rx="1.5" '
+                            f'fill="{_channel_color(ch)}"><title>{_esc(tip)}</title></rect>'
+                        )
     parts.append("</svg>")
     return "".join(parts), True, rendered, total_count
 

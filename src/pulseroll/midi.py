@@ -396,8 +396,87 @@ def _encode_events_to_smf(
 
         built_tracks.append((is_gm_perc, track_msgs))
 
-    # Resolve cross-track same-pitch overlaps when multiple percussion tracks share GM Channel 10.
+    # Resolve cross-track overlaps when multiple percussion tracks share GM Channel 10.
     if gm_perc_track_count > 1 and gm_perc_note_refs:
+        # 1. If two DIFFERENT percussion tracks (e.g. NES Noise Ch 3 + DPCM Ch 4) collide at the
+        #    exact same tick on the same GM drum key, reassign the colliding key consistently across
+        #    the later track to an unused GM percussion key so zero hits are silently dropped!
+        per_trk_pitches: dict[int, set[int]] = {}
+        per_trk_tick_pitches: dict[int, dict[int, set[int]]] = {}
+        all_used_pitches: set[int] = set()
+        for start_tick, trk_idx, _on_pos, _off_pos, eff_pitch in gm_perc_note_refs:
+            per_trk_pitches.setdefault(trk_idx, set()).add(eff_pitch)
+            per_trk_tick_pitches.setdefault(trk_idx, {}).setdefault(eff_pitch, set()).add(start_tick)
+            all_used_pitches.add(eff_pitch)
+
+        seen_tick_pitch_owner: dict[tuple[int, int], int] = {}
+        colliding_pairs: list[tuple[int, int]] = []
+        colliding_set: set[tuple[int, int]] = set()
+        for start_tick, trk_idx, _on_pos, _off_pos, eff_pitch in sorted(gm_perc_note_refs):
+            tp_key = (start_tick, eff_pitch)
+            owner = seen_tick_pitch_owner.get(tp_key)
+            if owner is None:
+                seen_tick_pitch_owner[tp_key] = trk_idx
+            elif owner != trk_idx and (trk_idx, eff_pitch) not in colliding_set:
+                colliding_set.add((trk_idx, eff_pitch))
+                colliding_pairs.append((trk_idx, eff_pitch))
+
+        if colliding_pairs:
+            # Candidate pool prefers standard GM Percussion keys (35..81), then remaining MIDI keys.
+            gm_candidates = list(range(35, 82)) + list(range(82, 128)) + list(range(34, -1, -1))
+            trk_pitch_remap: dict[tuple[int, int], int] = {}
+            occupied_by_other_ticks: dict[int, set[int]] = {}
+            for _t_idx, p_map in per_trk_tick_pitches.items():
+                for p_val, ticks in p_map.items():
+                    occupied_by_other_ticks.setdefault(p_val, set()).update(ticks)
+
+            for trk_idx, old_pitch in colliding_pairs:
+                trk_pitches = per_trk_pitches[trk_idx]
+                trk_ticks = per_trk_tick_pitches[trk_idx][old_pitch]
+                chosen: int | None = None
+                for cand in gm_candidates:
+                    if cand not in all_used_pitches and cand not in trk_pitches:
+                        chosen = cand
+                        break
+                if chosen is None:
+                    for cand in gm_candidates:
+                        if cand not in trk_pitches and occupied_by_other_ticks.get(cand, set()).isdisjoint(trk_ticks):
+                            chosen = cand
+                            break
+                if chosen is not None:
+                    trk_pitch_remap[(trk_idx, old_pitch)] = chosen
+                    trk_pitches.add(chosen)
+                    all_used_pitches.add(chosen)
+                    occupied_by_other_ticks.setdefault(chosen, set()).update(trk_ticks)
+
+            if trk_pitch_remap:
+                remapped_refs: list[tuple[int, int, int, int, int]] = []
+                for start_tick, trk_idx, on_pos, off_pos, eff_pitch in gm_perc_note_refs:
+                    new_pitch = trk_pitch_remap.get((trk_idx, eff_pitch), eff_pitch)
+                    if new_pitch != eff_pitch:
+                        msgs = built_tracks[trk_idx][1]
+                        on_entry = msgs[on_pos]
+                        off_entry = msgs[off_pos]
+                        if on_entry is not None:
+                            raw_on = on_entry[3]
+                            msgs[on_pos] = (
+                                on_entry[0],
+                                on_entry[1],
+                                on_entry[2],
+                                bytes((raw_on[0], new_pitch, raw_on[2])),
+                            )
+                        if off_entry is not None:
+                            raw_off = off_entry[3]
+                            msgs[off_pos] = (
+                                off_entry[0],
+                                off_entry[1],
+                                off_entry[2],
+                                bytes((raw_off[0], new_pitch, raw_off[2])),
+                            )
+                    remapped_refs.append((start_tick, trk_idx, on_pos, off_pos, new_pitch))
+                gm_perc_note_refs = remapped_refs
+
+        # 2. Trim any remaining non-simultaneous cross-track overlaps on identical keys.
         gm_perc_note_refs.sort()
         shared_ch9_active: dict[int, tuple[int, int, int, int]] = {}  # pitch -> (trk_idx, on_pos, off_pos, on_tick)
         for start_tick, trk_idx, on_pos, off_pos, eff_pitch in gm_perc_note_refs:
@@ -413,7 +492,7 @@ def _encode_events_to_smf(
                     if start_tick > p_tick:
                         p_msgs[p_off] = (start_tick, p_off_entry[1], p_off_entry[2], p_off_entry[3])
                     else:
-                        # Simultaneous collision on identical GM drum key: drop duplicate hit cleanly.
+                        # Fallback only if all 128 MIDI keys were simultaneously saturated.
                         cur_msgs[on_pos] = None
                         cur_msgs[off_pos] = None
                         continue

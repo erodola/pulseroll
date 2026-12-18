@@ -543,6 +543,26 @@ class VT2Song(Song):
         chips = {ch: self._channel_chip(subsong_idx, ch) for ch in range(sub.n_channels)}
         return events, sub.n_channels, chips
 
+    def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
+        sub = self.subsongs[subsong_idx]
+        if 0 <= channel < 3:
+            default_vt2 = ("A", "B", "C")[channel]
+            cname = sub.channel_names[channel].strip() if channel < len(sub.channel_names) else ""
+            if cname and cname != default_vt2:
+                return cname
+            prefix = chip_hint or ("AY-3-8910 #1" if self._second_chip is not None else "AY-3-8910")
+            return f"{prefix} {default_vt2}"
+        if self._second_chip is not None and 3 <= channel < 6:
+            aux_ch = channel - 3
+            default_vt2 = ("A", "B", "C")[aux_ch]
+            aux_sub = self._second_chip.subsongs[0]
+            cname = aux_sub.channel_names[aux_ch].strip() if aux_ch < len(aux_sub.channel_names) else ""
+            if cname and cname != default_vt2:
+                return cname
+            prefix = chip_hint or "AY-3-8910 #2"
+            return f"{prefix} {default_vt2}"
+        return super()._midi_channel_name(subsong_idx, channel, chip_hint)
+
     def get_duration(
         self,
         *,

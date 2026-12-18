@@ -261,6 +261,23 @@ class ArkosInstrument:
         self.end_index = validate_int(self.end_index, min_value=0, name="end_index")
         self.is_looping = validate_bool(self.is_looping, name="is_looping")
         self.is_sfx_exported = validate_bool(self.is_sfx_exported, name="is_sfx_exported")
+        if self.instrument_type == "digi" and self.sample is not None:
+            smp = self.sample
+            if self.loop_start_index == 0 and smp.loop_start_index != 0:
+                self.loop_start_index = smp.loop_start_index
+            elif smp.loop_start_index == 0 and self.loop_start_index != 0:
+                smp.loop_start_index = self.loop_start_index
+            if self.end_index == 0 and smp.end_index != 0:
+                self.end_index = smp.end_index
+            elif smp.end_index == 0 and self.end_index != 0:
+                smp.end_index = self.end_index
+            elif self.end_index == 0 and smp.end_index == 0 and smp.pcm_u8:
+                resolved_end = len(smp.pcm_u8) - 1
+                self.end_index = resolved_end
+                smp.end_index = resolved_end
+            looping = self.is_looping or smp.is_looping
+            self.is_looping = looping
+            smp.is_looping = looping
 
     @classmethod
     def empty(cls) -> ArkosInstrument:

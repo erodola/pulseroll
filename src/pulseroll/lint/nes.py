@@ -170,13 +170,24 @@ def _check_nes_dpcm_bank(
             )
         )
     elif offset > warn_limit:
+        if warn_limit == _NES_DPCM_UNBANKED_MAX and hard_limit > _NES_DPCM_UNBANKED_MAX:
+            warn_msg = (
+                f"Aligned DPCM sample bank ({offset} bytes) exceeds the {_NES_DPCM_UNBANKED_MAX}-byte "
+                f"unbanked NES $C000-$FFF0 window and requires DPCM bankswitching "
+                f"(within {hard_limit}-byte banked limit)."
+            )
+            warn_sug = "Enable DPCM bankswitching in your mapper/driver build, or trim samples to <= 16,369 bytes."
+        else:
+            warn_msg = f"Aligned DPCM sample bank uses {offset}/{hard_limit} bytes ({offset * 100 // hard_limit}%)."
+            warn_sug = ""
         diags.append(
             LintDiagnostic(
                 severity="warning",
                 code=code_size,
                 target=target,
-                message=f"Aligned DPCM sample bank uses {offset}/{hard_limit} bytes ({offset * 100 // hard_limit}%).",
+                message=warn_msg,
                 location=LintLocation(section="samples"),
+                suggestion=warn_sug,
             )
         )
     return diags

@@ -77,13 +77,19 @@ from pulseroll import (
     FUR_CHIP_NES,
     FUR_CHIP_SN76489,
     FUR_CHIP_YM2612,
+    FUR_INST_FM,
+    FUR_INST_NES,
+    FUR_MACRO_ARP,
+    FUR_MACRO_VOL,
     FormatError,
     FurnaceChip,
     FurnaceInstrument,
+    FurnaceMacro,
     FurnaceSample,
     FurnaceSong,
     FurnaceSubsong,
     FurnaceWavetable,
+    GBFeature,
     GoatInstrument,
     GoatOrderList,
     GoatOrderStep,
@@ -108,6 +114,11 @@ from pulseroll import (
     LintReport,
     LintSeverity,
     LintTargetInfo,
+    NESFeature,
+    PROP_ADPCM_SAMPLE,
+    PROP_FM_ENVELOPE,
+    PROP_SSG_WAVEFORM,
+    SampleMapFeature,
     LoopInfo,
     LoopRules,
     NoteEndReason,
@@ -512,6 +523,15 @@ def main() -> None:
     wc: int = lint_rep.warning_count
     ic: int = lint_rep.info_count
     assert ec == 0 and wc >= 0 and ic >= 0
+
+    # v1.7.3 exports, CompactReport.sequences_removed, LSDJProjectSlot.subsong_index
+    assert FUR_INST_FM == 1 and FUR_INST_NES == 34
+    assert FUR_MACRO_VOL == 0 and FUR_MACRO_ARP == 1
+    assert PROP_FM_ENVELOPE == 0x00 and PROP_SSG_WAVEFORM == 0x30 and PROP_ADPCM_SAMPLE == 0x40
+    _sr: int = opt_rep.sequences_removed
+    _si: int = lsdj_bank_info.projects[0].subsong_index
+    _ = (FurnaceMacro(code=FUR_MACRO_VOL, data=[15]), GBFeature(), NESFeature(), SampleMapFeature())
+    assert _sr >= 0 and _si == 0
 
 
 if __name__ == "__main__":

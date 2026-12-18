@@ -138,8 +138,9 @@ class _DiffCollector:
             return
         if isinstance(a, SampleBuffer) and isinstance(b, SampleBuffer):
             prefix = "" if field == section else field
-            fa = _public_fields(a)
-            fb = _public_fields(b)
+            sb_skip: frozenset[str] = getattr(a, "_DIFF_SKIP", frozenset())
+            fa = _public_fields(a, sb_skip)
+            fb = _public_fields(b, sb_skip)
             # Include property-backed width/declared_length if defined on subclasses
             if hasattr(a, "declared_length"):
                 fa["declared_length"] = a.declared_length
@@ -156,8 +157,9 @@ class _DiffCollector:
             return
         if isinstance(a, Wavetable) and isinstance(b, Wavetable):
             prefix = "" if field == section else field
-            fa = _public_fields(a)
-            fb = _public_fields(b)
+            wt_skip: frozenset[str] = getattr(a, "_DIFF_SKIP", frozenset())
+            fa = _public_fields(a, wt_skip)
+            fb = _public_fields(b, wt_skip)
             fa["width"] = a.width
             fb["width"] = b.width
             self.compare_fields(section, index, fa, fb, prefix=prefix)
@@ -196,8 +198,9 @@ class _DiffCollector:
                     self.add(f"{field}.{nested.section}", nested.index, nested.field, nested.a, nested.b)
                 return
         if type(a) is type(b) and not isinstance(a, (int, float, str, bool, type(None), type)):
-            fa = _public_fields(a)
-            fb = _public_fields(b)
+            obj_skip: frozenset[str] = getattr(a, "_DIFF_SKIP", frozenset())
+            fa = _public_fields(a, obj_skip)
+            fb = _public_fields(b, obj_skip)
             if fa or fb:
                 for key in list(fa) + [k for k in fb if k not in fa]:
                     self.compare_value(section, index, f"{field}.{key}", fa.get(key, _MISSING), fb.get(key, _MISSING))
@@ -252,8 +255,9 @@ class _DiffCollector:
                 if isinstance(ia, (SampleBuffer, Wavetable)) and type(ia) is type(ib):
                     self.compare_value(section, (idx,), section, ia, ib)
                 elif type(ia) is type(ib):
-                    fa = _public_fields(ia)
-                    fb = _public_fields(ib)
+                    item_skip: frozenset[str] = getattr(ia, "_DIFF_SKIP", frozenset())
+                    fa = _public_fields(ia, item_skip)
+                    fb = _public_fields(ib, item_skip)
                     if fa or fb:
                         self.compare_fields(section, (idx,), fa, fb)
                     elif ia != ib:
@@ -280,6 +284,7 @@ def diff_songs(
         found.compare_fields("song", (), _public_fields(a, skip_song), _public_fields(b, skip_song))
 
         seen_shared_pairs: set[tuple[int, int]] = set()
+        sub_skip = _SUBSONG_DIFF_SKIP | getattr(a, "_SUBSONG_DIFF_SKIP", frozenset())
         for s_idx in range(max(len(a.subsongs), len(b.subsongs))):
             if s_idx >= len(a.subsongs) or s_idx >= len(b.subsongs):
                 found.add("subsong", (s_idx,), "present", s_idx < len(a.subsongs), s_idx < len(b.subsongs))
@@ -288,8 +293,8 @@ def diff_songs(
             found.compare_fields(
                 "subsong",
                 (s_idx,),
-                _public_fields(sa, _SUBSONG_DIFF_SKIP),
-                _public_fields(sb, _SUBSONG_DIFF_SKIP),
+                _public_fields(sa, sub_skip),
+                _public_fields(sb, sub_skip),
             )
             # Order matrices
             oa, ob = sa.orders, sb.orders

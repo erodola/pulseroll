@@ -94,6 +94,8 @@ original = song.copy()
 # 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m/lsdj/uge.
 song.set_note(0, 0, 0, "C-4", instrument=0)
 song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
+song.subsong.ensure_track(0, 0).set_note(4, "E-4", instrument=0)  # direct Track authoring
+song.subsong.channel_names[0] = "Lead"  # honored in ASCII, HTML, MIDI, and stems
 song.transpose(+2, channels=[0], orders=[0])
 
 for diff in original.diff(song):

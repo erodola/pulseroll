@@ -90,6 +90,7 @@ class Song(ABC):
     _MIDI_PITCH_BEND_RESETS_ON_NOTE: ClassVar[bool] = False
     _CELL_CONTROLS_NEED_BARE_NOTES: ClassVar[bool] = False
     _EFFECT_DECODER: ClassVar[staticmethod[[Effect], EffectInfo] | None] = None
+    _SUBSONG_DIFF_SKIP: ClassVar[frozenset[str]] = frozenset({"channel_names"})
 
     def __init__(
         self,
@@ -1321,8 +1322,21 @@ class Song(ABC):
 
     def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
         """Return the SMF track-name meta-event label for ``channel``."""
+        sub = self.subsongs[subsong_idx]
+        if 0 <= channel < len(sub.channel_names):
+            cname = sub.channel_names[channel].strip()
+            if cname:
+                return cname
+        if channel >= sub.n_channels:
+            aux = self._auxiliary_song()
+            if aux is not None and aux.subsongs:
+                aux_ch = channel - sub.n_channels
+                aux_names = aux.subsongs[0].channel_names
+                if 0 <= aux_ch < len(aux_names) and aux_names[aux_ch].strip():
+                    prefix = f"{chip_hint} " if chip_hint else "Chip2 "
+                    return f"{prefix}{aux_names[aux_ch].strip()}"
         chip = chip_hint
-        if chip is None and 0 <= channel < self.subsongs[subsong_idx].n_channels:
+        if chip is None and 0 <= channel < sub.n_channels:
             chip = self._channel_chip(subsong_idx, channel)
         if chip:
             return f"{chip} Ch {channel}"
@@ -2087,9 +2101,13 @@ class Song(ABC):
         empty_str = fmt_cell(_EMPTY_CELL)
         empty_len = len(empty_str)
         lines: list[str] = []
+        from ._validation import sanitize_terminal_text
+
         if include_headers:
-            title_part = f" - {self.title}" if self.title else ""
-            sub_part = f" [{sub_idx}: {sub.name}]" if sub.name else f" [subsong {sub_idx}]"
+            safe_title = sanitize_terminal_text(self.title).strip()
+            safe_sub_name = sanitize_terminal_text(sub.name).strip()
+            title_part = f" - {safe_title}" if safe_title else ""
+            sub_part = f" [{sub_idx}: {safe_sub_name}]" if safe_sub_name else f" [subsong {sub_idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
             if orders_sel is None and channels_sel is None and rows_spec is None:
                 lines.append(
@@ -2119,10 +2137,8 @@ class Song(ABC):
         if raw_ch_headers is not None:
             ch_headers = []
             for i, hdr in enumerate(raw_ch_headers):
-                # Strip/collapse control characters (\n, \r, \t, C0/DEL) so untrusted names never split header lines.
-                cleaned = " ".join(
-                    "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in hdr).split()
-                )
+                # Strip ANSI/VT sequences and C0/DEL/C1 control characters so untrusted names never inject escapes.
+                cleaned = " ".join(sanitize_terminal_text(hdr).split())
                 ch_headers.append(cleaned if cleaned else f"Ch {ch_indices[i]}")
         tracks_banks = sub.tracks
         for o in order_indices:
@@ -2231,8 +2247,12 @@ class Song(ABC):
         fmt_cell = self._format_cell_ascii
         empty_str = fmt_cell(_EMPTY_CELL)
         if include_headers_flag:
-            title_part = f" - {self.title}" if self.title else ""
-            sub_part = f" [{idx}: {sub.name}]" if sub.name else f" [subsong {idx}]"
+            from ._validation import sanitize_terminal_text
+
+            safe_title = sanitize_terminal_text(self.title).strip()
+            safe_sub_name = sanitize_terminal_text(sub.name).strip()
+            title_part = f" - {safe_title}" if safe_title else ""
+            sub_part = f" [{idx}: {safe_sub_name}]" if safe_sub_name else f" [subsong {idx}]"
             lines.append(f"{self.FORMAT_NAME.upper()}{title_part}{sub_part}")
             if channels_sel is None and rows_spec is None:
                 lines.append(

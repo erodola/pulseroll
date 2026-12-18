@@ -614,7 +614,8 @@ class LSDJSong(Song):
         idx = self.current_subsong
         proj = self._projects[idx]
         used = set(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
-        kept = [i for i in range(LSDJ_INSTRUMENT_COUNT) if i in used]
+        n_inst = min(LSDJ_INSTRUMENT_COUNT, len(proj.instruments))
+        kept = [i for i in range(n_inst) if i in used]
         remap = {old: new for new, old in enumerate(kept)}
 
         new_insts = [proj.instruments[i] for i in kept]
@@ -892,7 +893,7 @@ class LSDJSong(Song):
         used = 0
         if self._container_format == "sav":
             cur_block = 1
-            for proj in self._projects[1:]:
+            for sub_i, proj in enumerate(self._projects[1:], start=1):
                 slot_id = 0 if proj.slot is None else proj.slot
                 mem = serialize_project_memory(proj)
                 blocks = compress_song_blocks(mem, start_block=1, max_blocks=LSDJ_MAX_LSDSNG_BLOCKS)
@@ -907,6 +908,7 @@ class LSDJSong(Song):
                         block_count=len(blocks),
                         blocks=b_ids,
                         format_version=proj.format_version,
+                        subsong_index=sub_i,
                     )
                 )
         else:
@@ -922,6 +924,7 @@ class LSDJSong(Song):
                     block_count=len(blocks),
                     blocks=tuple(range(1, len(blocks) + 1)),
                     format_version=proj.format_version,
+                    subsong_index=0,
                 )
             )
         return LSDJBankInfo(
@@ -1062,13 +1065,18 @@ class LSDJSong(Song):
         _, src_proj = source._active_proj(subsong)
         working = src_proj.copy()
         working.slot = None
+        if active_project is not None:
+            self.active_project = active_project
+        if self._container_format == "sav" and self._active_project is None:
+            # In .sav banks with active_project=None, working memory carries no on-wire title
+            # or version byte and reloads with name="" and project_version=0.
+            working.name = ""
+            working.project_version = 0
         sub, ch_steps = _build_subsong_from_project(working)
         self._projects[0] = working
         self.subsongs[0] = sub
         self._channel_steps[0] = ch_steps
         self.title = working.name
-        if active_project is not None:
-            self.active_project = active_project
 
     # --- Standalone Instrument / Table / Wavetable Transfer Helpers ---
 
@@ -1506,7 +1514,7 @@ class LSDJSong(Song):
         proj = self._projects[subsong_idx]
         inst = (
             proj.instruments[instrument]
-            if instrument is not None and 0 <= instrument < LSDJ_INSTRUMENT_COUNT
+            if instrument is not None and 0 <= instrument < len(proj.instruments)
             else None
         )
         is_kit = inst is not None and inst.instrument_type == "kit"

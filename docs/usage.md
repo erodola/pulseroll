@@ -70,6 +70,13 @@ song.set_effect(0, 0, 0, "0A0F", column=1)
 cell = song.get_cell(0, 0, 0)
 print(cell.note, cell.instrument, cell.volume, cell.effects)
 
+# Populate a standalone Track directly with Track.set_note() (validates note & effect syntax)
+track = song.subsong.ensure_track(0, 0)
+track.set_note(4, "E-4", instrument=0, volume=12, effect="0481")
+
+# Label channels for ASCII dumps, HTML reports, MIDI tracks, and stem filenames
+song.subsong.channel_names[0] = "Pulse Lead"
+
 # Transpose pitch notes atomically across channel, order, and subsong slices
 song.transpose(+2, channels=[0], orders=[0], subsong=0)
 
@@ -108,6 +115,86 @@ All 13 `Song` subclasses can be constructed directly from scratch with format-na
 | `ArkosSong` | `title`, `author`, `composer`, `comment`, `psgs`, `initial_speed`, `replay_frequency_hz`, `n_rows` | 4 chars (`"V00F"`, `"G240"`) | `"off"` | `None` (unsupported) | Multi-PSG (`3×N` AY-3-8912 / YM2149F ch); 1–4 FX cols (lossless 12-bit via `arkos_effect()`); pre-populates 1 reserved RST slot at index `0` (`"off"`), playable instruments `>= 1`; per-position variable heights, transposes, and `speed_tracks` / `event_tracks` |
 
 > **Pre-populated vs empty instrument banks:** `VT2Song` (31 fixed slots), `LSDJSong` (64 fixed slots), `UGESong` (45 fixed slots: 3 banks × 15, indexed bank-locally `0..14` in `set_note()`), and `ArkosSong` (1 reserved RST slot at index `0`) pre-populate `song.instruments` on construction. All other formats start with `instruments=[]` and expect you to append instruments before referencing them.
+
+### From-Scratch Authoring Examples (Arkos Tracker 3, BambooTracker, Vortex Tracker II)
+
+**Arkos Tracker 3 (`.aks`)** — configure `ArkosPSGConfig`, PSG cells with `link="softwareOnly"`, and Digidrum `event_tracks`:
+
+```python
+from pulseroll import (
+    ArkosInstrument,
+    ArkosInstrumentCell,
+    ArkosPSGConfig,
+    ArkosSampleData,
+    ArkosSong,
+    ArkosSpecialTrack,
+)
+
+aks = ArkosSong(title="CPC Groove", psgs=[ArkosPSGConfig.cpc()], n_rows=16, initial_speed=6)
+aks.instruments.append(
+    ArkosInstrument(
+        name="Lead",
+        instrument_type="psg",
+        is_looping=True,
+        cells=[ArkosInstrumentCell(volume=15, link="softwareOnly")],
+    )
+)
+aks.instruments.append(
+    ArkosInstrument(
+        name="Kick",
+        instrument_type="digi",
+        sample=ArkosSampleData(frequency_hz=11025, pcm_u8=bytes([128, 220, 40, 128] * 8)),
+    )
+)
+aks.subsongs[0].channel_names = ["Lead", "Chord", "Bass"]
+aks.set_note(0, 0, 0, "C-5", instrument=1)
+aks.subsongs[0].event_tracks[1] = ArkosSpecialTrack(index=1, cells={0: 2, 8: 2})
+aks.subsongs[0].patterns[0].event_track_index = 1
+```
+
+**BambooTracker (`.btm`)** — define `BTMFMEnvelope` / `BTM_INST_*` patches and allocate tracks with `sub.ensure_track()`:
+
+```python
+from pulseroll import (
+    BTM_INST_FM,
+    BTMFMEnvelope,
+    BTMFMOperator,
+    BTMInstrument,
+    BambooTrackerSong,
+)
+
+btm = BambooTrackerSong(title="PC-98 Lead", n_rows=16, tempo=140, speed=6)
+btm.properties.fm_envelopes[0] = BTMFMEnvelope(
+    index=0,
+    al=4,
+    fb=5,
+    operators=[BTMFMOperator(ar=31, dr=8, sr=4, rr=7, tl=24, ml=1) for _ in range(4)],
+)
+btm.instruments.append(BTMInstrument(index=0, name="FM Brass", inst_type=BTM_INST_FM, env_idx=0))
+tr = btm.subsongs[0].ensure_track(0, 0)
+tr.set_note(0, "C-4", instrument=0, volume=0)
+tr.set_note(4, "G-4", instrument=0, volume=0)
+```
+
+**Vortex Tracker II (`.vt2`)** — author `VT2SampleLine` envelopes, `VT2Ornament` arpeggios, and optional 6-channel TurboSound `second_chip`:
+
+```python
+from pulseroll import VT2Ornament, VT2SampleLine, VT2Song
+
+vt2 = VT2Song(title="AY Dual", n_rows=16, speed=6)
+vt2.instruments[0].lines = [
+    VT2SampleLine(tone=True, volume=15),
+    VT2SampleLine(tone=True, volume=12, tone_shift=-2),
+]
+vt2.instruments[0].loop = 1
+vt2.ornaments[0] = VT2Ornament(index=1, loop=0, values=[0, 4, 7])
+vt2.subsongs[0].channel_names = ["Lead", "Arp", "Bass"]
+vt2.set_note(0, 0, 0, "C-4", instrument=0, volume=15)
+
+chip2 = VT2Song(title="AY Dual Chip 2", n_rows=16, speed=6)
+chip2.set_note(0, 0, 0, "G-4", instrument=0, volume=14)
+vt2.second_chip = chip2
+```
 
 ### Concert A4 (`440 Hz`) & Octave Conventions by Format
 
@@ -342,7 +429,10 @@ song = load_song("demo.fur")
 # 1. Playback-equivalent optimization & compaction
 #    - deduplicate_instruments=True merges exact-content duplicate instruments before pruning
 #    - strip_redundant_cells=True clears redundant same-volume continuation cells (note-trigger
-#      instrument numbers are preserved because note triggers reload the instrument envelope)
+#      instrument numbers are preserved because note triggers reload the instrument envelope).
+#      Hardware caveat: on NES 2A03 and Game Boy DMG channels (where volume writes can re-trigger
+#      hardware envelopes/length counters or be skipped by drivers), redundant volume-cell stripping
+#      is intentionally conservative / skipped on channels where stripping could alter hardware output.
 optimized, report = optimize_song(song, deduplicate_instruments=True)
 print(report.format_text())  # bytes saved, deduplicated tracks/instruments, pruned orders/assets
 

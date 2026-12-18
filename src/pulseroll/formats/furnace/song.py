@@ -64,6 +64,7 @@ class FurnaceSong(Song):
         "asset_dirs_raw",
         "unknown_elements",
     })
+    _SUBSONG_DIFF_SKIP = frozenset()
 
     def __init__(
         self,
