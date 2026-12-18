@@ -133,6 +133,7 @@ class CompactReport:
     instruments_removed: int = 0
     wavetables_removed: int = 0
     samples_removed: int = 0
+    sequences_removed: int = 0
     redundant_cells_cleaned: int = 0
     actions: tuple[str, ...] = ()
 
@@ -161,6 +162,7 @@ class CompactReport:
             "instruments_removed": self.instruments_removed,
             "wavetables_removed": self.wavetables_removed,
             "samples_removed": self.samples_removed,
+            "sequences_removed": self.sequences_removed,
             "redundant_cells_cleaned": self.redundant_cells_cleaned,
             "actions": list(self.actions),
         }
@@ -179,6 +181,7 @@ class CompactReport:
             f"instruments removed: {self.instruments_removed} | "
             f"wavetables removed: {self.wavetables_removed} | "
             f"samples removed: {self.samples_removed} | "
+            f"sequences removed: {self.sequences_removed} | "
             f"redundant cells cleaned: {self.redundant_cells_cleaned}",
         ]
         for action in self.actions:
@@ -292,11 +295,11 @@ def _vt2_sample_is_blank(smp: Any) -> bool:
             and not getattr(ln, "noise", False)
             and not getattr(ln, "envelope", False)
             and getattr(ln, "volume", 0) == 0
-            and getattr(ln, "tone_offset", 0) == 0
-            and getattr(ln, "noise_env_offset", 0) == 0
+            and getattr(ln, "tone_shift", 0) == 0
+            and getattr(ln, "noise_or_env_shift", 0) == 0
             and not getattr(ln, "tone_accum", False)
-            and not getattr(ln, "noise_env_accum", False)
-            and getattr(ln, "vol_slide", 0) == 0
+            and not getattr(ln, "noise_or_env_accum", False)
+            and getattr(ln, "volume_slide", 0) == 0
         ):
             return True
     return False
@@ -1042,6 +1045,137 @@ def _prune_unused_tracks(song: Song) -> int:
     return max(0, before - after)
 
 
+def _normalize_btm_exported_instrument(exp: Any) -> Any:
+    """Return a normalized copy of an exported BTMInstrument with property/sample slot indices zeroed."""
+    from .formats.bambootracker.instruments import (
+        BTM_INST_ADPCM,
+        BTM_INST_DRUMKIT,
+        BTM_INST_FM,
+        BTM_INST_SSG,
+        BTMProperties,
+        PROP_ADPCM_ARPEGGIO,
+        PROP_ADPCM_ENVELOPE,
+        PROP_ADPCM_PAN,
+        PROP_ADPCM_PITCH,
+        PROP_FM_ARPEGGIO,
+        PROP_FM_OPSEQ_START,
+        PROP_FM_PAN,
+        PROP_FM_PITCH,
+        PROP_SSG_ARPEGGIO,
+        PROP_SSG_ENVELOPE,
+        PROP_SSG_PITCH,
+        PROP_SSG_TONE_NOISE,
+        PROP_SSG_WAVEFORM,
+    )
+
+    norm = _copy.deepcopy(exp)
+    norm.index = 0
+    old_props = norm.embedded_properties
+    new_props = BTMProperties()
+
+    if norm.inst_type == BTM_INST_FM:
+        if old_props is not None and norm.env_idx in old_props.fm_envelopes:
+            env = _copy.deepcopy(old_props.fm_envelopes[norm.env_idx])
+            env.index = 0
+            new_props.fm_envelopes[0] = env
+        norm.env_idx = 0
+        if norm.lfo_enabled and old_props is not None and norm.lfo_idx in old_props.fm_lfos:
+            lfo = _copy.deepcopy(old_props.fm_lfos[norm.lfo_idx])
+            lfo.index = 0
+            new_props.fm_lfos[0] = lfo
+        norm.lfo_idx = 0
+        for op_i in range(38):
+            if norm.opseq_enabled[op_i] and old_props is not None:
+                key = (PROP_FM_OPSEQ_START + op_i, norm.opseq_idx[op_i])
+                if key in old_props.sequences:
+                    sq = _copy.deepcopy(old_props.sequences[key])
+                    sq.index = 0
+                    new_props.sequences[(PROP_FM_OPSEQ_START + op_i, 0)] = sq
+            norm.opseq_idx[op_i] = 0
+        arp_map: dict[int, int] = {}
+        pitch_map: dict[int, int] = {}
+        for slot in range(5):
+            if norm.arp_enabled[slot] and old_props is not None:
+                old_a = norm.arp_idx[slot]
+                if old_a not in arp_map:
+                    new_a = len(arp_map)
+                    arp_map[old_a] = new_a
+                    if (PROP_FM_ARPEGGIO, old_a) in old_props.sequences:
+                        sq = _copy.deepcopy(old_props.sequences[(PROP_FM_ARPEGGIO, old_a)])
+                        sq.index = new_a
+                        new_props.sequences[(PROP_FM_ARPEGGIO, new_a)] = sq
+                norm.arp_idx[slot] = arp_map[old_a]
+            else:
+                norm.arp_idx[slot] = 0
+            if norm.pitch_enabled[slot] and old_props is not None:
+                old_p = norm.pitch_idx[slot]
+                if old_p not in pitch_map:
+                    new_p = len(pitch_map)
+                    pitch_map[old_p] = new_p
+                    if (PROP_FM_PITCH, old_p) in old_props.sequences:
+                        sq = _copy.deepcopy(old_props.sequences[(PROP_FM_PITCH, old_p)])
+                        sq.index = new_p
+                        new_props.sequences[(PROP_FM_PITCH, new_p)] = sq
+                norm.pitch_idx[slot] = pitch_map[old_p]
+            else:
+                norm.pitch_idx[slot] = 0
+        if norm.pan_enabled and old_props is not None and (PROP_FM_PAN, norm.pan_idx) in old_props.sequences:
+            sq = _copy.deepcopy(old_props.sequences[(PROP_FM_PAN, norm.pan_idx)])
+            sq.index = 0
+            new_props.sequences[(PROP_FM_PAN, 0)] = sq
+        norm.pan_idx = 0
+    elif norm.inst_type == BTM_INST_SSG:
+        for attr_en, pid, attr_idx in (
+            ("ssg_wave_enabled", PROP_SSG_WAVEFORM, "ssg_wave_idx"),
+            ("ssg_tn_enabled", PROP_SSG_TONE_NOISE, "ssg_tn_idx"),
+            ("ssg_env_enabled", PROP_SSG_ENVELOPE, "ssg_env_idx"),
+            ("ssg_arp_enabled", PROP_SSG_ARPEGGIO, "ssg_arp_idx"),
+            ("ssg_pitch_enabled", PROP_SSG_PITCH, "ssg_pitch_idx"),
+        ):
+            if getattr(norm, attr_en) and old_props is not None:
+                old_si = getattr(norm, attr_idx)
+                if (pid, old_si) in old_props.sequences:
+                    sq = _copy.deepcopy(old_props.sequences[(pid, old_si)])
+                    sq.index = 0
+                    new_props.sequences[(pid, 0)] = sq
+            setattr(norm, attr_idx, 0)
+    elif norm.inst_type == BTM_INST_ADPCM:
+        norm.adpcm_sample_idx = 0
+        if norm.embedded_samples:
+            norm.embedded_samples[0].index = 0
+        for attr_en, pid, attr_idx in (
+            ("adpcm_env_enabled", PROP_ADPCM_ENVELOPE, "adpcm_env_idx"),
+            ("adpcm_arp_enabled", PROP_ADPCM_ARPEGGIO, "adpcm_arp_idx"),
+            ("adpcm_pitch_enabled", PROP_ADPCM_PITCH, "adpcm_pitch_idx"),
+            ("adpcm_pan_enabled", PROP_ADPCM_PAN, "adpcm_pan_idx"),
+        ):
+            if getattr(norm, attr_en) and old_props is not None:
+                old_si = getattr(norm, attr_idx)
+                if (pid, old_si) in old_props.sequences:
+                    sq = _copy.deepcopy(old_props.sequences[(pid, old_si)])
+                    sq.index = 0
+                    new_props.sequences[(pid, 0)] = sq
+            setattr(norm, attr_idx, 0)
+    elif norm.inst_type == BTM_INST_DRUMKIT:
+        smp_by_idx = {s.index: s for s in norm.embedded_samples}
+        s_map: dict[int, int] = {}
+        new_smps = []
+        for entry in norm.drumkit:
+            old_si = entry.sample_idx
+            if old_si not in s_map:
+                new_si = len(s_map)
+                s_map[old_si] = new_si
+                if old_si in smp_by_idx:
+                    sc = _copy.deepcopy(smp_by_idx[old_si])
+                    sc.index = new_si
+                    new_smps.append(sc)
+            entry.sample_idx = s_map[old_si]
+        norm.embedded_samples = new_smps
+
+    norm.embedded_properties = new_props
+    return norm
+
+
 def _deduplicate_instruments(song: Song) -> int:
     """Merge exact-content duplicate instrument definitions and remap pattern references."""
     fmt = song.FORMAT_NAME
@@ -1053,18 +1187,35 @@ def _deduplicate_instruments(song: Song) -> int:
         if not isinstance(song, UGESong):
             return 0
         sub = song.subsongs[0]
-        deduped = 0
-        for bank, channels in (
+        pool = sub.tracks[0]
+        # UGE shares a single track pool across all 4 channels! Compute referenced TIDs strictly per bank
+        # from sub.orders, and copy-on-write clone any TID shared across different channel banks before remapping!
+        bank_specs = (
             (song._duty_instruments, (0, 1)),
             (song._wave_instruments, (2,)),
             (song._noise_instruments, (3,)),
-        ):
+        )
+        deduped = 0
+        for bank_idx, (bank, channels) in enumerate(bank_specs):
+            bank_tids: set[int] = {
+                sub.orders.get(o, ch)
+                for o in range(sub.n_orders)
+                for ch in channels
+            }
+            other_channels = tuple(c for bi, (_b, chs) in enumerate(bank_specs) if bi != bank_idx for c in chs)
+            other_tids: set[int] = {
+                sub.orders.get(o, ch)
+                for o in range(sub.n_orders)
+                for ch in other_channels
+            }
             used: set[int] = set()
-            for ch in channels:
-                for tr in sub.tracks[ch].values():
-                    for _, cell in tr.iter_nonempty():
-                        if cell.instrument is not None and 0 <= cell.instrument < UGE_INSTRUMENTS_PER_BANK:
-                            used.add(cell.instrument)
+            for tid in bank_tids:
+                tr = pool.get(tid)
+                if tr is None:
+                    continue
+                for _, cell in tr.iter_nonempty():
+                    if cell.instrument is not None and 0 <= cell.instrument < UGE_INSTRUMENTS_PER_BANK:
+                        used.add(cell.instrument)
             canon_by_idx: list[int] = []
             remap: dict[int, int] = {}
             for idx in sorted(used):
@@ -1076,13 +1227,37 @@ def _deduplicate_instruments(song: Song) -> int:
                     canon_by_idx.append(idx)
             if remap:
                 deduped += len(remap)
-                for ch in channels:
-                    for tr in sub.tracks[ch].values():
-                        for r, cell in list(tr.iter_nonempty()):
-                            if cell.instrument is not None and cell.instrument in remap:
-                                upd = cell.copy()
-                                upd.instrument = remap[cell.instrument]
-                                tr.set_cell(r, upd)
+                all_used_tids = set(pool) | {
+                    sub.orders.get(o, ch) for o in range(sub.n_orders) for ch in range(4)
+                }
+                for tid in sorted(bank_tids):
+                    tr = pool.get(tid)
+                    if tr is None:
+                        continue
+                    needs_edit = any(
+                        cell.instrument is not None and cell.instrument in remap
+                        for _, cell in tr.iter_nonempty()
+                    )
+                    if not needs_edit:
+                        continue
+                    target_tr = tr
+                    if tid in other_tids:
+                        # Copy-on-write clone so remapping this bank NEVER corrupts another channel bank!
+                        free_tid = next((i for i in range(max(all_used_tids, default=0) + 2) if i not in all_used_tids), None)
+                        assert free_tid is not None
+                        cloned = tr.copy()
+                        pool[free_tid] = cloned
+                        all_used_tids.add(free_tid)
+                        for o in range(sub.n_orders):
+                            for ch in channels:
+                                if sub.orders.get(o, ch) == tid:
+                                    sub.orders.set(o, ch, free_tid)
+                        target_tr = cloned
+                    for r, cell in list(target_tr.iter_nonempty()):
+                        if cell.instrument is not None and cell.instrument in remap:
+                            upd = cell.copy()
+                            upd.instrument = remap[cell.instrument]
+                            target_tr.set_cell(r, upd)
         return deduped
 
     if fmt == "lsdj":
@@ -1130,7 +1305,23 @@ def _deduplicate_instruments(song: Song) -> int:
             slot0 = smp.index - 1
             if slot0 not in used_v or _vt2_sample_is_blank(smp):
                 continue
-            key_v = (smp.loop, tuple(smp.lines))
+            key_v = (
+                smp.loop,
+                tuple(
+                    (
+                        ln.tone,
+                        ln.noise,
+                        ln.envelope,
+                        ln.tone_shift,
+                        ln.tone_accum,
+                        ln.noise_or_env_shift,
+                        ln.noise_or_env_accum,
+                        ln.volume,
+                        ln.volume_slide,
+                    )
+                    for ln in smp.lines
+                ),
+            )
             if key_v in seen_v:
                 remap_v[slot0] = seen_v[key_v]
             else:
@@ -1152,6 +1343,7 @@ def _deduplicate_instruments(song: Song) -> int:
                 continue
             probe = _copy.deepcopy(ins)
             probe.index = 0
+            probe.sequences = [(en, s_i if en else 0) for en, s_i in probe.sequences]
             match = next((ci for ci, cp in canon_f if cp == probe), None)
             if match is not None:
                 remap_f[ins.index] = match
@@ -1173,10 +1365,9 @@ def _deduplicate_instruments(song: Song) -> int:
             if b_ins.index not in used_b:
                 continue
             try:
-                exp = song.export_instrument(b_ins.index)
+                exp = _normalize_btm_exported_instrument(song.export_instrument(b_ins.index))
             except Exception:
                 continue
-            exp.index = 0
             match = next((ci for ci, ce in canon_b if ce == exp), None)
             if match is not None:
                 remap_b[b_ins.index] = match
@@ -1237,6 +1428,15 @@ def _deduplicate_instruments(song: Song) -> int:
             canon_std.append(idx)
     if remap_std:
         song._remap_track_instruments(lambda ins: remap_std.get(ins, ins))
+        if fmt == "arkos":
+            from .formats.arkos.instruments import ArkosSubsong
+
+            for sub in song.subsongs:
+                if isinstance(sub, ArkosSubsong):
+                    for et in sub.event_tracks.values():
+                        for r, val in list(et.cells.items()):
+                            if val in remap_std:
+                                et.cells[r] = remap_std[val]
     return len(remap_std)
 
 
@@ -1295,18 +1495,23 @@ def _has_pattern_effect_codes(song: Song, codes: frozenset[str]) -> bool:
     return False
 
 
-def _prune_unused_assets(song: Song) -> tuple[int, int]:
-    """Prune unreferenced wavetables and samples cleanly; return ``(waves_removed, samples_removed)``."""
+def _prune_unused_assets(song: Song) -> tuple[int, int, int]:
+    """Prune unreferenced wavetables, samples, and sequences/tables; return ``(waves, samples, sequences)``."""
     fmt = song.FORMAT_NAME
     if fmt == "fur":
-        return _prune_furnace_assets(song)
+        w, s = _prune_furnace_assets(song)
+        return w, s, 0
     if fmt == "dmf":
-        return _prune_dmf_assets(song)
+        w, s = _prune_dmf_assets(song)
+        return w, s, 0
     if fmt == "ftm":
         return _prune_ftm_assets(song)
     if fmt == "btm":
-        return _prune_btm_assets(song)
-    return 0, 0
+        w, s = _prune_btm_assets(song)
+        return w, s, 0
+    if fmt == "goattracker":
+        return 0, 0, _prune_gt2_tables(song)
+    return 0, 0, 0
 
 
 def _prune_furnace_assets(song: Song) -> tuple[int, int]:
@@ -1452,14 +1657,15 @@ def _prune_dmf_assets(song: Song) -> tuple[int, int]:
     return waves_removed, 0
 
 
-def _prune_ftm_assets(song: Song) -> tuple[int, int]:
+def _prune_ftm_assets(song: Song) -> tuple[int, int, int]:
     from .formats.famitracker.instruments import INST_2A03, INST_N163, INST_S5B, INST_VRC6
     from .formats.famitracker.song import FTMSong
 
     if not isinstance(song, FTMSong):
-        return 0, 0
+        return 0, 0, 0
 
     samples_removed = 0
+    sequences_removed = 0
     # 1. Prune unused DPCM samples (referenced via 1-based sample_idx in inst.dpcm_keymap).
     if song.samples:
         used_1based: set[int] = set()
@@ -1487,6 +1693,7 @@ def _prune_ftm_assets(song: Song) -> tuple[int, int]:
 
     # 2. Prune unused FTMSequence entries not referenced by any surviving instrument.
     if song.sequences:
+        before_seq = len(song.sequences)
         chip_map = {
             INST_2A03: "2a03",
             INST_VRC6: "vrc6",
@@ -1504,8 +1711,222 @@ def _prune_ftm_assets(song: Song) -> tuple[int, int]:
         song.sequences = [
             seq for seq in song.sequences if (seq.chip, seq.seq_type, seq.index) in used_seqs
         ]
+        sequences_removed = before_seq - len(song.sequences)
 
-    return 0, samples_removed
+    return 0, samples_removed, sequences_removed
+
+
+def _prune_gt2_tables(song: Song) -> int:
+    """Prune unreachable rows from GoatTracker 2 wave/pulse/filter/speed tables and remap all pointers."""
+    from .formats.goattracker.song import GoatTrackerSong
+
+    if not isinstance(song, GoatTrackerSong):
+        return 0
+
+    # Collect unique tracks referenced across all subsongs.
+    unique_tracks: list[Track] = []
+    seen_tr_ids: set[int] = set()
+    for sub in song.subsongs:
+        for _, _, tr in sub.iter_unique_tracks():
+            if id(tr) not in seen_tr_ids:
+                seen_tr_ids.add(id(tr))
+                unique_tracks.append(tr)
+
+    # Collect pattern effect roots across all tracks.
+    pat_wave_roots: set[int] = set()
+    pat_pulse_roots: set[int] = set()
+    pat_filter_roots: set[int] = set()
+    pat_speed_roots: set[int] = set()
+    for tr in unique_tracks:
+        for _r, cell in tr.iter_nonempty():
+            for fx in _nonnull_effects(cell.effects):
+                if fx.param is None or fx.param <= 0:
+                    continue
+                code = fx.code.upper()
+                if code == "8":
+                    pat_wave_roots.add(fx.param)
+                elif code == "9":
+                    pat_pulse_roots.add(fx.param)
+                elif code == "A":
+                    pat_filter_roots.add(fx.param)
+                elif code in ("1", "2", "3", "4", "E"):
+                    pat_speed_roots.add(fx.param)
+
+    def _walk_sequential_table(
+        tbl: list[Any],
+        roots: set[int],
+        *,
+        is_wave: bool = False,
+    ) -> set[int]:
+        n = len(tbl)
+        visited: set[int] = set()
+        queue = [r for r in roots if 1 <= r <= n]
+        while queue:
+            cur = queue.pop()
+            while 1 <= cur <= n and cur not in visited:
+                visited.add(cur)
+                entry = tbl[cur - 1]
+                if entry.is_jump:
+                    if 1 <= entry.right <= n:
+                        cur = entry.right
+                    else:
+                        break
+                else:
+                    if is_wave and entry.left == 0xF8 and 1 <= entry.right <= n and entry.right not in visited:
+                        queue.append(entry.right)
+                    cur += 1
+        return visited
+
+    total_removed = 0
+
+    # 1. Wave table (pruned first so dead wave-table 0xF1..0xFE commands don't keep dead pulse/filter/speed rows!)
+    wave_remap: dict[int, int] = {}
+    if song.wave_table:
+        w_roots = set(pat_wave_roots)
+        for idx, inst in enumerate(song.instruments):
+            if idx != 62 and inst.wave_ptr > 0:
+                w_roots.add(inst.wave_ptr)
+        w_used = _walk_sequential_table(song.wave_table, w_roots, is_wave=True)
+        if len(w_used) < len(song.wave_table):
+            kept_w = sorted(w_used)
+            wave_remap = {old: new for new, old in enumerate(kept_w, start=1)}
+            new_wt = []
+            for old in kept_w:
+                ec = song.wave_table[old - 1].copy()
+                if ec.is_jump and ec.right in wave_remap:
+                    ec.right = wave_remap[ec.right]
+                elif ec.left == 0xF8 and ec.right in wave_remap:
+                    ec.right = wave_remap[ec.right]
+                new_wt.append(ec)
+            total_removed += len(song.wave_table) - len(new_wt)
+            song.wave_table = new_wt
+            for idx, inst in enumerate(song.instruments):
+                if idx != 62 and inst.wave_ptr in wave_remap:
+                    inst.wave_ptr = wave_remap[inst.wave_ptr]
+
+    # Collect embedded wave-table command roots from SURVIVING wave_table entries!
+    wt_pulse_roots: set[int] = set()
+    wt_filter_roots: set[int] = set()
+    wt_speed_roots: set[int] = set()
+    for entry in song.wave_table:
+        if entry.right <= 0:
+            continue
+        if entry.left == 0xF9:
+            wt_pulse_roots.add(entry.right)
+        elif entry.left == 0xFA:
+            wt_filter_roots.add(entry.right)
+        elif entry.left in (0xF1, 0xF2, 0xF3, 0xF4, 0xFE):
+            wt_speed_roots.add(entry.right)
+
+    # 2. Pulse table
+    pulse_remap: dict[int, int] = {}
+    if song.pulse_table:
+        p_roots = pat_pulse_roots | wt_pulse_roots
+        for idx, inst in enumerate(song.instruments):
+            if idx != 62 and inst.pulse_ptr > 0:
+                p_roots.add(inst.pulse_ptr)
+        p_used = _walk_sequential_table(song.pulse_table, p_roots)
+        if len(p_used) < len(song.pulse_table):
+            kept_p = sorted(p_used)
+            pulse_remap = {old: new for new, old in enumerate(kept_p, start=1)}
+            new_pt = []
+            for old in kept_p:
+                ec = song.pulse_table[old - 1].copy()
+                if ec.is_jump and ec.right in pulse_remap:
+                    ec.right = pulse_remap[ec.right]
+                new_pt.append(ec)
+            total_removed += len(song.pulse_table) - len(new_pt)
+            song.pulse_table = new_pt
+            for idx, inst in enumerate(song.instruments):
+                if idx != 62 and inst.pulse_ptr in pulse_remap:
+                    inst.pulse_ptr = pulse_remap[inst.pulse_ptr]
+
+    # 3. Filter table
+    filter_remap: dict[int, int] = {}
+    if song.filter_table:
+        f_roots = pat_filter_roots | wt_filter_roots
+        for idx, inst in enumerate(song.instruments):
+            if idx != 62 and inst.filter_ptr > 0:
+                f_roots.add(inst.filter_ptr)
+        f_used = _walk_sequential_table(song.filter_table, f_roots)
+        if len(f_used) < len(song.filter_table):
+            kept_f = sorted(f_used)
+            filter_remap = {old: new for new, old in enumerate(kept_f, start=1)}
+            new_ft = []
+            for old in kept_f:
+                ec = song.filter_table[old - 1].copy()
+                if ec.is_jump and ec.right in filter_remap:
+                    ec.right = filter_remap[ec.right]
+                new_ft.append(ec)
+            total_removed += len(song.filter_table) - len(new_ft)
+            song.filter_table = new_ft
+            for idx, inst in enumerate(song.instruments):
+                if idx != 62 and inst.filter_ptr in filter_remap:
+                    inst.filter_ptr = filter_remap[inst.filter_ptr]
+
+    # 4. Speed table (direct 1-based row lookups — no sequential fallthrough or 0xFF jumps)
+    speed_remap: dict[int, int] = {}
+    if song.speed_table:
+        s_roots = pat_speed_roots | wt_speed_roots
+        for idx, inst in enumerate(song.instruments):
+            if idx != 62 and inst.speed_ptr > 0:
+                s_roots.add(inst.speed_ptr)
+        n_s = len(song.speed_table)
+        s_used = {r for r in s_roots if 1 <= r <= n_s}
+        if len(s_used) < n_s:
+            kept_s = sorted(s_used)
+            speed_remap = {old: new for new, old in enumerate(kept_s, start=1)}
+            new_st = [song.speed_table[old - 1].copy() for old in kept_s]
+            total_removed += n_s - len(new_st)
+            song.speed_table = new_st
+            for idx, inst in enumerate(song.instruments):
+                if idx != 62 and inst.speed_ptr in speed_remap:
+                    inst.speed_ptr = speed_remap[inst.speed_ptr]
+
+    # Remap embedded wave_table commands referencing pulse/filter/speed tables
+    if pulse_remap or filter_remap or speed_remap:
+        for entry in song.wave_table:
+            if entry.left == 0xF9 and entry.right in pulse_remap:
+                entry.right = pulse_remap[entry.right]
+            elif entry.left == 0xFA and entry.right in filter_remap:
+                entry.right = filter_remap[entry.right]
+            elif entry.left in (0xF1, 0xF2, 0xF3, 0xF4, 0xFE) and entry.right in speed_remap:
+                entry.right = speed_remap[entry.right]
+
+    # Remap pattern effects referencing wave/pulse/filter/speed tables
+    if wave_remap or pulse_remap or filter_remap or speed_remap:
+        for tr in unique_tracks:
+            for r, cell in list(tr.iter_nonempty()):
+                if not cell.effects:
+                    continue
+                changed = False
+                new_fxs: list[Effect | None] = []
+                for fx_opt in _norm_cell_effects(cell.effects):
+                    if fx_opt is not None and fx_opt.param is not None:
+                        code = fx_opt.code.upper()
+                        if code == "8" and fx_opt.param in wave_remap:
+                            new_fxs.append(Effect(fx_opt.code, wave_remap[fx_opt.param]))
+                            changed = True
+                            continue
+                        if code == "9" and fx_opt.param in pulse_remap:
+                            new_fxs.append(Effect(fx_opt.code, pulse_remap[fx_opt.param]))
+                            changed = True
+                            continue
+                        if code == "A" and fx_opt.param in filter_remap:
+                            new_fxs.append(Effect(fx_opt.code, filter_remap[fx_opt.param]))
+                            changed = True
+                            continue
+                        if code in ("1", "2", "3", "4", "E") and fx_opt.param in speed_remap:
+                            new_fxs.append(Effect(fx_opt.code, speed_remap[fx_opt.param]))
+                            changed = True
+                            continue
+                    new_fxs.append(fx_opt)
+                if changed:
+                    upd = cell.copy()
+                    upd.effects = tuple(new_fxs)
+                    tr.set_cell(r, upd)
+
+    return total_removed
 
 
 # ---------------------------------------------------------------------------
@@ -1597,12 +2018,15 @@ def compact_song(
 
     waves_removed = 0
     samples_removed = 0
+    sequences_removed = 0
     if prune_ast_flag:
-        waves_removed, samples_removed = _prune_unused_assets(song)
+        waves_removed, samples_removed, sequences_removed = _prune_unused_assets(song)
         if waves_removed:
             actions.append(f"removed {waves_removed} unused wavetable(s)")
         if samples_removed:
             actions.append(f"removed {samples_removed} unused sample(s)")
+        if sequences_removed:
+            actions.append(f"removed {sequences_removed} unused sequence/table row(s)")
 
     # Compact attached second_chip on VT2 TurboSound modules too.
     aux = song._auxiliary_song()
@@ -1625,6 +2049,7 @@ def compact_song(
         instruments_removed += aux_report.instruments_removed
         waves_removed += aux_report.wavetables_removed
         samples_removed += aux_report.samples_removed
+        sequences_removed += aux_report.sequences_removed
         redundant_cleaned += aux_report.redundant_cells_cleaned
         for act in aux_report.actions:
             actions.append(f"second_chip: {act}")
@@ -1641,6 +2066,7 @@ def compact_song(
         instruments_removed=instruments_removed,
         wavetables_removed=waves_removed,
         samples_removed=samples_removed,
+        sequences_removed=sequences_removed,
         redundant_cells_cleaned=redundant_cleaned,
         actions=tuple(actions),
     )

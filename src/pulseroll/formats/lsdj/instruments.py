@@ -805,6 +805,7 @@ class LSDJProjectSlot:
     block_count: int
     blocks: tuple[int, ...]
     format_version: int
+    subsong_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)

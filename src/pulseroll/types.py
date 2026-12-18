@@ -317,6 +317,9 @@ class Track:
         """
         if effect is not None and effects is not None:
             raise ValueError("Specify either effect or effects, not both.")
+        from ._validation import validate_track_note
+
+        validated_note = validate_track_note(note)
         coerced_fx: Sequence[Effect | None] = ()
         if effect is not None:
             coerced_fx = (_coerce_track_effect(effect),)
@@ -326,7 +329,7 @@ class Track:
                     "effects must be a sequence of Effect/str/None, not str/bytes; use effect=... for one."
                 )
             coerced_fx = tuple(_coerce_track_effect(fx) for fx in effects)
-        self.set_cell(row, Cell(note=note, instrument=instrument, volume=volume, effects=coerced_fx))
+        self.set_cell(row, Cell(note=validated_note, instrument=instrument, volume=volume, effects=coerced_fx))
 
     def iter_nonempty(self) -> Iterator[tuple[int, Cell]]:
         """Yield ``(row, cell)`` pairs for all non-empty rows in ascending row order."""

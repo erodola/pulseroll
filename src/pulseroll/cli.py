@@ -170,26 +170,30 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         if not records:
             print("No files found.")
             return 0
+        from ._validation import sanitize_terminal_text
+
         rows: list[tuple[str, str, str, str]] = []
         for rec in records:
-            fmt = rec["detected_format"] or "-"
+            fmt = sanitize_terminal_text(str(rec["detected_format"] or "-"))
             status = "ok" if (rec["supported"] and not rec["errors"]) else ("error" if rec["errors"] else "unsupported")
             meta = rec["metadata"]
             details_parts: list[str] = []
             if isinstance(meta, dict):
                 if meta.get("title"):
-                    details_parts.append(str(meta["title"]))
+                    details_parts.append(sanitize_terminal_text(str(meta["title"])))
                 if meta.get("system"):
-                    details_parts.append(str(meta["system"]))
+                    details_parts.append(sanitize_terminal_text(str(meta["system"])))
                 elif meta.get("chips"):
                     chips_val = meta["chips"]
                     if isinstance(chips_val, list):
-                        details_parts.append(",".join(str(c) for c in chips_val))
+                        details_parts.append(",".join(sanitize_terminal_text(str(c)) for c in chips_val))
             if rec["errors"]:
-                details_parts.append(f"errors: {'; '.join(rec['errors'])}")
+                details_parts.append(
+                    f"errors: {'; '.join(sanitize_terminal_text(str(e)) for e in rec['errors'])}"
+                )
             elif rec["warnings"]:
                 details_parts.append(f"warnings: {len(rec['warnings'])}")
-            rows.append((rec["path"], fmt, status, " | ".join(details_parts)))
+            rows.append((sanitize_terminal_text(str(rec["path"])), fmt, status, " | ".join(details_parts)))
 
         w_path = max(len("PATH"), *(len(r[0]) for r in rows))
         w_fmt = max(len("FORMAT"), *(len(r[1]) for r in rows))
@@ -304,17 +308,25 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(_dump_json(payload))
         return 0
 
-    print(f"Format:      {view.format}")
+    from ._validation import sanitize_terminal_text
+
+    safe_title = sanitize_terminal_text(display_title)
+    safe_author = sanitize_terminal_text(view.author)
+    safe_system = sanitize_terminal_text(view.system)
+    safe_tracker = sanitize_terminal_text(view.tracker)
+    safe_chips = [sanitize_terminal_text(c) for c in chips]
+
+    print(f"Format:      {sanitize_terminal_text(view.format)}")
     if display_title:
-        print(f"Title:       {display_title}")
+        print(f"Title:       {safe_title}")
     if view.author:
-        print(f"Author:      {view.author}")
+        print(f"Author:      {safe_author}")
     if view.system:
-        print(f"System:      {view.system}")
+        print(f"System:      {safe_system}")
     if view.tracker:
-        print(f"Tracker:     {view.tracker}")
-    if chips:
-        print(f"Chips:       {', '.join(chips)}")
+        print(f"Tracker:     {safe_tracker}")
+    if safe_chips:
+        print(f"Chips:       {', '.join(safe_chips)}")
     print(f"Channels:    {view.n_channels}" + (" (+second chip)" if has_aux else ""))
     print(f"Subsongs:    {view.n_subsongs}")
     if bank_info is not None:
@@ -331,14 +343,15 @@ def _cmd_info(args: argparse.Namespace) -> int:
     print(f"Wavetables:  {view.n_wavetables}")
     print(f"Samples:     {view.n_samples}")
     for sv in subsongs_to_emit:
+        safe_sv_name = sanitize_terminal_text(sv.name)
         if is_lsdj_sav and sv.index == 0:
-            label = f" (working RAM: {sv.name})" if sv.name else " (working RAM)"
+            label = f" (working RAM: {safe_sv_name})" if safe_sv_name else " (working RAM)"
         elif is_lsdj_sav and sv.index in slot_by_sub:
             ps = slot_by_sub[sv.index]
-            name_part = f", {sv.name}" if sv.name else ""
+            name_part = f", {safe_sv_name}" if safe_sv_name else ""
             label = f" (slot {ps.slot:02d}{name_part}, v{ps.version}, fmt v{ps.format_version}, {ps.block_count} blk)"
         else:
-            label = f" ({sv.name})" if sv.name else ""
+            label = f" ({safe_sv_name})" if safe_sv_name else ""
         print(
             f"  Subsong {sv.index}{label}: {sv.n_orders} orders, {sv.n_rows} rows, "
             f"{sv.n_channels} ch, {sv.tick_hz:g} Hz, speeds={list(sv.speeds)}"
@@ -346,7 +359,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     if song.load_warnings:
         print(f"Warnings ({len(song.load_warnings)}):")
         for w in song.load_warnings:
-            print(f"  - {w}")
+            print(f"  - {sanitize_terminal_text(w)}")
     return 0
 
 
@@ -458,8 +471,11 @@ def _cmd_timing(args: argparse.Namespace) -> int:
         print(_dump_json({"path": str(args.path), "format": song.FORMAT_NAME, "subsongs": subsongs_out}))
         return 0
 
+    from ._validation import sanitize_terminal_text
+
     for entry in subsongs_out:
-        label = f" ({entry['name']})" if entry["name"] else ""
+        safe_name = sanitize_terminal_text(str(entry["name"])) if entry["name"] else ""
+        label = f" ({safe_name})" if safe_name else ""
         print(f"Subsong {entry['subsong']}{label}:")
         print(f"  Tick Hz:      {entry['tick_hz']:g} Hz | Speeds: {entry['speeds']}")
         print(

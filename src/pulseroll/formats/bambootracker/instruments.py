@@ -432,6 +432,7 @@ class BTMADPCMSample(SampleBuffer):
         "loop_start",
         "loop_end",
     )
+    _DIFF_SKIP = frozenset({"name"})
 
     def __init__(
         self,

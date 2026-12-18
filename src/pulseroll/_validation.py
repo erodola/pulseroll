@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import math
 import os
+import re
 import sys
 import warnings
 from typing import TYPE_CHECKING
@@ -15,6 +16,24 @@ if TYPE_CHECKING:
     from types import FrameType
 
 __all__: list[str] = []
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\)?"
+    r"|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
+    r"|\x1b[@-Z\\-_])"
+)
+_CTRL_RUN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/VT escape sequences and neutralize C0, DEL, and C1 control characters."""
+    if not text:
+        return ""
+    stripped = _ANSI_ESCAPE_RE.sub("", text)
+    return _CTRL_RUN_RE.sub(" ", stripped)
 
 NOTE_NAMES: tuple[str, ...] = ("C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-")
 _NOTE_TO_SEMITONE: dict[str, int] = {name: idx for idx, name in enumerate(NOTE_NAMES)}
@@ -278,4 +297,33 @@ def validate_note(
         lo = semitone_to_note(min_semitone)
         hi = semitone_to_note(max_semitone)
         raise ValueError(f"Note {note!r} is outside allowed range {lo}..{hi}.")
+    return f"{NOTE_NAMES[semitone]}{octave}"
+
+
+def validate_track_note(note: object) -> str:
+    """Validate format-agnostic tracker note syntax for :meth:`Track.set_note`."""
+    if not isinstance(note, str):
+        raise TypeError(f"Expected str for note, got {type(note).__name__}.")
+    if note == "":
+        return ""
+    if note in NON_TRIGGER_SPECIAL_NOTES or note in ECHO_NOTE_SLOTS:
+        return note
+    if len(note) == 3 and note[1:] == "-#" and note[0].upper() in HEX_DIGITS_UPPER:
+        return f"{note[0].upper()}-#"
+    if (
+        len(note) == 4
+        and note[1:3] == "-#"
+        and note[0].upper() in HEX_DIGITS_UPPER
+        and note[3] in "012345"
+    ):
+        return f"{note[0].upper()}-#" if note[3] == "0" else f"{note[0].upper()}-#{note[3]}"
+    if note.startswith("FREQ:"):
+        raw_tail = note[5:]
+        if raw_tail.isascii() and raw_tail.isdigit():
+            return f"FREQ:{int(raw_tail)}"
+        raise ValueError(f"Invalid FREQ note {note!r}.")
+    parsed = parse_note(note)
+    if parsed is None:
+        raise ValueError(f"Invalid note {note!r}.")
+    semitone, octave = parsed
     return f"{NOTE_NAMES[semitone]}{octave}"

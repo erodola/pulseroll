@@ -203,7 +203,7 @@ class UGEInstrument:
     noise_macro: tuple[int, ...] = (0, 0, 0, 0, 0, 0)
     _legacy_shift_clock_freq: int = field(default=0, repr=False)
     _legacy_dividing_ratio: int = field(default=0, repr=False)
-    _raw_name: bytes | None = field(default=None, repr=False)
+    _raw_name: bytes | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str):

@@ -4,6 +4,41 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-18
+
+4-persona v1.7.2 audit fixes across `optimize_song()` (`#252`), `concatenate_songs()` (`#253`), terminal/HTML/round-trip `diff` security & hardening (`#254`), and MIDI/linter/exports/docs polish (`#255`).
+
+### Added
+- **Top-level synthesis exports & structural inspection ergonomics (`#255`)**:
+  - Added named `FUR_INST_*` instrument type constants and `FUR_MACRO_*` macro code constants in `pulseroll.formats.furnace` and lazily re-exported them (alongside BambooTracker `PROP_*` sequence property constants and all Furnace feature classes) at top-level `pulseroll`.
+  - Added `CompactReport.sequences_removed` reporting pruned FTM sequences and GoatTracker 2 unreachable table rows (`#252`).
+  - Added `LSDJProjectSlot.subsong_index` mapping `.sav` archived slots directly into `song.subsongs` (`#255`).
+  - Added compact from-scratch authoring examples for Arkos Tracker 3, BambooTracker, and Vortex Tracker II plus `sub.channel_names`, `Track.set_note()`, and `strip_redundant_cells=True` NES/GB hardware-skip documentation in `README.md` and `docs/usage.md` (`#255`).
+
+### Fixed
+- **`optimize_song()` fixes & GoatTracker 2 table pruning (`#252`)**:
+  - Fixed UGE cross-bank instrument corruption in shared pattern pools by computing used pattern IDs per bank from `sub.orders` and copy-on-write cloning any pattern shared across banks before remapping.
+  - Fixed VT2 `TypeError: unhashable type: 'VT2SampleLine'` in `_deduplicate_instruments()` and corrected `_vt2_sample_is_blank()` field names (`tone_shift`, `noise_or_env_shift`, `noise_or_env_accum`, `volume_slide`).
+  - Remapped Arkos Digidrum `ArkosSubsong.event_tracks` during `deduplicate_instruments=True`.
+  - Excluded `UGEInstrument._raw_name` from dataclass equality (`compare=False`) so post-reload `optimize_song()` is strictly idempotent.
+  - Normalized BambooTracker exported FM/SSG/ADPCM/drumkit slot indices before instrument deduplication so identical FM envelopes in different `env_idx` slots merge cleanly.
+  - Added unreachable table-row pruning for GoatTracker 2 (`wave_table`, `pulse_table`, `filter_table`, `speed_table`), remapping instrument pointers, pattern effects (`1/2/3/4/8/9/A/E`), and embedded wave-table commands (`0xF1..0xFE`).
+- **`concatenate_songs()` fixes (`#253`)**:
+  - Rewrote `_concat_lsdj()` to track independent per-channel phrase cursors and emit exact silent padding chains on all sections (including final sections), eliminating channel wrap-around bleed and polyrhythmic desync.
+  - Added redundant-`G00` fallback for LSDJ `preserve_tempo=True` row-0 `Txx` injection and raised `ValueError` when all 4 channels carry non-redundant row-0 effects instead of silently dropping tempo changes.
+  - Added loop-wrap speed/tempo restoration at `(order=0, row=0)` across order-matrix formats (FTM, UGE, Furnace, etc.), LSDJ, and Arkos whenever `preserve_tempo=True` and the final section ends at a different speed/tempo than section 0.
+  - Preserved Furnace 1-speed vs 2-speed `0Fxx` semantics across section boundaries by switching `speed_count` via an exact-length groove when a section uses `0Fxx`/`09xx`.
+  - Normalized FTM disabled sequence slots `(False, stale_idx) -> (False, 0)` on both sides before `deduplicate_instruments=True` comparison.
+- **Security, HTML parity, round-trip `diff` parity & degenerate hardening (`#254`)**:
+  - Sanitized 7-bit/8-bit ANSI CSI/OSC/ESC sequences, C0, DEL, C1 (`0x80..0x9F`), and newlines in `Song.to_ascii()` (`title`, `sub.name`, `channel_names`) and CLI text outputs (`pulseroll info`, `tracks`, `probe`, `timing`), while keeping `--json` lossless.
+  - Honored custom `sub.channel_names` in `VT2Song.to_html()` (including TurboSound `second_chip`).
+  - Fixed save/reload `diff() == []` parity across `UGESong.title` / `subsongs[0].name`, `LSDJSong.set_working_song()` with `active_project=None`, `ArkosInstrument` vs `ArkosSampleData` loop fields & `"sample"` normalization, non-wire `BTMADPCMSample.name`, and display-only non-wire `sub.channel_names` (keeping wire-persisted `FurnaceSong` channel names diffed).
+  - Hardened `LSDJSong` against empty/short `proj.instruments`, guarded 0-order `OrderMatrix` in `to_html()`, and validated note syntax in `Track.set_note()`.
+- **MIDI export & linter accuracy (`#255`)**:
+  - Prevented simultaneous cross-track GM Channel 10 collisions (e.g. NES Noise + DPCM) from silently dropping hits under `to_midi(gm_percussion=True)` via consistent per-track unused GM key reassignment.
+  - Honored custom `sub.channel_names` and built-in BambooTracker rhythm names (`BD/SD/TOP/HH/TOM/RIM`) in `to_midi()` track names.
+  - Added NR43 LFSR clock shift 14/15 (`DMG002`) warning to `dmg_hardware` and clarified `famistudio` `FST002` rationale (16,369-byte unbanked `$C000-$FFF0` window requiring DPCM bankswitching).
+
 ## [1.7.2] - 2026-12-18
 
 Remaining edge-case fixes in `concatenate_songs()` (`#245`), `optimize_song()` / `split_stems()` / `deduplicate_instruments` (`#246`), and `to_ascii()` / UX polish (`#247`).

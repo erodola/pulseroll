@@ -60,7 +60,7 @@ class UGESong(Song):
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 1
     _DIFF_SKIP = frozenset({"format_version"})
-    _DIFF_PROPERTIES = ("comment", "ticks_per_row", "timer_enabled", "timer_divider", "routines")
+    _DIFF_PROPERTIES = ("title", "comment", "ticks_per_row", "timer_enabled", "timer_divider", "routines")
 
     def __init__(
         self,
@@ -144,6 +144,19 @@ class UGESong(Song):
         self._raw_comment: bytes | None = None
         self._raw_trailing_orders: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._raw_cell_volumes: dict[tuple[int, int], int] = {}
+
+    @property
+    def title(self) -> str:
+        """Song title (kept synchronized with ``subsongs[0].name``)."""
+        return self._title
+
+    @title.setter
+    def title(self, value: str) -> None:
+        if not isinstance(value, str):
+            raise TypeError(f"Expected str for title, got {type(value).__name__}.")
+        self._title = value
+        if hasattr(self, "subsongs") and self.subsongs:
+            self.subsongs[0].name = value
 
     @property
     def track_pool(self) -> dict[int, Track]:

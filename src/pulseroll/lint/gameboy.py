@@ -473,9 +473,31 @@ def _check_dmg_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 )
             )
         low_note_count = 0
+        noise_shift_count = 0
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
             gb_ch = _gb_local_channel(song, ch)
-            if gb_ch is None or gb_ch == 3:
+            if gb_ch is None:
+                continue
+            if gb_ch == 3:
+                if song.FORMAT_NAME == "uge" and noise_shift_count < 16:
+                    semi = _parse_semitone_safe(cell.note)
+                    if semi is not None:
+                        note_code = semi - 36  # C-3 == 0 in hUGETracker
+                        if 0 <= note_code <= 3:
+                            noise_shift_count += 1
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="DMG002",
+                                    target="dmg_hardware",
+                                    message=(
+                                        f"CH4 noise note {cell.note} maps to NR43 clock shift 14/15 "
+                                        "(unclocked silent LFSR on DMG hardware)."
+                                    ),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Use E-3 or higher on CH4 noise.",
+                                )
+                            )
                 continue
             semi = _parse_semitone_safe(cell.note)
             if semi is None:
