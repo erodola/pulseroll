@@ -4,6 +4,27 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-18
+
+Song optimization & size compaction (`#90`), sync-safe stem splitting & seamless song concatenation (`#94`), and `v1.6.7` follow-up polish (`#237`).
+
+### Added
+- **Automagic song optimizer & size compactor (`#90`)**:
+  - Added `CompactReport`, `compact_song()`, `optimize_song()`, and `Song.compact()` (`pulseroll.optimize`, re-exported from `pulseroll`) working across all 13 formats while preserving 100% playback equivalence (duration, note events, and round-trip validity).
+  - Deduplicates identical tracks, whole patterns, shared-pool patterns, LSDJ phrases/chains, and Arkos speed/event tracks; prunes timing-verified unreachable orders while remapping `Bxx`/`0Bxx`/`order_jumps`/`restart_order`/`end_position` targets; compacts unused tracks, instruments, wavetables, samples, and FTM sequences; and optionally cleans redundant volume/trailing-`None` cell data (`strip_redundant_cells=True`).
+- **Sync-safe stem splitting & seamless song concatenation (`#94`)**:
+  - Added `split_stems()` and `Song.split_stems()` (`pulseroll.stems`, re-exported from `pulseroll`) supporting automatic `by="channel"` and `by="chip"` grouping (including multi-chip Furnace, multi-PSG Arkos, and 6-ch VT2 TurboSound) as well as custom channel groups. Relocates or preserves global tempo, speed, groove, jump, and break commands from muted channels onto active or silent timing slots so every exported stem plays in sample-accurate lockstep.
+  - Added `concatenate_songs()` (`pulseroll.stems`, re-exported from `pulseroll`) to join compatible songs sequentially across all 13 formats with automatic track/pattern/instrument/wavetable/sample/sequence remapping, intermediate loop/halt neutralization, per-section tempo/speed initialization (`preserve_tempo=True`), optional `gap_orders`, and clear validation on format/chip/row-length mismatch or slot overflow.
+- **`pulseroll tracks --rows` & `FurnaceSong(chips=[int])` (`#237`)**:
+  - Added `--rows` (`start:stop[:step]` slice or comma-separated row indices) to `pulseroll tracks` for full parity with `Song.to_ascii(rows=...)`.
+  - Allowed `FurnaceSong(chips=[...])` to accept integer `FUR_CHIP_*` IDs (resolved via `CHIP_TABLE` / `LEGACY_COMPOUND_CHIPS`) alongside `FurnaceChip` instances.
+
+### Fixed
+- **v1.6.7 audit follow-up polish (`#237`)**:
+  - Keyed `LSDJSong._clone_shared_track()` step masks by `(song_row, ch, cid)` with pre-mutation chain snapshots so `transpose(..., orders=...)` selecting distinct step subsets on repeated occurrences of the same chain never over-transposes excluded orders.
+  - Checked `bool` slice bounds before `step == 0` in `Song._validate_ascii_rows()` (so `rows=slice(0, 4, False)` raises `TypeError`), formatted `rows=[]` cleanly as `Rows: empty`, and filtered shared-pool tracks under `to_ascii(order_only=False, channels=...)` to tracks referenced by the selected channels.
+  - Updated `docs/usage.md` with the exact `[FurnaceChip(chip_id=0x06, channels=5)]` default and Furnace/DMF FDS (`A-3 = 440 Hz`, `+12 st`) note alongside FTM FDS.
+
 ## [1.6.7] - 2026-12-17
 
 LSDJ `transpose()` safety fix, `Cell.copy()` normalization, `Song.to_ascii()` filtering, and newcomer composer docs polish (`#234`–`#235`).

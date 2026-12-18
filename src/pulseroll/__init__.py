@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.6.7"
+__version__ = "1.7.0"
 
 if TYPE_CHECKING:
     from .analysis import (
@@ -260,6 +260,7 @@ if TYPE_CHECKING:
     )
     from .loader import load_song, load_song_from_bytes
     from .midi import save_song_midi, song_to_midi
+    from .optimize import CompactReport, compact_song, optimize_song
     from .pcm import (
         SampleBuffer,
         Wavetable,
@@ -279,6 +280,7 @@ if TYPE_CHECKING:
         probe_file,
     )
     from .song import UNSET, Song
+    from .stems import concatenate_songs, split_stems
     from .timeline import LegatoMode, NoteEndReason, NoteEvent
     from .timing import EventKind, LoopRules, PlayedRow, TerminationReason, TimingEvent, TimingSetup, simulate
     from .types import Cell, OrderMatrix, RawBlock, Subsong, Track
@@ -535,6 +537,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     ".loader": ("load_song", "load_song_from_bytes"),
     ".midi": ("save_song_midi", "song_to_midi"),
+    ".optimize": ("CompactReport", "compact_song", "optimize_song"),
     ".pcm": (
         "SampleBuffer",
         "Wavetable",
@@ -548,6 +551,7 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     ".probe": ("ProbeResult", "detect_format", "detect_format_from_bytes", "probe_bytes", "probe_file"),
     ".song": ("UNSET", "Song"),
+    ".stems": ("concatenate_songs", "split_stems"),
     ".timeline": ("LegatoMode", "NoteEndReason", "NoteEvent"),
     ".timing": ("EventKind", "LoopRules", "PlayedRow", "TerminationReason", "TimingEvent", "TimingSetup", "simulate"),
     ".types": ("Cell", "OrderMatrix", "RawBlock", "Subsong", "Track"),
@@ -624,6 +628,7 @@ __all__ = [
     "C64Feature",
     "Cell",
     "CellView",
+    "CompactReport",
     "DEFAULT_GT_NTSC_HZ",
     "DEFAULT_GT_PAL_HZ",
     "DEFAULT_LSDJ_FORMAT_VERSION",
@@ -798,6 +803,8 @@ __all__ = [
     "arkos_effect",
     "as_pcm",
     "check_driver",
+    "compact_song",
+    "concatenate_songs",
     "decode_arkos_effect",
     "decode_dpcm_1bit",
     "detect_format",
@@ -818,6 +825,7 @@ __all__ = [
     "load_song_from_bytes",
     "merge_xy",
     "numpy_to_pcm",
+    "optimize_song",
     "parse_effect_text",
     "pcm_to_floats",
     "pcm_to_numpy",
@@ -832,6 +840,7 @@ __all__ = [
     "song_to_html",
     "song_to_json",
     "song_to_midi",
+    "split_stems",
     "split_xy",
 ]
 

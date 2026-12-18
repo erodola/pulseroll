@@ -691,58 +691,72 @@ class LSDJSong(Song):
 
         target_set = set(target_refs)
         ch_steps = self._channel_steps[subsong_idx]
-        in_chains: set[int] = set()
-        out_chains: set[int] = set()
-        in_chain_locs: set[tuple[int, int, int]] = set()  # (song_row, ch, cid)
-        in_steps_by_chain: dict[int, set[int]] = {}
+        loc_steps: dict[tuple[int, int, int], set[int]] = {}  # (song_row, ch, cid) -> {step_idx}
+        targeted_cids: set[int] = set()
         for ch in range(4):
             rows_for_ch = step_song_rows[ch]
             for o, (pid, _tr, cid, step_idx) in enumerate(ch_steps[ch]):
-                if pid != old_tid:
+                if pid != old_tid or (o, ch) not in target_set:
                     continue
-                if (o, ch) in target_set:
-                    in_chains.add(cid)
-                    if o < len(rows_for_ch):
-                        in_chain_locs.add((rows_for_ch[o], ch, cid))
-                    in_steps_by_chain.setdefault(cid, set()).add(step_idx)
-                else:
-                    out_chains.add(cid)
-        if not in_chains:
+                if o >= len(rows_for_ch):
+                    continue
+                targeted_cids.add(cid)
+                loc_steps.setdefault((rows_for_ch[o], ch, cid), set()).add(step_idx)
+        if not targeted_cids:
             return None
 
-        # Also check whether any targeted chain is referenced anywhere else in proj.song_chains
-        # (e.g., on a skipped channel or in another song block after a blank row).
+        # Group every song_chains occurrence of each targeted chain by its exact targeted step mask.
+        # If all occurrences share one non-empty mask, mutate in place; otherwise preserve untouched
+        # occurrences on the original chain ID and clone once per distinct (old_cid, step_mask).
+        occ_by_cid_mask: dict[tuple[int, frozenset[int]], list[tuple[int, int]]] = {}
+        has_untouched: set[int] = set()
         for r in range(LSDJ_SONG_ROW_COUNT):
             for ch in range(4):
                 c_id = proj.song_chains[r][ch]
-                if c_id is not None and c_id in in_chains and (r, ch, c_id) not in in_chain_locs:
-                    out_chains.add(c_id)
+                if c_id is None or c_id not in targeted_cids:
+                    continue
+                mask = frozenset(loc_steps.get((r, ch, c_id), ()))
+                if not mask:
+                    has_untouched.add(c_id)
+                else:
+                    occ_by_cid_mask.setdefault((c_id, mask), []).append((r, ch))
 
-        chain_remap: dict[int, int] = {}
-        shared_chains = in_chains & out_chains
-        if shared_chains:
-            free_cids = [
-                cid
-                for cid, chain in enumerate(proj.chains)
-                if not chain.allocated and all(st.phrase is None for st in chain.steps)
-            ]
-            if len(free_cids) < len(shared_chains):
-                return None
-            for old_cid, new_cid in zip(sorted(shared_chains), free_cids):
-                chain_remap[old_cid] = new_cid
+        # Determine which (old_cid, mask) variants need fresh cloned chain IDs.
+        free_cids = [
+            cid
+            for cid, chain in enumerate(proj.chains)
+            if not chain.allocated and all(st.phrase is None for st in chain.steps)
+        ]
+        variant_targets: dict[tuple[int, frozenset[int]], int] = {}
+        clones_needed: list[tuple[int, frozenset[int]]] = []
+        for old_cid in sorted(targeted_cids):
+            masks = sorted(
+                (m for (c, m) in occ_by_cid_mask if c == old_cid),
+                key=lambda s: tuple(sorted(s)),
+            )
+            if old_cid in has_untouched:
+                clones_needed.extend((old_cid, m) for m in masks)
+            else:
+                # First distinct mask can reuse old_cid in place; remaining distinct masks clone.
+                variant_targets[(old_cid, masks[0])] = old_cid
+                clones_needed.extend((old_cid, m) for m in masks[1:])
+
+        if len(free_cids) < len(clones_needed):
+            return None
+        for key, new_cid in zip(clones_needed, free_cids):
+            variant_targets[key] = new_cid
 
         cloned = src.copy()
         proj.phrases[new_pid] = cloned
         proj.phrase_allocated[new_pid] = True
-        for old_cid, new_cid in chain_remap.items():
-            proj.chains[new_cid] = proj.chains[old_cid].copy()
-            proj.chains[new_cid].allocated = True
-            for song_row, ch, cid in in_chain_locs:
-                if cid == old_cid:
-                    proj.song_chains[song_row][ch] = new_cid
-        for old_cid in in_chains:
-            eff_cid = chain_remap.get(old_cid, old_cid)
-            for s_idx in in_steps_by_chain.get(old_cid, ()):
+        orig_chains = {cid: proj.chains[cid].copy() for cid in targeted_cids}
+        for (old_cid, mask), eff_cid in variant_targets.items():
+            if eff_cid != old_cid:
+                proj.chains[eff_cid] = orig_chains[old_cid].copy()
+                proj.chains[eff_cid].allocated = True
+                for song_row, ch in occ_by_cid_mask[(old_cid, mask)]:
+                    proj.song_chains[song_row][ch] = eff_cid
+            for s_idx in mask:
                 st = proj.chains[eff_cid].steps[s_idx]
                 if st.phrase == old_tid:
                     st.phrase = new_pid

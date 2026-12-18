@@ -20,6 +20,7 @@ from .blocks import (
     serialize_furnace,
 )
 from .chips import (
+    CHIP_TABLE,
     FUR_CHIP_5E01,
     FUR_CHIP_FDS,
     FUR_CHIP_GB,
@@ -29,8 +30,10 @@ from .chips import (
     FUR_CHIP_SN76489,
     FUR_CHIP_T6W28,
     FUR_CHIP_VRC6,
+    LEGACY_COMPOUND_CHIPS,
     FurnaceChip,
     chip_name,
+    expand_legacy_chip,
 )
 from .effects import FURNACE_GLOBAL_EFFECTS, decode_furnace_effect, extract_timing_events
 from .instruments import FurnaceInstrument, FurnaceSample, FurnaceWavetable
@@ -65,7 +68,7 @@ class FurnaceSong(Song):
     def __init__(
         self,
         *,
-        chips: Sequence[FurnaceChip] | None = None,
+        chips: Sequence[FurnaceChip | int] | None = None,
         n_rows: int = 64,
         title: str = "",
         author: str = "",
@@ -74,7 +77,27 @@ class FurnaceSong(Song):
         speeds: Sequence[int] = (6,),
         compressed: bool = True,
     ) -> None:
-        chip_list = list(chips) if chips is not None else [FurnaceChip(chip_id=0x06, channels=5)]
+        chip_list: list[FurnaceChip] = []
+        if chips is None:
+            chip_list = [FurnaceChip(chip_id=0x06, channels=5)]
+        else:
+            for item in chips:
+                if isinstance(item, FurnaceChip):
+                    chip_list.append(item)
+                elif isinstance(item, int) and not isinstance(item, bool):
+                    if item in CHIP_TABLE:
+                        chip_list.append(FurnaceChip(chip_id=item, channels=CHIP_TABLE[item][1]))
+                    elif item in LEGACY_COMPOUND_CHIPS:
+                        for sub_id, sub_ch in expand_legacy_chip(item):
+                            chip_list.append(FurnaceChip(chip_id=sub_id, channels=sub_ch))
+                    else:
+                        raise ValueError(
+                            f"Unknown Furnace chip_id 0x{item:02X}; pass FurnaceChip(chip_id=..., channels=...) explicitly."
+                        )
+                else:
+                    raise TypeError(
+                        f"FurnaceSong chips entries must be FurnaceChip or int, got {type(item).__name__}."
+                    )
         n_channels = validate_int(sum(c.channels for c in chip_list), min_value=1, max_value=255, name="n_channels")
         rows = validate_int(n_rows, min_value=1, max_value=256, name="n_rows")
         spd_list = list(speeds)

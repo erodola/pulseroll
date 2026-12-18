@@ -93,7 +93,7 @@ All 13 `Song` subclasses can be constructed directly from scratch with format-na
 
 | Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
 |---|---|---|---|---|---|
-| `FurnaceSong` | `chips` (default: 5-ch NES 2A03 `[0x06]`), `n_rows`, `title`, `author`, `tick_hz`, `speeds`, `compressed` | 4 chars (`"0481"`, `"0B00"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..8` FX cols; supports `FREQ:<u32>` notes; chip IDs live in `pulseroll.formats.furnace.chips` (`FUR_CHIP_*`, `CHIP_TABLE`); starts with `instruments=[]` |
+| `FurnaceSong` | `chips` (default: `[FurnaceChip(chip_id=0x06, channels=5)]`; also accepts `FUR_CHIP_*` int IDs), `n_rows`, `title`, `author`, `tick_hz`, `speeds`, `compressed` | 4 chars (`"0481"`, `"0B00"`) | `"off"`, `"release"`, `"macro_release"` | `0..255` | `1..8` FX cols; supports `FREQ:<u32>` notes; chip IDs live in `pulseroll.formats.furnace.chips` (`FUR_CHIP_*`, `CHIP_TABLE`); starts with `instruments=[]` |
 | `FTMSong` | `expansion` (`EXP_*` bitmask from `pulseroll`), `n163_channels`, `n_rows`, `title`, `author`, `machine`, `speed`, `tempo`, `variant` | 3 chars (`"F06"`, `"442"`) | `"cut"`, `"release"`, `"echo"`, `"^1"`–`"^3"` | `0..15` | `1..4` FX cols; noise ch uses `"0-#"`..`"F-#"`; starts with `instruments=[]` |
 | `AHXSong` | `n_rows`, `title`, `speed_multiplier` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Shared `track_pool`; track `0` is immutable empty track; assign non-zero track first; no wire `author`; starts with `instruments=[]` |
 | `HVLSong` | `n_channels` (`4..16`), `n_rows`, `title`, `speed_multiplier`, `mixgain`, `stereo_mode` | 3 chars (`"C40"`, `"F06"`) | *(none)* | `None` (unsupported) | Same shared-pool & track-`0` rules as `AHXSong`; 2 FX cols; starts with `instruments=[]` |
@@ -113,7 +113,7 @@ All 13 `Song` subclasses can be constructed directly from scratch with format-na
 
 Because `pulseroll` preserves each tracker's native note labels on cells while resolving **true acoustic sounding pitch** in `NoteEvent.midi_note` and `to_midi()`, concert `A4 = 440 Hz` (`MIDI 69`) maps to different tracker octaves across formats (see [Hardware Sounding-Pitch & Percussion Parity](timing.md#hardware-sounding-pitch--percussion-parity) for the full chip table):
 
-- **FamiTracker (`.ftm`/`.0cc`/`.dnm`) & Furnace (`.fur`) / DefleMask (`.dmf`) NES / VRC6 / MMC5 / HuC6280:** `A-3` = `440 Hz` (`MIDI 69`), `A-4` = `880 Hz` (`MIDI 81`) on 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280. 2A03 Triangle sounds one octave lower (`A-4` = `440 Hz`, `MIDI 69`), and FamiTracker FDS sounds two octaves lower (`A-5` = `440 Hz`, `MIDI 69`).
+- **FamiTracker (`.ftm`/`.0cc`/`.dnm`) & Furnace (`.fur`) / DefleMask (`.dmf`) NES / VRC6 / MMC5 / HuC6280:** `A-3` = `440 Hz` (`MIDI 69`), `A-4` = `880 Hz` (`MIDI 81`) on 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280. 2A03 Triangle sounds one octave lower (`A-4` = `440 Hz`, `MIDI 69`), FamiTracker FDS sounds two octaves lower (`A-5` = `440 Hz`, `MIDI 69`), and Furnace/DMF FDS follows `A-3` = `440 Hz` (`+12 st`).
 - **Furnace (`.fur`) / DefleMask (`.dmf`) SN76489 (Sega PSG):** `A-2` = `440 Hz` (`MIDI 69`), `A-0` = `110 Hz` on tone channels (`+24` semitones relative to tracker notation; Noise and Neo Geo Pocket `T6W28` use `0` offset).
 - **hUGETracker (`.uge`), Little Sound DJ (`.lsdsng`/`.sav`), Arkos Tracker (`.aks`), and AdLib Tracker II (`.a2m`):** `A-5` = `440 Hz` (`MIDI 69`), `C-5` = Middle C (`MIDI 60`). On Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`), the Wave channel (`CH3`) additionally sounds 1 octave below the Pulse channels (`-12` semitones relative to tracker notation).
 - **Standard (`A-4 = 440 Hz`, `MIDI 69`):** AHX/HVL, GoatTracker 2, BambooTracker, RAD, and most non-SN76489/non-NES-Pulse Furnace/DMF chips (`YM2612`, `AY-3-8910`, `SID`, etc.). `VT2Song` depends on `note_table` and `chip_freq`.
@@ -326,6 +326,33 @@ if not driver_report.ok:
     print(driver_report.format_text())
 ```
 
+## Optimization, Sync-Safe Stems & Song Concatenation
+
+Compact any module across all 13 formats without changing playback duration or note events via
+`song.compact()` (in-place) or `optimize_song(song)` (returns a compacted copy plus a structured
+`CompactReport`), split multi-channel/multi-chip songs into sample-locked playable stems with
+`split_stems()` / `song.split_stems()`, and join compatible songs sequentially with
+`concatenate_songs()`:
+
+```python
+from pulseroll import concatenate_songs, load_song, optimize_song, split_stems
+
+song = load_song("demo.fur")
+
+# 1. Playback-equivalent optimization & compaction
+optimized, report = optimize_song(song)
+print(report.format_text())  # bytes saved, deduplicated tracks, pruned orders/instruments/assets
+
+# 2. Sync-safe stem splitting (preserves global tempo/speed/jumps/breaks from muted channels)
+ch_stems = split_stems(song, by="channel")
+chip_stems = song.split_stems(by="chip")
+custom = split_stems(song, groups={"melody": [0, 1], "rhythm": [2, 3, 4]})
+
+# 3. Seamless song concatenation (remaps tracks/instruments, neutralizes intermediate loops, preserves tempo)
+medley = concatenate_songs([song, song.copy()], gap_orders=0)
+medley.save("medley.fur")
+```
+
 ## Self-Contained Interactive HTML Reports
 
 Export any module across all 13 formats to a single portable, offline, XSS-safe `.html` file via
@@ -363,7 +390,7 @@ pulseroll timing track.fur --discover --json
 pulseroll instruments track.fur --scope reachable --json
 
 # Render pattern/track rows as readable ASCII (full, filtered, or VT2 TurboSound Chip 2)
-pulseroll tracks track.fur --order 0 --channel 0
+pulseroll tracks track.fur --order 0 --channel 0 --rows 0:16
 pulseroll tracks dual.vt2 --second-chip
 
 # Structural diff between two modules (exit 0 identical, 1 different, 2 error)

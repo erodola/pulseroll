@@ -619,16 +619,52 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_cli_rows(spec: str) -> slice | tuple[int, ...]:
+    """Parse ``--rows`` as a slice (``0:16``, ``:8``, ``0:16:2``) or comma list (``0,4,8``)."""
+    text = spec.strip()
+    if not text:
+        raise ValueError("--rows specification must not be empty.")
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(f"Invalid --rows slice {spec!r}; expected start:stop[:step].")
+        parsed: list[int | None] = []
+        for p in parts:
+            ps = p.strip()
+            if not ps:
+                parsed.append(None)
+            else:
+                try:
+                    parsed.append(int(ps))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid --rows integer {ps!r} in {spec!r}.") from exc
+        if len(parsed) == 2:
+            return slice(parsed[0], parsed[1])
+        return slice(parsed[0], parsed[1], parsed[2])
+    items: list[int] = []
+    for part in text.split(","):
+        ps = part.strip()
+        if not ps:
+            raise ValueError(f"Invalid --rows list {spec!r}.")
+        try:
+            items.append(int(ps))
+        except ValueError as exc:
+            raise ValueError(f"Invalid --rows integer {ps!r} in {spec!r}.") from exc
+    return tuple(items)
+
+
 def _render_song_tracks(song: Song, args: argparse.Namespace) -> str:
     sub_idx, _sub = song._resolve_subsong(args.subsong)
     include_headers = not args.no_headers
     if args.all_tracks and (args.order is not None or args.channel is not None):
         raise ValueError("--all-tracks cannot be combined with --order or --channel.")
+    rows_arg = _parse_cli_rows(args.rows) if args.rows is not None else None
     return song.to_ascii(
         order_only=not args.all_tracks,
         include_headers=include_headers,
         subsong=sub_idx,
         orders=args.order,
+        rows=rows_arg,
         channels=args.channel,
     )
 
@@ -857,6 +893,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tracks.add_argument("--subsong", type=int, default=None, help="0-based subsong index (default: current).")
     p_tracks.add_argument("--order", type=int, default=None, help="Filter to a single 0-based order index.")
     p_tracks.add_argument("--channel", type=int, default=None, help="Filter to a single 0-based channel index.")
+    p_tracks.add_argument(
+        "--rows",
+        type=str,
+        default=None,
+        help="Filter rows by slice (e.g. '0:16', '8:24:2') or comma-separated indices (e.g. '0,4,8,12').",
+    )
     p_tracks.add_argument("--all-tracks", action="store_true", help="Dump all unique tracks instead of order sequence.")
     p_tracks.add_argument("--no-headers", action="store_true", help="Omit song/subsong summary header lines.")
     p_tracks.add_argument(
