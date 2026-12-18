@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import overload
 
 from ._validation import validate_bool, validate_float, validate_int, validate_optional_int
-from .effects import Effect
+from .effects import Effect, parse_effect_text
 
 __all__ = [
     "Cell",
@@ -135,6 +135,20 @@ class Cell:
 
 
 _EMPTY_CELL = Cell()
+
+
+def _coerce_track_effect(item: Effect | str | None) -> Effect | None:
+    if item is None:
+        return None
+    if isinstance(item, Effect):
+        return item
+    if isinstance(item, str):
+        cleaned = item.strip()
+        if not cleaned:
+            return None
+        width = 2 if len(cleaned) >= 4 else 1
+        return parse_effect_text(cleaned, code_width=width, allow_missing_param=True)
+    raise TypeError(f"Expected Effect, str, or None, got {type(item).__name__}.")
 
 
 class Track:
@@ -278,6 +292,36 @@ class Track:
             self._sparse.pop(r, None)
         else:
             self._sparse[r] = cell
+
+    def set_note(
+        self,
+        row: int,
+        note: str = "",
+        *,
+        instrument: int | None = None,
+        volume: int | None = None,
+        effect: Effect | str | None = None,
+        effects: Sequence[Effect | str | None] | None = None,
+    ) -> None:
+        """Write a note cell at ``row`` without triggering dense materialization.
+
+        Accepts ``note`` (e.g. ``"C-4"``, ``"off"``, or ``""``), optional
+        ``instrument`` and ``volume`` integers, and either a single ``effect``
+        or a sequence of ``effects`` (:class:`~pulseroll.effects.Effect` objects
+        or compact strings like ``"F04"`` or ``"0481"``).
+        """
+        if effect is not None and effects is not None:
+            raise ValueError("Specify either effect or effects, not both.")
+        coerced_fx: Sequence[Effect | None] = ()
+        if effect is not None:
+            coerced_fx = (_coerce_track_effect(effect),)
+        elif effects is not None:
+            if isinstance(effects, (str, bytes, bytearray)):
+                raise TypeError(
+                    "effects must be a sequence of Effect/str/None, not str/bytes; use effect=... for one."
+                )
+            coerced_fx = tuple(_coerce_track_effect(fx) for fx in effects)
+        self.set_cell(row, Cell(note=note, instrument=instrument, volume=volume, effects=coerced_fx))
 
     def iter_nonempty(self) -> Iterator[tuple[int, Cell]]:
         """Yield ``(row, cell)`` pairs for all non-empty rows in ascending row order."""

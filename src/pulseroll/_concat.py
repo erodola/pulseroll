@@ -1,0 +1,2647 @@
+"""Seamless multi-section song concatenation across all 13 chip-tracker formats."""
+
+from __future__ import annotations
+
+import copy as _copy
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
+
+from ._validation import validate_bool, validate_int
+from .effects import Effect
+from .song import Song
+from .types import Cell, Subsong, Track, _norm_cell_effects
+
+__all__ = ["_concatenate_songs"]
+
+_SongT = TypeVar("_SongT", bound=Song)
+
+_ORDER_JUMP_CODE: dict[str, str] = {
+    "fur": "0B",
+    "dmf": "0B",
+    "btm": "0B",
+    "ftm": "B",
+    "ahx": "B",
+    "hvl": "B",
+    "a2m": "B",
+    "uge": "B",
+}
+
+_HALT_CODE: dict[str, str] = {
+    "fur": "FF",
+    "ftm": "C",
+    "btm": "0C",
+    "lsdj": "H",  # HFF only
+}
+
+_MAX_ORDERS_BY_FORMAT: dict[str, int] = {
+    "fur": 256,
+    "ftm": 128,
+    "dmf": 128,
+    "ahx": 999,
+    "hvl": 999,
+    "vt2": 256,
+    "btm": 256,
+    "rad": 128,
+    "a2m": 128,
+    "uge": 127,  # hUGEDriver 127-order cap (HUGE006)
+    "arkos": 256,
+    "lsdj": 256,
+    "goattracker": 255,
+}
+
+
+@dataclass
+class _MergeContext:
+    """Remapping tables produced when merging one source song's assets into ``dst``."""
+
+    inst_remap: dict[int, int] = field(default_factory=dict)
+    effect_rewriter: Callable[[Effect], Effect] | None = None
+    ornament_remap: dict[int, int] = field(default_factory=dict)  # VT2 1-based ornament map
+
+
+def _nonnull_effects(effects: Any) -> tuple[Effect, ...]:
+    return tuple(fx for fx in _norm_cell_effects(effects) if fx is not None)
+
+
+def _track_is_empty(tr: Track | None) -> bool:
+    return tr is None or all(c.is_empty() for _, c in tr.iter_nonempty())
+
+
+def _cell_has_free_effect_slot(
+    song: Song,
+    sub: Subsong,
+    ch: int,
+    cell: Cell,
+    fx: Effect,
+) -> tuple[bool, tuple[Effect | None, ...]]:
+    max_cols = type(song).MAX_EFFECT_COLUMNS
+    cur_cols = max(1, sub.effect_columns[ch])
+    effects = list(cell.effects)
+    for existing in effects:
+        if existing is not None and existing.code.upper() == fx.code.upper() and existing.param == fx.param:
+            return True, tuple(effects)
+    for existing in effects:
+        if existing is not None and song._is_global_effect(existing) and song._same_global_effect_family(existing, fx):
+            return False, tuple(effects)
+    for idx in range(min(len(effects), cur_cols)):
+        if effects[idx] is None:
+            effects[idx] = fx
+            return True, tuple(effects)
+    if len(effects) < cur_cols:
+        effects.append(fx)
+        return True, tuple(effects)
+    if cur_cols < max_cols and song.FORMAT_NAME in ("fur", "ftm", "dmf", "btm", "arkos"):
+        sub.effect_columns[ch] = cur_cols + 1
+        effects.append(fx)
+        return True, tuple(effects)
+    return False, tuple(effects)
+
+
+def _alloc_free_tid(
+    bank: dict[int, Track],
+    max_tid: int,
+    used_tids: set[int],
+) -> int | None:
+    for tid in range(max_tid + 1):
+        if tid not in bank and tid not in used_tids:
+            return tid
+    return None
+
+
+def _collect_used_order_tids(
+    sub: Subsong,
+    ch: int | None,
+    *,
+    skip_orders: set[int] | frozenset[int] = frozenset(),
+) -> set[int]:
+    used: set[int] = set()
+    for o in range(sub.n_orders):
+        if o in skip_orders:
+            continue
+        if ch is None:
+            for c in range(sub.n_channels):
+                used.add(sub.orders.get(o, c))
+        else:
+            used.add(sub.orders.get(o, ch))
+    return used
+
+
+# ---------------------------------------------------------------------------
+# Compatibility validation
+# ---------------------------------------------------------------------------
+
+
+def _check_concat_compatible(songs: Sequence[Song], resolved_subs: Sequence[tuple[int, Subsong]]) -> None:
+    first = songs[0]
+    first_sub = resolved_subs[0][1]
+    fmt = first.FORMAT_NAME
+
+    for idx in range(1, len(songs)):
+        s = songs[idx]
+        sub = resolved_subs[idx][1]
+        if type(s) is not type(first):
+            raise TypeError(
+                f"Cannot concatenate {type(first).__name__} with {type(s).__name__}; all songs must have the same format."
+            )
+        if fmt == "fur":
+            from .formats.furnace.blocks import FurnaceSubsong
+            from .formats.furnace.song import FurnaceSong
+
+            assert isinstance(first, FurnaceSong) and isinstance(s, FurnaceSong)
+            sig0 = [(c.chip_id, c.channels) for c in first.chips]
+            sig1 = [(c.chip_id, c.channels) for c in s.chips]
+            if sig0 != sig1:
+                raise ValueError(f"Furnace chip configuration mismatch at song[{idx}]: {sig0} != {sig1}.")
+            if isinstance(first_sub, FurnaceSubsong) and isinstance(sub, FurnaceSubsong):
+                if first_sub.time_base != sub.time_base:
+                    raise ValueError(
+                        f"Furnace time_base mismatch at song[{idx}]: {first_sub.time_base} != {sub.time_base}."
+                    )
+        elif fmt == "dmf":
+            from .formats.dmf.song import DMFSong
+
+            assert isinstance(first, DMFSong) and isinstance(s, DMFSong)
+            if first.system_id != s.system_id:
+                raise ValueError(
+                    f"DefleMask system_id mismatch at song[{idx}]: 0x{first.system_id:02X} != 0x{s.system_id:02X}."
+                )
+            if first.time_base != s.time_base:
+                raise ValueError(
+                    f"DefleMask time_base mismatch at song[{idx}]: {first.time_base} != {s.time_base}."
+                )
+            if abs(first_sub.tick_hz - sub.tick_hz) > 0.05:
+                raise ValueError(
+                    f"DefleMask PAL/NTSC tick rate mismatch at song[{idx}]: "
+                    f"{first_sub.tick_hz:g} Hz != {sub.tick_hz:g} Hz."
+                )
+        elif fmt == "ftm":
+            from .formats.famitracker.song import FTMSong
+
+            assert isinstance(first, FTMSong) and isinstance(s, FTMSong)
+            if first.expansion != s.expansion or first.channel_ids != s.channel_ids:
+                raise ValueError(
+                    f"FamiTracker expansion/channel mismatch at song[{idx}]: "
+                    f"expansion {first.expansion} != {s.expansion}."
+                )
+            if first.machine != s.machine:
+                raise ValueError(
+                    f"FamiTracker machine (NTSC/PAL) mismatch at song[{idx}]: {first.machine} != {s.machine}."
+                )
+            if first.engine_speed != s.engine_speed:
+                raise ValueError(
+                    f"FamiTracker engine_speed mismatch at song[{idx}]: {first.engine_speed} != {s.engine_speed}."
+                )
+        elif fmt == "btm":
+            from .formats.bambootracker.instruments import BTMSubsong
+            from .formats.bambootracker.song import BambooTrackerSong
+
+            assert isinstance(first, BambooTrackerSong) and isinstance(s, BambooTrackerSong)
+            if isinstance(first_sub, BTMSubsong) and isinstance(sub, BTMSubsong):
+                if first_sub.song_type != sub.song_type:
+                    raise ValueError(
+                        f"BambooTracker song_type mismatch at song[{idx}]: {first_sub.song_type} != {sub.song_type}."
+                    )
+            if first.tick_frequency != s.tick_frequency:
+                raise ValueError(
+                    f"BambooTracker tick_frequency mismatch at song[{idx}]: "
+                    f"{first.tick_frequency} != {s.tick_frequency}."
+                )
+        elif fmt in ("ahx", "hvl"):
+            from .formats.ahx.song import AHXSong, HVLSong
+
+            assert isinstance(first, (AHXSong, HVLSong)) and isinstance(s, (AHXSong, HVLSong))
+            if first.speed_multiplier != s.speed_multiplier:
+                raise ValueError(
+                    f"{fmt.upper()} speed_multiplier mismatch at song[{idx}]: "
+                    f"{first.speed_multiplier} != {s.speed_multiplier}."
+                )
+        elif fmt == "vt2":
+            from .formats.vt2.song import VT2Song
+
+            assert isinstance(first, VT2Song) and isinstance(s, VT2Song)
+            if first.int_freq != s.int_freq:
+                raise ValueError(
+                    f"Vortex Tracker II int_freq mismatch at song[{idx}]: {first.int_freq} != {s.int_freq}."
+                )
+            if first.note_table != s.note_table:
+                raise ValueError(
+                    f"Vortex Tracker II note_table mismatch at song[{idx}]: {first.note_table} != {s.note_table}."
+                )
+            if (first.second_chip is None) != (s.second_chip is None):
+                raise ValueError(
+                    f"Vortex Tracker II TurboSound mismatch at song[{idx}]: cannot mix single-chip and dual-chip modules."
+                )
+        elif fmt == "arkos":
+            from .formats.arkos.instruments import ArkosSubsong
+
+            assert isinstance(first_sub, ArkosSubsong) and isinstance(sub, ArkosSubsong)
+            if len(first_sub.psgs) != len(sub.psgs):
+                raise ValueError(
+                    f"Arkos PSG count mismatch at song[{idx}]: {len(first_sub.psgs)} != {len(sub.psgs)}."
+                )
+            if abs(first_sub.replay_frequency_hz - sub.replay_frequency_hz) > 0.05:
+                raise ValueError(
+                    f"Arkos replay_frequency_hz mismatch at song[{idx}]: "
+                    f"{first_sub.replay_frequency_hz:g} != {sub.replay_frequency_hz:g}."
+                )
+            psg0 = [(p.psg_type, p.frequency_hz) for p in first_sub.psgs]
+            psg1 = [(p.psg_type, p.frequency_hz) for p in sub.psgs]
+            if psg0 != psg1:
+                raise ValueError(f"Arkos PSG type/clock mismatch at song[{idx}]: {psg0} != {psg1}.")
+        elif fmt == "rad":
+            from .formats.rad.song import RADSong
+
+            assert isinstance(first, RADSong) and isinstance(s, RADSong)
+            if first.bpm != s.bpm or first.slow_timer != s.slow_timer:
+                raise ValueError(
+                    f"RAD playback rate mismatch at song[{idx}]: "
+                    f"(bpm={first.bpm}, slow_timer={first.slow_timer}) != (bpm={s.bpm}, slow_timer={s.slow_timer})."
+                )
+        elif fmt == "uge":
+            from .formats.uge.song import UGESong
+
+            assert isinstance(first, UGESong) and isinstance(s, UGESong)
+            if first.timer_enabled != s.timer_enabled or (
+                first.timer_enabled and first.timer_divider != s.timer_divider
+            ):
+                raise ValueError(
+                    f"hUGETracker timer clock mismatch at song[{idx}]: "
+                    f"(timer_enabled={first.timer_enabled}, divider={first.timer_divider}) != "
+                    f"(timer_enabled={s.timer_enabled}, divider={s.timer_divider})."
+                )
+        elif fmt == "a2m":
+            from .formats.a2m.song import A2MSong
+
+            assert isinstance(first, A2MSong) and isinstance(s, A2MSong)
+            if first.percussion_mode != s.percussion_mode:
+                raise ValueError(
+                    f"AdLib Tracker II percussion_mode mismatch at song[{idx}]: "
+                    f"{first.percussion_mode} != {s.percussion_mode}."
+                )
+            if first.flag_4op != s.flag_4op:
+                raise ValueError(
+                    f"AdLib Tracker II flag_4op mismatch at song[{idx}]: {first.flag_4op} != {s.flag_4op}."
+                )
+
+        if sub.n_channels != first_sub.n_channels:
+            raise ValueError(
+                f"Channel count mismatch at song[{idx}]: expected {first_sub.n_channels}, got {sub.n_channels}."
+            )
+        if fmt in ("fur", "ftm", "dmf", "btm", "ahx", "hvl", "rad", "a2m", "uge"):
+            if first_sub.n_rows != sub.n_rows:
+                raise ValueError(
+                    f"{fmt.upper()} requires uniform pattern length (n_rows) across concatenated songs "
+                    f"({first_sub.n_rows} != {sub.n_rows})."
+                )
+
+
+# ---------------------------------------------------------------------------
+# Per-format asset & side-table mergers
+# ---------------------------------------------------------------------------
+
+
+def _find_identical_instrument(
+    dst_instruments: Sequence[Any],
+    candidate: Any,
+    *,
+    ignore_index: bool = False,
+    skip_slots: set[int] | frozenset[int] = frozenset(),
+) -> int | None:
+    """Return 0-based list index (or ``.index`` slot when ``ignore_index``) of an identical instrument, if any."""
+    for i, existing in enumerate(dst_instruments):
+        if i in skip_slots:
+            continue
+        if ignore_index and hasattr(existing, "index") and hasattr(candidate, "index"):
+            saved = candidate.index
+            try:
+                candidate.index = existing.index
+                if existing == candidate:
+                    return i
+            finally:
+                candidate.index = saved
+        elif existing == candidate:
+            return i
+    return None
+
+
+def _merge_assets(
+    dst: Song,
+    src: Song,
+    src_sub_idx: int,
+    *,
+    deduplicate_instruments: bool = False,
+) -> _MergeContext:
+    fmt = dst.FORMAT_NAME
+    used_src = src.get_used_instruments(scope="order", order="sorted", subsong=src_sub_idx)
+
+    if fmt == "fur":
+        return _merge_furnace_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "ftm":
+        return _merge_ftm_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "dmf":
+        return _merge_dmf_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "btm":
+        return _merge_btm_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "rad":
+        return _merge_rad_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "a2m":
+        return _merge_a2m_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "vt2":
+        return _merge_vt2_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "uge":
+        return _merge_uge_assets(dst, src, deduplicate=deduplicate_instruments)
+    if fmt == "lsdj":
+        return _merge_lsdj_assets(dst, src, src_sub_idx, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "arkos":
+        return _merge_arkos_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+    if fmt == "goattracker":
+        return _merge_goattracker_assets(dst, src, used_src, deduplicate=deduplicate_instruments)
+
+    # AHX / HVL (contiguous 0-based instruments, max 63)
+    max_ins = type(dst).MAX_INSTRUMENTS
+    remap: dict[int, int] = {}
+    for old_idx in used_src:
+        if old_idx < 0 or old_idx >= len(src.instruments):
+            continue
+        inst_copy = _copy.deepcopy(src.instruments[old_idx])
+        if deduplicate_instruments:
+            match = _find_identical_instrument(dst.instruments, inst_copy)
+            if match is not None:
+                remap[old_idx] = match
+                continue
+        if max_ins is not None and len(dst.instruments) >= max_ins:
+            raise ValueError(f"{fmt.upper()} instrument limit ({max_ins}) exceeded during concatenation.")
+        new_idx = len(dst.instruments)
+        dst.instruments.append(inst_copy)
+        remap[old_idx] = new_idx
+    return _MergeContext(inst_remap=remap)
+
+
+def _merge_furnace_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.furnace.song import FurnaceSong
+
+    assert isinstance(dst, FurnaceSong) and isinstance(src, FurnaceSong)
+    max_ins = FurnaceSong.MAX_INSTRUMENTS or 256
+
+    w_offset = len(dst.wavetables)
+    s_offset = len(dst.samples)
+    g_offset = len(dst.grooves)
+    if src.wavetables:
+        if w_offset + len(src.wavetables) > 256:
+            raise ValueError("Furnace wavetable limit (256) exceeded during concatenation.")
+        dst.wavetables.extend(_copy.deepcopy(w) for w in src.wavetables)
+    if src.samples:
+        if s_offset + len(src.samples) > 256:
+            raise ValueError("Furnace sample limit (256) exceeded during concatenation.")
+        dst.samples.extend(_copy.deepcopy(s) for s in src.samples)
+    if src.grooves:
+        if g_offset + len(src.grooves) > 256:
+            raise ValueError("Furnace groove limit (256) exceeded during concatenation.")
+        dst.grooves.extend(list(g) for g in src.grooves)
+
+    remap: dict[int, int] = {}
+    for old_idx in used_src:
+        if old_idx < 0 or old_idx >= len(src.instruments):
+            continue
+        ic = _copy.deepcopy(src.instruments[old_idx])
+        if w_offset and src.wavetables:
+            if ic.wave_synth is not None:
+                ic.wave_synth.wave1 += w_offset
+                ic.wave_synth.wave2 += w_offset
+            if ic.n163 is not None and ic.n163.wave >= 0:
+                ic.n163.wave += w_offset
+            for m in ic.macros:
+                if m.code == 3:  # Furnace macro code 3 == Wave!
+                    m.data = [v + w_offset if v >= 0 else v for v in m.data]
+        if s_offset and src.samples:
+            if ic.sample_map is not None:
+                if 0 <= ic.sample_map.init_sample < len(src.samples):
+                    ic.sample_map.init_sample += s_offset
+                if ic.sample_map.sample_map:
+                    ic.sample_map.sample_map = [
+                        (n, smp + s_offset if 0 <= smp < len(src.samples) else smp)
+                        for n, smp in ic.sample_map.sample_map
+                    ]
+            for m in ic.macros:
+                if m.code == 10:  # sample macro
+                    m.data = [v + s_offset if 0 <= v < len(src.samples) else v for v in m.data]
+
+        if deduplicate:
+            match = _find_identical_instrument(dst.instruments, ic)
+            if match is not None:
+                remap[old_idx] = match
+                continue
+
+        if len(dst.instruments) >= max_ins:
+            raise ValueError(f"Furnace instrument limit ({max_ins}) exceeded during concatenation.")
+        new_idx = len(dst.instruments)
+        dst.instruments.append(ic)
+        remap[old_idx] = new_idx
+
+    has_src_waves = bool(src.wavetables) and w_offset > 0
+    has_src_grooves = bool(src.grooves) and g_offset > 0
+
+    def _rewrite_fur_fx(fx: Effect) -> Effect:
+        code = fx.code.upper()
+        if has_src_waves and code == "10" and fx.param is not None:
+            new_p = fx.param + w_offset
+            if new_p <= 0xFF:
+                return Effect(fx.code, new_p)
+        if has_src_grooves and code == "09" and fx.param is not None and fx.param < len(src.grooves):
+            new_g = fx.param + g_offset
+            if new_g <= 0xFF:
+                return Effect(fx.code, new_g)
+        return fx
+
+    rewriter = _rewrite_fur_fx if (has_src_waves or has_src_grooves) else None
+    return _MergeContext(inst_remap=remap, effect_rewriter=rewriter)
+
+
+def _merge_ftm_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.famitracker.instruments import INST_2A03, INST_N163, INST_S5B, INST_VRC6
+    from .formats.famitracker.song import FTMSong
+
+    assert isinstance(dst, FTMSong) and isinstance(src, FTMSong)
+    chip_map = {INST_2A03: "2a03", INST_VRC6: "vrc6", INST_N163: "n163", INST_S5B: "s5b"}
+    src_by_slot = {ins.index: ins for ins in src.instruments}
+    dst_slots = {ins.index for ins in dst.instruments}
+
+    src_seqs = {(s.chip, s.seq_type, s.index): s for s in src.sequences}
+    used_seq_ids: dict[tuple[str, int], set[int]] = {}
+    for s in dst.sequences:
+        used_seq_ids.setdefault((s.chip, s.seq_type), set()).add(s.index)
+    seq_remap: dict[tuple[str, int, int], int] = {}
+
+    src_dpcm_by_1 = {s.index + 1: s for s in src.samples}
+    dst_used_dpcm = {s.index for s in dst.samples}
+    dpcm_remap_1: dict[int, int] = {}
+
+    remap: dict[int, int] = {}
+    for old_slot in used_src:
+        src_ins = src_by_slot.get(old_slot)
+        if src_ins is None:
+            continue
+        ic = _copy.deepcopy(src_ins)
+        chip_key = chip_map.get(ic.inst_type)
+        if chip_key is not None:
+            new_bindings: list[tuple[bool, int]] = []
+            for stype, (enabled, sidx) in enumerate(ic.sequences):
+                if not enabled:
+                    new_bindings.append((False, 0))
+                    continue
+                skey = (chip_key, stype, sidx)
+                if skey not in seq_remap:
+                    # Reuse identical sequence if deduplicate is enabled!
+                    src_s_obj = src_seqs.get(skey)
+                    reused_s: int | None = None
+                    if deduplicate and src_s_obj is not None:
+                        for ds in dst.sequences:
+                            if (
+                                ds.chip == src_s_obj.chip
+                                and ds.seq_type == src_s_obj.seq_type
+                                and ds.data == src_s_obj.data
+                                and ds.loop == src_s_obj.loop
+                                and ds.release == src_s_obj.release
+                                and ds.setting == src_s_obj.setting
+                            ):
+                                reused_s = ds.index
+                                break
+                    if reused_s is not None:
+                        seq_remap[skey] = reused_s
+                    else:
+                        taken = used_seq_ids.setdefault((chip_key, stype), set())
+                        free_s = next((i for i in range(128) if i not in taken), None)
+                        if free_s is None:
+                            raise ValueError(f"FamiTracker sequence limit (128) exceeded for {chip_key} type {stype}.")
+                        taken.add(free_s)
+                        seq_remap[skey] = free_s
+                        if src_s_obj is not None:
+                            sc = _copy.deepcopy(src_s_obj)
+                            sc.index = free_s
+                            dst.sequences.append(sc)
+                new_bindings.append((True, seq_remap[skey]))
+            ic.sequences = new_bindings
+
+        if ic.dpcm_keymap:
+            new_km: dict[int, tuple[int, int, int]] = {}
+            for note_k, (s1, pl, dlt) in ic.dpcm_keymap.items():
+                if s1 > 0 and s1 in src_dpcm_by_1:
+                    if s1 not in dpcm_remap_1:
+                        free_d = next((i for i in range(64) if i not in dst_used_dpcm), None)
+                        if free_d is None:
+                            raise ValueError("FamiTracker DPCM sample limit (64) exceeded during concatenation.")
+                        dst_used_dpcm.add(free_d)
+                        ds_smp = _copy.deepcopy(src_dpcm_by_1[s1])
+                        ds_smp.index = free_d
+                        dst.samples.append(ds_smp)
+                        dpcm_remap_1[s1] = free_d + 1
+                    new_km[note_k] = (dpcm_remap_1[s1], pl, dlt)
+            ic.dpcm_keymap = new_km
+
+        if deduplicate:
+            match_i = _find_identical_instrument(dst.instruments, ic, ignore_index=True)
+            if match_i is not None:
+                remap[old_slot] = dst.instruments[match_i].index
+                continue
+
+        free_slot = next((i for i in range(64) if i not in dst_slots), None)
+        if free_slot is None:
+            raise ValueError("FamiTracker instrument limit (64) exceeded during concatenation.")
+        dst_slots.add(free_slot)
+        ic.index = free_slot
+        dst.instruments.append(ic)
+        remap[old_slot] = free_slot
+    dst.instruments.sort(key=lambda i: i.index)
+    return _MergeContext(inst_remap=remap)
+
+
+def _merge_dmf_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.dmf.song import DMFSong
+
+    assert isinstance(dst, DMFSong) and isinstance(src, DMFSong)
+    w_offset = len(dst.wavetables)
+    if src.wavetables:
+        if w_offset + len(src.wavetables) > 256:
+            raise ValueError("DefleMask wavetable limit (256) exceeded during concatenation.")
+        dst.wavetables.extend(_copy.deepcopy(w) for w in src.wavetables)
+    if src.samples:
+        if len(dst.samples) + len(src.samples) > 256:
+            raise ValueError("DefleMask sample limit (256) exceeded during concatenation.")
+        dst.samples.extend(_copy.deepcopy(s) for s in src.samples)
+
+    remap: dict[int, int] = {}
+    for old_idx in used_src:
+        if old_idx < 0 or old_idx >= len(src.instruments):
+            continue
+        ic = _copy.deepcopy(src.instruments[old_idx])
+        if w_offset and src.wavetables and ic.wave_macro is not None:
+            ic.wave_macro.values = [v + w_offset if v >= 0 else v for v in ic.wave_macro.values]
+        if deduplicate:
+            match = _find_identical_instrument(dst.instruments, ic)
+            if match is not None:
+                remap[old_idx] = match
+                continue
+        if len(dst.instruments) >= 256:
+            raise ValueError("DefleMask instrument limit (256) exceeded during concatenation.")
+        new_idx = len(dst.instruments)
+        dst.instruments.append(ic)
+        remap[old_idx] = new_idx
+
+    has_src_waves = bool(src.wavetables) and w_offset > 0
+
+    def _rewrite_dmf_fx(fx: Effect) -> Effect:
+        if has_src_waves and fx.code.upper() == "10" and fx.param is not None:
+            new_p = fx.param + w_offset
+            if new_p <= 0xFF:
+                return Effect(fx.code, new_p)
+        return fx
+
+    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_dmf_fx if has_src_waves else None)
+
+
+def _merge_btm_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.bambootracker.song import BambooTrackerSong
+
+    assert isinstance(dst, BambooTrackerSong) and isinstance(src, BambooTrackerSong)
+    src_slots = {ins.index for ins in src.instruments}
+    remap: dict[int, int] = {}
+    for old_slot in used_src:
+        if old_slot not in src_slots:
+            continue
+        exported = src.export_instrument(old_slot)
+        if deduplicate:
+            # Check if an identical instrument with identical exported properties already exists in dst.
+            matched_slot: int | None = None
+            for existing in dst.instruments:
+                if existing.name == exported.name and existing.inst_type == exported.inst_type:
+                    try:
+                        ex_exp = dst.export_instrument(existing.index)
+                        ex_exp.index = exported.index
+                        if ex_exp == exported:
+                            matched_slot = existing.index
+                            break
+                    except Exception:
+                        pass
+            if matched_slot is not None:
+                remap[old_slot] = matched_slot
+                continue
+        new_slot = dst.import_instrument(exported)
+        remap[old_slot] = new_slot
+    dst.instruments.sort(key=lambda i: i.index)
+
+    # Merge grooves and remap 0Oxx groove-select effects on section k.
+    g_offset = len(dst.grooves)
+    if src.grooves:
+        if g_offset + len(src.grooves) > 128:
+            raise ValueError("BambooTracker groove limit (128) exceeded during concatenation.")
+        dst.grooves.extend(list(g) for g in src.grooves)
+
+    has_grooves = bool(src.grooves) and g_offset > 0
+
+    def _rewrite_btm_fx(fx: Effect) -> Effect:
+        if has_grooves and fx.code.upper() == "0O" and fx.param is not None and fx.param < len(src.grooves):
+            return Effect(fx.code, fx.param + g_offset)
+        return fx
+
+    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_btm_fx if has_grooves else None)
+
+
+def _merge_rad_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.rad.song import RADSong
+
+    assert isinstance(dst, RADSong) and isinstance(src, RADSong)
+    src_by_0 = {ins.index - 1: ins for ins in src.instruments}
+    dst_used_1 = {ins.index for ins in dst.instruments}
+    remap: dict[int, int] = {}
+    for old_0 in used_src:
+        src_ins = src_by_0.get(old_0)
+        if src_ins is None:
+            continue
+        ic = _copy.deepcopy(src_ins)
+        if deduplicate:
+            match_i = _find_identical_instrument(dst.instruments, ic, ignore_index=True)
+            if match_i is not None:
+                remap[old_0] = dst.instruments[match_i].index - 1
+                continue
+        free_1 = next((i for i in range(1, 128) if i not in dst_used_1), None)
+        if free_1 is None:
+            raise ValueError("RAD instrument limit (127) exceeded during concatenation.")
+        dst_used_1.add(free_1)
+        ic.index = free_1
+        dst.instruments.append(ic)
+        remap[old_0] = free_1 - 1
+    dst.instruments.sort(key=lambda i: i.index)
+    return _MergeContext(inst_remap=remap)
+
+
+def _merge_a2m_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.a2m.instruments import A2M_MAX_INSTRUMENTS, A2M_MAX_MACRO_TABLES, A2MInstrument
+    from .formats.a2m.song import A2MSong
+
+    assert isinstance(dst, A2MSong) and isinstance(src, A2MSong)
+
+    # Merge arpeggio_tables and vibrato_tables (1..255) referenced by src.
+    arp_remap: dict[int, int] = {}
+    for old_k, atab in sorted(src.arpeggio_tables.items()):
+        if deduplicate:
+            existing_k = next((dk for dk, dt in dst.arpeggio_tables.items() if dt == atab), None)
+            if existing_k is not None:
+                arp_remap[old_k] = existing_k
+                continue
+        free_k = next((i for i in range(1, A2M_MAX_MACRO_TABLES + 1) if i not in dst.arpeggio_tables), None)
+        if free_k is None:
+            raise ValueError(f"AdLib Tracker II arpeggio table limit ({A2M_MAX_MACRO_TABLES}) exceeded.")
+        dst.arpeggio_tables[free_k] = _copy.deepcopy(atab)
+        arp_remap[old_k] = free_k
+
+    vib_remap: dict[int, int] = {}
+    for old_k, vtab in sorted(src.vibrato_tables.items()):
+        if deduplicate:
+            existing_k = next((dk for dk, dt in dst.vibrato_tables.items() if dt == vtab), None)
+            if existing_k is not None:
+                vib_remap[old_k] = existing_k
+                continue
+        free_k = next((i for i in range(1, A2M_MAX_MACRO_TABLES + 1) if i not in dst.vibrato_tables), None)
+        if free_k is None:
+            raise ValueError(f"AdLib Tracker II vibrato table limit ({A2M_MAX_MACRO_TABLES}) exceeded.")
+        dst.vibrato_tables[free_k] = _copy.deepcopy(vtab)
+        vib_remap[old_k] = free_k
+
+    # Identify reusable blank unreferenced slots in dst (keeping 0..n_channels-1 pinned for voice_table!).
+    used_dst = set(dst.get_used_instruments(scope="order", order="sorted"))
+    blank_ins = A2MInstrument()
+    free_slots = [
+        i
+        for i in range(dst.n_channels, len(dst.instruments))
+        if i not in used_dst and dst.instruments[i] == blank_ins
+    ]
+
+    remap: dict[int, int] = {}
+    for old_idx in used_src:
+        if old_idx < 0 or old_idx >= len(src.instruments):
+            continue
+        ic = _copy.deepcopy(src.instruments[old_idx])
+        if ic.fmreg_table is not None:
+            if ic.fmreg_table.arpeggio_table in arp_remap:
+                ic.fmreg_table.arpeggio_table = arp_remap[ic.fmreg_table.arpeggio_table]
+            if ic.fmreg_table.vibrato_table in vib_remap:
+                ic.fmreg_table.vibrato_table = vib_remap[ic.fmreg_table.vibrato_table]
+        if deduplicate:
+            match = _find_identical_instrument(dst.instruments, ic)
+            if match is not None:
+                remap[old_idx] = match
+                continue
+        if free_slots:
+            slot = free_slots.pop(0)
+            dst.instruments[slot] = ic
+            remap[old_idx] = slot
+        else:
+            if len(dst.instruments) >= A2M_MAX_INSTRUMENTS:
+                raise ValueError(
+                    f"AdLib Tracker II instrument limit ({A2M_MAX_INSTRUMENTS}) exceeded during concatenation."
+                )
+            slot = len(dst.instruments)
+            dst.instruments.append(ic)
+            remap[old_idx] = slot
+    return _MergeContext(inst_remap=remap)
+
+
+def _vt2_ornament_is_blank(orn: Any) -> bool:
+    return not getattr(orn, "offsets", ()) or (
+        list(orn.offsets) == [0] and getattr(orn, "loop", 0) == 0
+    )
+
+
+def _merge_vt2_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.vt2.song import VT2Song
+    from .optimize import _vt2_sample_is_blank
+
+    assert isinstance(dst, VT2Song) and isinstance(src, VT2Song)
+    used_dst = set(dst.get_used_instruments(scope="order", order="sorted"))
+    dst_by_0 = {s.index - 1: idx for idx, s in enumerate(dst.instruments)}
+    src_by_0 = {s.index - 1: s for s in src.instruments}
+    free_slots = [
+        i
+        for i in range(VT2Song.MAX_INSTRUMENTS)
+        if i not in used_dst and (i not in dst_by_0 or _vt2_sample_is_blank(dst.instruments[dst_by_0[i]]))
+    ]
+    remap: dict[int, int] = {}
+    for old_0 in used_src:
+        if old_0 not in src_by_0:
+            continue
+        sc = _copy.deepcopy(src_by_0[old_0])
+        if deduplicate:
+            match_i = _find_identical_instrument(dst.instruments, sc, ignore_index=True)
+            if match_i is not None:
+                remap[old_0] = dst.instruments[match_i].index - 1
+                continue
+        if not free_slots:
+            raise ValueError("Vortex Tracker II sample limit (31) exceeded during concatenation.")
+        new_0 = free_slots.pop(0)
+        sc.index = new_0 + 1
+        if new_0 in dst_by_0:
+            dst.instruments[dst_by_0[new_0]] = sc
+        else:
+            dst.instruments.append(sc)
+            dst_by_0[new_0] = len(dst.instruments) - 1
+        remap[old_0] = new_0
+
+    # Merge ornaments (1..15) referenced by src.cell_env_orn!
+    used_dst_orns: set[int] = {
+        orn for (_p, _r, _ch), (_env, orn) in dst.cell_env_orn.items() if orn is not None and 1 <= orn <= 15
+    }
+    used_src_orns: set[int] = {
+        orn for (_p, _r, _ch), (_env, orn) in src.cell_env_orn.items() if orn is not None and 1 <= orn <= 15
+    }
+    dst_orn_by_1 = {o.index: idx for idx, o in enumerate(dst.ornaments)}
+    src_orn_by_1 = {o.index: o for o in src.ornaments}
+    free_orns = [
+        i
+        for i in range(1, 16)
+        if i not in used_dst_orns and (i not in dst_orn_by_1 or _vt2_ornament_is_blank(dst.ornaments[dst_orn_by_1[i]]))
+    ]
+    orn_remap: dict[int, int] = {}
+    for old_o in sorted(used_src_orns):
+        src_o = src_orn_by_1.get(old_o)
+        if src_o is None:
+            continue
+        if deduplicate:
+            matched_o = next(
+                (
+                    do.index
+                    for do in dst.ornaments
+                    if do.values == src_o.values and do.loop == src_o.loop
+                ),
+                None,
+            )
+            if matched_o is not None:
+                orn_remap[old_o] = matched_o
+                continue
+        if not free_orns:
+            raise ValueError("Vortex Tracker II ornament limit (15) exceeded during concatenation.")
+        new_o = free_orns.pop(0)
+        oc = _copy.deepcopy(src_o)
+        oc.index = new_o
+        if new_o in dst_orn_by_1:
+            dst.ornaments[dst_orn_by_1[new_o]] = oc
+        else:
+            dst.ornaments.append(oc)
+            dst_orn_by_1[new_o] = len(dst.ornaments) - 1
+        orn_remap[old_o] = new_o
+
+    return _MergeContext(inst_remap=remap, ornament_remap=orn_remap)
+
+
+def _merge_uge_assets(dst: Song, src: Song, *, deduplicate: bool) -> _MergeContext:
+    from .formats.uge.instruments import UGE_DEFAULT_WAVES, UGE_INSTRUMENTS_PER_BANK, UGE_ROUTINE_COUNT, UGE_WAVE_COUNT
+    from .formats.uge.song import UGESong
+
+    assert isinstance(dst, UGESong) and isinstance(src, UGESong)
+
+    def _used_by_bank(song_obj: UGESong) -> tuple[set[int], set[int], set[int]]:
+        d_u: set[int] = set()
+        w_u: set[int] = set()
+        n_u: set[int] = set()
+        s = song_obj.subsongs[0]
+        for o in range(s.n_orders):
+            for ch in range(4):
+                tr = s.get_track_at(o, ch)
+                if tr is None:
+                    continue
+                tgt = d_u if ch < 2 else (w_u if ch == 2 else n_u)
+                for _, cell in tr.iter_nonempty():
+                    if cell.instrument is not None:
+                        tgt.add(cell.instrument)
+        return d_u, w_u, n_u
+
+    dst_d, dst_w, dst_n = _used_by_bank(dst)
+    src_d, src_w, src_n = _used_by_bank(src)
+
+    # Merge wavetables referenced by src wave instruments into dst._wavetables (16-slot bank).
+    dst_used_waves: set[int] = {dst._wave_instruments[i].waveform for i in dst_w if 0 <= i < UGE_INSTRUMENTS_PER_BANK}
+    src_used_waves: set[int] = {src._wave_instruments[i].waveform for i in src_w if 0 <= i < UGE_INSTRUMENTS_PER_BANK}
+    wave_remap: dict[int, int] = {}
+    for old_w in sorted(src_used_waves):
+        if not (0 <= old_w < UGE_WAVE_COUNT):
+            continue
+        raw_w = src._wavetables[old_w].to_raw_bytes()
+        # Reuse existing identical wavetable in dst if present!
+        existing_w = next(
+            (i for i in range(UGE_WAVE_COUNT) if dst._wavetables[i].to_raw_bytes() == raw_w),
+            None,
+        )
+        if existing_w is not None:
+            wave_remap[old_w] = existing_w
+            dst_used_waves.add(existing_w)
+            continue
+        free_w = next(
+            (
+                i
+                for i in range(UGE_WAVE_COUNT)
+                if i not in dst_used_waves
+                and dst._wavetables[i].to_raw_bytes() == UGE_DEFAULT_WAVES[i % len(UGE_DEFAULT_WAVES)]
+            ),
+            None,
+        )
+        if free_w is None:
+            free_w = next((i for i in range(UGE_WAVE_COUNT) if i not in dst_used_waves), None)
+        if free_w is None:
+            raise ValueError(f"hUGETracker wavetable limit ({UGE_WAVE_COUNT}) exceeded during concatenation.")
+        dst._wavetables[free_w] = _copy.deepcopy(src._wavetables[old_w])
+        dst_used_waves.add(free_w)
+        wave_remap[old_w] = free_w
+
+    # Merge non-empty routines (0..15) and remap 6xx calls!
+    routine_remap: dict[int, int] = {}
+    for old_r, rcode in enumerate(src.routines):
+        if not rcode.strip():
+            continue
+        existing_r = next((i for i, dc in enumerate(dst.routines) if dc == rcode), None)
+        if existing_r is not None:
+            routine_remap[old_r] = existing_r
+            continue
+        free_r = next((i for i in range(UGE_ROUTINE_COUNT) if not dst.routines[i].strip()), None)
+        if free_r is None:
+            raise ValueError(f"hUGETracker routine limit ({UGE_ROUTINE_COUNT}) exceeded during concatenation.")
+        dst.routines[free_r] = rcode
+        routine_remap[old_r] = free_r
+
+    remap: dict[int, int] = {}
+    for bank_idx, (dst_used, src_used, dst_bank, src_bank) in enumerate(
+        (
+            (dst_d, src_d, dst._duty_instruments, src._duty_instruments),
+            (dst_w, src_w, dst._wave_instruments, src._wave_instruments),
+            (dst_n, src_n, dst._noise_instruments, src._noise_instruments),
+        )
+    ):
+        free = [i for i in range(UGE_INSTRUMENTS_PER_BANK) if i not in dst_used]
+        for old_local in sorted(src_used):
+            if old_local < 0 or old_local >= UGE_INSTRUMENTS_PER_BANK:
+                continue
+            ic = _copy.deepcopy(src_bank[old_local])
+            if bank_idx == 1 and ic.waveform in wave_remap:
+                ic.waveform = wave_remap[ic.waveform]
+            if deduplicate:
+                match = next((i for i in dst_used if dst_bank[i] == ic), None)
+                if match is not None:
+                    remap[bank_idx * UGE_INSTRUMENTS_PER_BANK + old_local] = match
+                    continue
+            if not free:
+                bank_name = ("duty", "wave", "noise")[bank_idx]
+                raise ValueError(
+                    f"hUGETracker {bank_name} instrument bank limit ({UGE_INSTRUMENTS_PER_BANK}) "
+                    "exceeded during concatenation."
+                )
+            new_local = free.pop(0)
+            dst_bank[new_local] = ic
+            dst_used.add(new_local)
+            remap[bank_idx * UGE_INSTRUMENTS_PER_BANK + old_local] = new_local
+
+    def _rewrite_uge_fx(fx: Effect) -> Effect:
+        if routine_remap and fx.code.upper() == "6" and fx.param is not None and fx.param in routine_remap:
+            return Effect(fx.code, routine_remap[fx.param])
+        return fx
+
+    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_uge_fx if routine_remap else None)
+
+
+def _merge_lsdj_assets(
+    dst: Song,
+    src: Song,
+    src_sub_idx: int,
+    used_src: list[int],
+    *,
+    deduplicate: bool = False,
+) -> _MergeContext:
+    from .formats.lsdj.instruments import (
+        LSDJ_GROOVE_COUNT,
+        LSDJ_INSTRUMENT_COUNT,
+        LSDJ_SYNTH_COUNT,
+        LSDJ_TABLE_COUNT,
+        LSDJ_WAVE_COUNT,
+    )
+    from .formats.lsdj.song import LSDJSong
+
+    assert isinstance(dst, LSDJSong) and isinstance(src, LSDJSong)
+    dproj = dst._projects[0]
+    sproj = src._projects[src_sub_idx]
+
+    # 1. Collect tables, grooves, synths, waves referenced by src phrases & used instruments.
+    src_tables_used: set[int] = set()
+    src_grooves_used: set[int] = set()
+    for pid in sproj.phrases:
+        for _r, cell in sproj.phrases[pid].iter_nonempty():
+            for fx in _nonnull_effects(cell.effects):
+                c = fx.code.upper()
+                if c == "A" and fx.param is not None and 0 <= fx.param < LSDJ_TABLE_COUNT:
+                    src_tables_used.add(fx.param)
+                elif c == "G" and fx.param is not None and 0 <= fx.param < LSDJ_GROOVE_COUNT:
+                    src_grooves_used.add(fx.param)
+    for old_i in used_src:
+        if 0 <= old_i < LSDJ_INSTRUMENT_COUNT:
+            t_idx = sproj.instruments[old_i].table
+            if t_idx is not None and 0 <= t_idx < LSDJ_TABLE_COUNT:
+                src_tables_used.add(t_idx)
+    # Transitive closure of table-to-table Axx & Gxx references!
+    queue_t = list(src_tables_used)
+    while queue_t:
+        ti = queue_t.pop()
+        for step in sproj.tables[ti].steps:
+            for cmd, val in ((step.cmd1, step.val1), (step.cmd2, step.val2)):
+                if cmd == "A" and 0 <= val < LSDJ_TABLE_COUNT and val not in src_tables_used:
+                    src_tables_used.add(val)
+                    queue_t.append(val)
+                elif cmd == "G" and 0 <= val < LSDJ_GROOVE_COUNT:
+                    src_grooves_used.add(val)
+
+    # Merge tables (32-slot limit)
+    free_tables = [i for i in range(LSDJ_TABLE_COUNT) if not dproj.tables[i].allocated]
+    table_remap: dict[int, int] = {}
+    for old_t in sorted(src_tables_used):
+        if not free_tables:
+            raise ValueError(f"LSDJ table limit ({LSDJ_TABLE_COUNT}) exceeded during concatenation.")
+        new_t = free_tables.pop(0)
+        dproj.tables[new_t] = _copy.deepcopy(sproj.tables[old_t])
+        dproj.tables[new_t].allocated = True
+        table_remap[old_t] = new_t
+
+    # Merge grooves (32-slot limit; groove 0 is default)
+    dst_grooves_used: set[int] = {0}
+    for pid in dproj.phrases:
+        for _r, cell in dproj.phrases[pid].iter_nonempty():
+            for fx in _nonnull_effects(cell.effects):
+                if fx.code.upper() == "G" and fx.param is not None and 0 <= fx.param < LSDJ_GROOVE_COUNT:
+                    dst_grooves_used.add(fx.param)
+    free_grooves = [i for i in range(1, LSDJ_GROOVE_COUNT) if i not in dst_grooves_used]
+    groove_remap: dict[int, int] = {}
+    for old_g in sorted(src_grooves_used):
+        sg = sproj.grooves[old_g]
+        existing_g = next((i for i in dst_grooves_used if dproj.grooves[i] == sg), None)
+        if existing_g is not None:
+            groove_remap[old_g] = existing_g
+            continue
+        if not free_grooves:
+            raise ValueError(f"LSDJ groove limit ({LSDJ_GROOVE_COUNT}) exceeded during concatenation.")
+        new_g = free_grooves.pop(0)
+        dproj.grooves[new_g] = list(sg)
+        dst_grooves_used.add(new_g)
+        groove_remap[old_g] = new_g
+
+    # Remap Axx / Gxx inside newly merged tables
+    for new_t in table_remap.values():
+        for step in dproj.tables[new_t].steps:
+            if step.cmd1 == "A" and step.val1 in table_remap:
+                step.val1 = table_remap[step.val1]
+            elif step.cmd1 == "G" and step.val1 in groove_remap:
+                step.val1 = groove_remap[step.val1]
+            if step.cmd2 == "A" and step.val2 in table_remap:
+                step.val2 = table_remap[step.val2]
+            elif step.cmd2 == "G" and step.val2 in groove_remap:
+                step.val2 = groove_remap[step.val2]
+
+    # Merge synths (16-slot limit) & waves (256-slot limit: 16 waves per synth) for wave instruments
+    dst_used_synths: set[int] = {
+        ins.synth for ins in dproj.instruments if ins.allocated and ins.instrument_type == "wave"
+    }
+    free_synths = [i for i in range(LSDJ_SYNTH_COUNT) if i not in dst_used_synths]
+    synth_remap: dict[int, int] = {}
+
+    # Merge instruments (64-slot limit)
+    used_dst = set(dst.get_used_instruments(scope="order", order="sorted", subsong=0))
+    free_insts = [
+        i
+        for i in range(LSDJ_INSTRUMENT_COUNT)
+        if i not in used_dst and not dproj.instruments[i].allocated
+    ]
+    remap: dict[int, int] = {}
+    for old_i in used_src:
+        if old_i < 0 or old_i >= LSDJ_INSTRUMENT_COUNT:
+            continue
+        ic = _copy.deepcopy(sproj.instruments[old_i])
+        ic.allocated = True
+        if ic.table is not None and ic.table in table_remap:
+            ic.table = table_remap[ic.table]
+        if deduplicate and ic.instrument_type != "wave":
+            match_i = next(
+                (
+                    i
+                    for i, existing in enumerate(dproj.instruments)
+                    if existing.allocated and existing == ic
+                ),
+                None,
+            )
+            if match_i is not None:
+                remap[old_i] = match_i
+                continue
+        if not free_insts:
+            raise ValueError(f"LSDJ instrument limit ({LSDJ_INSTRUMENT_COUNT}) exceeded during concatenation.")
+        if ic.instrument_type == "wave":
+            old_syn = ic.synth
+            if old_syn not in synth_remap:
+                if not free_synths:
+                    raise ValueError(f"LSDJ synth/wave bank limit ({LSDJ_SYNTH_COUNT}) exceeded during concatenation.")
+                new_syn = free_synths.pop(0)
+                dproj.synths[new_syn] = _copy.deepcopy(sproj.synths[old_syn])
+                for w_off in range(16):
+                    src_w_idx = old_syn * 16 + w_off
+                    dst_w_idx = new_syn * 16 + w_off
+                    if src_w_idx < LSDJ_WAVE_COUNT and dst_w_idx < LSDJ_WAVE_COUNT:
+                        dproj.wavetables[dst_w_idx] = _copy.deepcopy(sproj.wavetables[src_w_idx])
+                synth_remap[old_syn] = new_syn
+            new_syn = synth_remap[old_syn]
+            wave_local = ic.wave - old_syn * 16
+            ic.synth = new_syn
+            if 0 <= wave_local < 16:
+                ic.wave = new_syn * 16 + wave_local
+        new_i = free_insts.pop(0)
+        dproj.instruments[new_i] = ic
+        if old_i < len(sproj._raw_instrument_names) and new_i < len(dproj._raw_instrument_names):
+            dproj._raw_instrument_names[new_i] = sproj._raw_instrument_names[old_i]
+        remap[old_i] = new_i
+
+    def _rewrite_lsdj_fx(fx: Effect) -> Effect:
+        c = fx.code.upper()
+        if c == "A" and fx.param is not None and fx.param in table_remap:
+            return Effect(fx.code, table_remap[fx.param])
+        if c == "G" and fx.param is not None and fx.param in groove_remap:
+            return Effect(fx.code, groove_remap[fx.param])
+        return fx
+
+    rewriter = _rewrite_lsdj_fx if (table_remap or groove_remap) else None
+    return _MergeContext(inst_remap=remap, effect_rewriter=rewriter)
+
+
+def _merge_arkos_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.arkos.effects import arkos_effect, decode_arkos_effect
+    from .formats.arkos.song import ArkosSong
+
+    assert isinstance(dst, ArkosSong) and isinstance(src, ArkosSong)
+    remap: dict[int, int] = {}
+    for old_i in used_src:
+        if old_i <= 0 or old_i >= len(src.instruments):
+            continue
+        ic = _copy.deepcopy(src.instruments[old_i])
+        if deduplicate:
+            match = _find_identical_instrument(dst.instruments, ic, skip_slots={0})
+            if match is not None:
+                remap[old_i] = match
+                continue
+        if len(dst.instruments) >= 256:
+            raise ValueError("Arkos instrument limit (255 playable slots) exceeded during concatenation.")
+        new_i = len(dst.instruments)
+        dst.instruments.append(ic)
+        remap[old_i] = new_i
+
+    # Merge 1-based arpeggios and pitch_tables (index 0 is always reserved Empty in ArkosSong lists!).
+    from .formats.arkos.instruments import ArkosArpeggio, ArkosPitchTable
+
+    src_arps = src.arpeggios[1:] if len(src.arpeggios) > 1 else []
+    arp_offset = 0
+    if src_arps:
+        if not dst.arpeggios:
+            dst.arpeggios.append(ArkosArpeggio.empty())
+        arp_offset = len(dst.arpeggios) - 1
+        if len(dst.arpeggios) + len(src_arps) > 256:
+            raise ValueError("Arkos arpeggio table limit (255 playable slots) exceeded during concatenation.")
+        dst.arpeggios.extend(_copy.deepcopy(a) for a in src_arps)
+
+    src_pitches = src.pitch_tables[1:] if len(src.pitch_tables) > 1 else []
+    pitch_offset = 0
+    if src_pitches:
+        if not dst.pitch_tables:
+            dst.pitch_tables.append(ArkosPitchTable.empty())
+        pitch_offset = len(dst.pitch_tables) - 1
+        if len(dst.pitch_tables) + len(src_pitches) > 256:
+            raise ValueError("Arkos pitch table limit (255 playable slots) exceeded during concatenation.")
+        dst.pitch_tables.extend(_copy.deepcopy(p) for p in src_pitches)
+
+    has_arp = bool(src_arps) and arp_offset > 0
+    has_pitch = bool(src_pitches) and pitch_offset > 0
+
+    def _rewrite_arkos_fx(fx: Effect) -> Effect:
+        if not fx.code:
+            return fx
+        letter = fx.code[0].upper()
+        if has_arp and letter == "A":
+            _name, val = decode_arkos_effect(fx)
+            if val > 0 and val + arp_offset <= 0xFF:
+                return arkos_effect("arpeggioTable", val + arp_offset)
+        elif has_pitch and letter == "P":
+            _name, val = decode_arkos_effect(fx)
+            if val > 0 and val + pitch_offset <= 0xFF:
+                return arkos_effect("pitchTable", val + pitch_offset)
+        return fx
+
+    rewriter = _rewrite_arkos_fx if (has_arp or has_pitch) else None
+    return _MergeContext(inst_remap=remap, effect_rewriter=rewriter)
+
+
+def _merge_goattracker_assets(
+    dst: Song,
+    src: Song,
+    used_src: list[int],
+    *,
+    deduplicate: bool,
+) -> _MergeContext:
+    from .formats.goattracker.instruments import MAX_GT_INSTRUMENTS, GoatInstrument
+    from .formats.goattracker.song import GoatTrackerSong
+
+    assert isinstance(dst, GoatTrackerSong) and isinstance(src, GoatTrackerSong)
+
+    # 1. Merge ALL 4 full tables (wave, pulse, filter, speed) preserving internal 1-based jump pointers!
+    offsets: dict[str, int] = {}
+    for attr in ("wave_table", "pulse_table", "filter_table", "speed_table"):
+        dst_tbl = getattr(dst, attr)
+        src_tbl = getattr(src, attr)
+        off = len(dst_tbl)
+        offsets[attr] = off
+        if not src_tbl:
+            continue
+        if off + len(src_tbl) > 255:
+            raise ValueError(
+                f"GoatTracker {attr} limit (255) exceeded during concatenation ({off} + {len(src_tbl)})."
+            )
+        for entry in src_tbl:
+            ec = entry.copy()
+            if ec.is_jump and ec.right > 0:
+                if ec.right + off > 255:
+                    raise ValueError(f"GoatTracker {attr} jump target overflow ({ec.right} + {off} > 255).")
+                ec.right += off
+            dst_tbl.append(ec)
+
+    w_off = offsets["wave_table"]
+    p_off = offsets["pulse_table"]
+    f_off = offsets["filter_table"]
+    s_off = offsets["speed_table"]
+
+    # 2. Reuse unreferenced blank slots in 0..61 (keeping slot 62 reserved for initial-tempo override if present!).
+    limit = MAX_GT_INSTRUMENTS - 1  # 62 regular slots (0..61); slot 62 is tempo override
+    used_dst = set(dst.get_used_instruments(scope="order", order="sorted"))
+    blank_gt = GoatInstrument()
+    free_slots = [
+        i
+        for i in range(min(len(dst.instruments), limit))
+        if i not in used_dst and dst.instruments[i] == blank_gt
+    ]
+
+    remap: dict[int, int] = {}
+    for old_i in used_src:
+        if old_i < 0 or old_i >= len(src.instruments):
+            continue
+        ic = src.instruments[old_i].copy()
+        if ic.wave_ptr > 0 and w_off:
+            ic.wave_ptr += w_off
+        if ic.pulse_ptr > 0 and p_off:
+            ic.pulse_ptr += p_off
+        if ic.filter_ptr > 0 and f_off:
+            ic.filter_ptr += f_off
+        if ic.speed_ptr > 0 and s_off:
+            ic.speed_ptr += s_off
+
+        if deduplicate:
+            match = _find_identical_instrument(dst.instruments[:limit], ic)
+            if match is not None:
+                remap[old_i] = match
+                continue
+
+        if free_slots:
+            slot = free_slots.pop(0)
+            dst.instruments[slot] = ic
+            remap[old_i] = slot
+        else:
+            if len(dst.instruments) >= limit:
+                raise ValueError(f"GoatTracker instrument limit ({limit}) exceeded during concatenation.")
+            slot = len(dst.instruments)
+            dst.instruments.append(ic)
+            remap[old_i] = slot
+
+    has_any_off = bool(w_off or p_off or f_off or s_off)
+
+    def _rewrite_gt_fx(fx: Effect) -> Effect:
+        code = fx.code.upper()
+        p = fx.param
+        if p is None or p == 0:
+            return fx
+        if code in ("1", "2", "3", "4", "E") and s_off:
+            if p + s_off <= 0xFF:
+                return Effect(fx.code, p + s_off)
+        elif code == "8" and w_off:
+            if p + w_off <= 0xFF:
+                return Effect(fx.code, p + w_off)
+        elif code == "9" and p_off:
+            if p + p_off <= 0xFF:
+                return Effect(fx.code, p + p_off)
+        elif code == "A" and f_off:
+            if p + f_off <= 0xFF:
+                return Effect(fx.code, p + f_off)
+        return fx
+
+    return _MergeContext(inst_remap=remap, effect_rewriter=_rewrite_gt_fx if has_any_off else None)
+
+
+# ---------------------------------------------------------------------------
+# Track cloning, jump neutralization & tempo/speed initialization
+# ---------------------------------------------------------------------------
+
+
+def _remap_track_copy(
+    src_track: Track,
+    ctx: _MergeContext,
+    *,
+    uge_channel: int | None = None,
+) -> Track:
+    if not ctx.inst_remap and ctx.effect_rewriter is None:
+        return src_track.copy()
+    new_cells: dict[int, Cell] = {}
+    uge_bank_offset = 0
+    if uge_channel is not None:
+        uge_bank_offset = (0 if uge_channel < 2 else (1 if uge_channel == 2 else 2)) * 15
+    rw = ctx.effect_rewriter
+    for r, cell in src_track.iter_nonempty():
+        c = cell.copy()
+        if c.instrument is not None and ctx.inst_remap:
+            lookup = (uge_bank_offset + c.instrument) if uge_channel is not None else c.instrument
+            if lookup in ctx.inst_remap:
+                c.instrument = ctx.inst_remap[lookup]
+        if rw is not None and c.effects:
+            c.effects = tuple(None if fx is None else rw(fx) for fx in c.effects)
+        new_cells[r] = c
+    return Track._from_cells(src_track.n_rows, new_cells, name=src_track.name)
+
+
+def _clone_whole_pattern(
+    song: Song,
+    sub: Subsong,
+    old_p: int,
+    used_pats: set[int],
+) -> int | None:
+    """Clone all channel tracks and format side-tables of whole pattern ``old_p`` into a fresh ID."""
+    new_p = _alloc_free_tid(sub.tracks[0], sub.orders._max_track_idx, used_pats)
+    if new_p is None:
+        return None
+    for ch in range(sub.n_channels):
+        src_tr = sub.tracks[ch].get(old_p)
+        sub.tracks[ch][new_p] = src_tr.copy() if src_tr is not None else Track(sub.n_rows)
+    _copy_whole_pattern_side_tables(song, song, old_p, new_p)
+    used_pats.add(new_p)
+    return new_p
+
+
+def _neutralize_and_offset_section_jumps(
+    song: Song,
+    sub: Subsong,
+    *,
+    section_start: int,
+    section_end: int,
+    is_final: bool,
+    next_section_start: int | None,
+    order_offset: int,
+) -> None:
+    fmt = song.FORMAT_NAME
+    jump_code = _ORDER_JUMP_CODE.get(fmt)
+    halt_code = _HALT_CODE.get(fmt)
+    if jump_code is None and halt_code is None:
+        return
+    order_jumps: dict[int, int] = getattr(song, "order_jumps", {}) or {}
+    is_whole = fmt in ("vt2", "rad", "a2m")
+    is_shared = sub.shared_track_pool
+
+    # Track reuse map across the ENTIRE order table so shared patterns/tracks are ALWAYS cloned before editing
+    # (preventing double-offsetting B01 -> B03 -> B05 on repeated whole patterns!).
+    track_orders: dict[tuple[int, int], set[int]] = {}
+    for o in range(sub.n_orders):
+        if o in order_jumps:
+            continue
+        if is_whole:
+            track_orders.setdefault((-2, sub.orders.get(o, 0)), set()).add(o)
+        else:
+            for ch in range(sub.n_channels):
+                tid = sub.orders.get(o, ch)
+                key = (-1 if is_shared else ch, tid)
+                track_orders.setdefault(key, set()).add(o)
+
+    used_tids_whole = _collect_used_order_tids(sub, 0, skip_orders=set(order_jumps)) if is_whole else set()
+    used_tids_shared = _collect_used_order_tids(sub, None) if is_shared else set()
+    used_tids_ch = [_collect_used_order_tids(sub, ch) for ch in range(sub.n_channels)] if (not is_whole and not is_shared) else []
+
+    def _make_jump(target_order: int) -> Effect | None:
+        if jump_code is None:
+            return None
+        if fmt == "uge":
+            return Effect("B", target_order + 1)
+        return Effect(jump_code, target_order)
+
+    for o in range(section_start, section_end):
+        if o in order_jumps:
+            continue
+        is_last_order = o == section_end - 1
+
+        # Whole-pattern formats: check if ANY channel in this order's pattern needs jump edits;
+        # if so and the pattern is shared across multiple orders, clone the ENTIRE whole pattern first!
+        if is_whole:
+            pat = sub.orders.get(o, 0)
+            pat_refs = track_orders.get((-2, pat), {o})
+            pat_needs_edit = False
+            for ch in range(sub.n_channels):
+                tr_chk = sub.tracks[ch].get(pat)
+                if tr_chk is None:
+                    continue
+                for _r, cell in tr_chk.iter_nonempty():
+                    for fx in _nonnull_effects(cell.effects):
+                        c_u = fx.code.upper()
+                        if (jump_code is not None and c_u == jump_code) or (
+                            not is_final and halt_code is not None and c_u == halt_code
+                        ):
+                            pat_needs_edit = True
+                            break
+                    if pat_needs_edit:
+                        break
+                if pat_needs_edit:
+                    break
+            if pat_needs_edit and len(pat_refs) > 1:
+                cloned_p = _clone_whole_pattern(song, sub, pat, used_tids_whole)
+                if cloned_p is not None:
+                    for ch_c in range(sub.n_channels):
+                        sub.orders.set(o, ch_c, cloned_p)
+                    pat_refs.discard(o)
+                    track_orders[(-2, cloned_p)] = {o}
+
+        for ch in range(sub.n_channels):
+            tid = sub.orders.get(o, ch)
+            bank = sub.tracks[0] if is_shared else sub.tracks[ch]
+            tr = bank.get(tid)
+            if tr is None:
+                continue
+
+            edits: dict[int, Cell] = {}
+            for r, cell in tr.iter_nonempty():
+                changed = False
+                new_fx: list[Effect | None] = []
+                for fx_item in _norm_cell_effects(cell.effects):
+                    if fx_item is None:
+                        new_fx.append(None)
+                        continue
+                    code = fx_item.code.upper()
+                    if jump_code is not None and code == jump_code and fx_item.param is not None:
+                        if fmt == "uge" and fx_item.param == 0:
+                            new_fx.append(fx_item)
+                            continue
+                        orig_target = (fx_item.param - 1) if fmt == "uge" else fx_item.param
+                        shifted = orig_target + order_offset
+                        if not is_final and next_section_start is not None:
+                            if shifted <= o or shifted >= section_end:
+                                if is_last_order and r == tr.n_rows - 1:
+                                    changed = True
+                                    continue
+                                jmp = _make_jump(next_section_start)
+                                if jmp is not None:
+                                    new_fx.append(jmp)
+                                changed = True
+                                continue
+                        if shifted != orig_target:
+                            jmp = _make_jump(shifted)
+                            if jmp is not None:
+                                new_fx.append(jmp)
+                            changed = True
+                            continue
+                        new_fx.append(fx_item)
+                        continue
+
+                    if not is_final and halt_code is not None and code == halt_code and next_section_start is not None:
+                        if fmt == "lsdj" and fx_item.param != 0xFF:
+                            new_fx.append(fx_item)
+                            continue
+                        if is_last_order and r == tr.n_rows - 1:
+                            changed = True
+                            continue
+                        jmp = _make_jump(next_section_start)
+                        if jmp is not None:
+                            new_fx.append(jmp)
+                        changed = True
+                        continue
+
+                    new_fx.append(fx_item)
+
+                if changed:
+                    upd = cell.copy()
+                    upd.effects = tuple(new_fx)
+                    edits[r] = upd
+
+            if not edits:
+                continue
+
+            if not is_whole:
+                key = (-1 if is_shared else ch, tid)
+                refs = track_orders.get(key, {o})
+                if len(refs) > 1:
+                    used_set = used_tids_shared if is_shared else used_tids_ch[ch]
+                    free_tid = _alloc_free_tid(bank, sub.orders._max_track_idx, used_set)
+                    if free_tid is not None:
+                        cloned = tr.copy()
+                        bank[free_tid] = cloned
+                        used_set.add(free_tid)
+                        sub.orders.set(o, ch, free_tid)
+                        refs.discard(o)
+                        track_orders[(-1 if is_shared else ch, free_tid)] = {o}
+                        tr = cloned
+            for r, upd_cell in edits.items():
+                if upd_cell.is_empty():
+                    tr.set_cell(r, Cell())
+                else:
+                    tr.set_cell(r, upd_cell)
+
+
+def _row_already_has_family(song: Song, sub: Subsong, order_idx: int, row: int, fx: Effect) -> bool:
+    """Return True if ANY channel on ``(order_idx, row)`` already sets an effect from ``fx``'s global family."""
+    for ch in range(sub.n_channels):
+        tid = song._channel_order_track(sub, order_idx, ch)
+        if tid is None:
+            continue
+        tr = sub.tracks[ch].get(tid)
+        if tr is None or row >= tr.n_rows:
+            continue
+        c = tr._peek_fast(row)
+        if c is None or not c.effects:
+            continue
+        for existing in _nonnull_effects(c.effects):
+            if song._is_global_effect(existing) and song._same_global_effect_family(existing, fx):
+                return True
+    return False
+
+
+def _simulate_section_end_state(song: Song, sub_idx: int) -> tuple[int, int, float, int, int]:
+    """Return ``(end_speed1, end_speed2, end_tick_hz, end_vtn, end_vtd)`` at the end of 1 loop."""
+    sub = song.subsongs[sub_idx]
+    spd1 = sub.speeds[0] if sub.speeds else 6
+    spd2 = sub.speeds[1] if len(sub.speeds) > 1 else spd1
+    end_hz = sub.tick_hz
+    vtn = getattr(sub, "virtual_tempo_num", 150)
+    vtd = getattr(sub, "virtual_tempo_den", 150)
+
+    # Track last 2 row ticks to capture 2-speed / groove end state accurately.
+    prev_ticks: list[int] = []
+    try:
+        last_row = None
+        for pr in song.iter_playback_rows(subsong=sub_idx):
+            last_row = pr
+            prev_ticks.append(pr.ticks)
+            if len(prev_ticks) > 2:
+                prev_ticks.pop(0)
+        if last_row is not None:
+            end_hz = last_row.tick_hz
+            spd1 = last_row.ticks
+            spd2 = prev_ticks[0] if len(prev_ticks) == 2 else spd1
+    except Exception:
+        pass
+    return spd1, spd2, end_hz, vtn, vtd
+
+
+def _inject_section_tempo_init(
+    out: Song,
+    out_sub: Subsong,
+    section_start: int,
+    prev_song: Song,
+    prev_sub_idx: int,
+    cur_song: Song,
+    cur_sub_idx: int,
+) -> None:
+    fmt = out.FORMAT_NAME
+    cur_sub = cur_song.subsongs[cur_sub_idx]
+    prev_spd1, prev_spd2, prev_end_hz, prev_vtn, prev_vtd = _simulate_section_end_state(prev_song, prev_sub_idx)
+
+    cur_speeds = list(cur_sub.speeds) if cur_sub.speeds else [6]
+    cur_spd1 = cur_speeds[0]
+    cur_spd2 = cur_speeds[1] if len(cur_speeds) > 1 else cur_spd1
+    cur_init_hz = cur_sub.tick_hz
+
+    effects_to_inject: list[Effect] = []
+
+    if fmt == "fur":
+        from .formats.furnace.blocks import FurnaceSubsong
+        from .formats.furnace.song import FurnaceSong
+
+        assert isinstance(out, FurnaceSong)
+        if len(cur_speeds) > 1:
+            # Preserve full multi-speed groove (e.g. [4, 4, 3, 3]) via groove table + 09xx!
+            existing_g = next((i for i, g in enumerate(out.grooves) if g == cur_speeds), None)
+            if existing_g is None:
+                if len(out.grooves) < 256:
+                    existing_g = len(out.grooves)
+                    out.grooves.append(list(cur_speeds))
+            if existing_g is not None:
+                effects_to_inject.append(Effect("09", existing_g))
+        elif cur_spd1 != prev_spd1 or prev_spd1 != prev_spd2:
+            if 1 <= cur_spd1 <= 0xFF:
+                effects_to_inject.append(Effect("0F", cur_spd1))
+
+        if isinstance(cur_sub, FurnaceSubsong):
+            if cur_sub.virtual_tempo_num != prev_vtn and 1 <= cur_sub.virtual_tempo_num <= 0xFF:
+                effects_to_inject.append(Effect("FD", cur_sub.virtual_tempo_num))
+            if cur_sub.virtual_tempo_den != prev_vtd and 1 <= cur_sub.virtual_tempo_den <= 0xFF:
+                effects_to_inject.append(Effect("FE", cur_sub.virtual_tempo_den))
+
+        if abs(cur_init_hz - prev_end_hz) > 0.05:
+            bpm = round(cur_init_hz * 2.5)
+            if 1 <= bpm <= 0xFF:
+                effects_to_inject.append(Effect("F0", bpm))
+    elif fmt == "dmf":
+        # Always sync BOTH speed1 (0Fxx) and speed2 (09xx) when either differs from prev!
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0xFF:
+            effects_to_inject.append(Effect("0F", cur_spd1))
+        if (cur_spd2 != prev_spd2 or cur_spd2 != prev_spd1) and 1 <= cur_spd2 <= 0xFF:
+            effects_to_inject.append(Effect("09", cur_spd2))
+    elif fmt == "ftm":
+        from .formats.famitracker.blocks import FTMSubsong
+        from .formats.famitracker.song import FTMSong
+
+        assert isinstance(out, FTMSong)
+        split_pt = out.speed_split_point
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 < split_pt:
+            effects_to_inject.append(Effect("F", cur_spd1))
+        if abs(cur_init_hz - prev_end_hz) > 0.05 and isinstance(cur_sub, FTMSubsong):
+            if split_pt <= cur_sub.tempo <= 0xFF:
+                effects_to_inject.append(Effect("F", cur_sub.tempo))
+    elif fmt == "btm":
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0x1F:
+            effects_to_inject.append(Effect("0F", cur_spd1))
+        if abs(cur_init_hz - prev_end_hz) > 0.05:
+            bpm = round(cur_init_hz * 2.5)
+            if 0x20 <= bpm <= 0xFF:
+                effects_to_inject.append(Effect("0F", bpm))
+    elif fmt in ("ahx", "hvl"):
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0x1F:
+            effects_to_inject.append(Effect("F", cur_spd1))
+    elif fmt == "vt2":
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0xFF:
+            effects_to_inject.append(Effect("B0", cur_spd1))
+    elif fmt == "rad":
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 99:
+            effects_to_inject.append(Effect("F", cur_spd1))
+    elif fmt == "a2m":
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0xFF:
+            effects_to_inject.append(Effect("F", cur_spd1))
+        if abs(cur_init_hz - prev_end_hz) > 0.05:
+            hz_int = round(cur_init_hz)
+            if 1 <= hz_int <= 0xFF:
+                effects_to_inject.append(Effect("E", hz_int))
+    elif fmt == "uge":
+        if cur_spd1 != prev_spd1 and 1 <= cur_spd1 <= 0xFF:
+            effects_to_inject.append(Effect("F", cur_spd1))
+    elif fmt == "goattracker":
+        if cur_spd1 != prev_spd1 and 3 <= cur_spd1 <= 0x7F:
+            effects_to_inject.append(Effect("F", cur_spd1))
+
+    # Skip any injected effect whose global family is ALREADY explicitly set on row 0 of section_start!
+    # (Prevents overriding Song B's own row-0 F04/F07 with Song B's header default F06!)
+    effects_to_inject = [
+        fx for fx in effects_to_inject if not _row_already_has_family(out, out_sub, section_start, 0, fx)
+    ]
+    if not effects_to_inject:
+        return
+
+    is_shared = out_sub.shared_track_pool
+    is_whole = fmt in ("vt2", "rad", "a2m")
+    order_jumps: dict[int, int] = getattr(out, "order_jumps", {}) or {}
+
+    # For whole-pattern formats, clone the whole pattern BEFORE injecting row-0 tempo if it's reused elsewhere!
+    if is_whole:
+        pat0 = out_sub.orders.get(section_start, 0)
+        reused_whole = any(
+            o2 != section_start and o2 not in order_jumps and out_sub.orders.get(o2, 0) == pat0
+            for o2 in range(out_sub.n_orders)
+        )
+        if reused_whole:
+            used_w = _collect_used_order_tids(out_sub, 0, skip_orders=set(order_jumps))
+            cloned_p = _clone_whole_pattern(out, out_sub, pat0, used_w)
+            if cloned_p is not None:
+                for ch_c in range(out_sub.n_channels):
+                    out_sub.orders.set(section_start, ch_c, cloned_p)
+
+    for fx in effects_to_inject:
+        for ch in range(out_sub.n_channels):
+            tid = out_sub.orders.get(section_start, ch)
+            bank = out_sub.tracks[0] if is_shared else out_sub.tracks[ch]
+            tr = bank.get(tid)
+            if tr is None or tr.n_rows == 0:
+                continue
+            if not is_whole:
+                reused = any(
+                    out_sub.orders.get(o2, ch2) == tid
+                    for o2 in range(out_sub.n_orders)
+                    for ch2 in (range(out_sub.n_channels) if is_shared else (ch,))
+                    if not (o2 == section_start and ch2 == ch)
+                )
+                if reused or (fmt in ("ahx", "hvl") and tid == 0):
+                    used_set = _collect_used_order_tids(out_sub, None if is_shared else ch)
+                    free_tid = _alloc_free_tid(bank, out_sub.orders._max_track_idx, used_set)
+                    if free_tid is None:
+                        continue
+                    tr = tr.copy()
+                    bank[free_tid] = tr
+                    out_sub.orders.set(section_start, ch, free_tid)
+            cell = tr.peek_cell(0)
+            ok, new_fx = _cell_has_free_effect_slot(out, out_sub, ch, cell, fx)
+            if ok:
+                upd = cell.copy()
+                upd.effects = new_fx
+                tr.set_cell(0, upd)
+                break
+
+
+# ---------------------------------------------------------------------------
+# Format-specific concatenation backends
+# ---------------------------------------------------------------------------
+
+
+def _concat_goattracker(
+    songs: Sequence[Song],
+    resolved_subs: Sequence[tuple[int, Subsong]],
+    *,
+    gap_orders: int,
+    preserve_tempo: bool,
+    deduplicate_instruments: bool,
+) -> Song:
+    from .formats.goattracker.instruments import MAX_GT_PATTERNS, GoatOrderStep
+    from .formats.goattracker.song import GoatTrackerSong
+
+    out = songs[0].copy()
+    assert isinstance(out, GoatTrackerSong)
+    sub0_idx = resolved_subs[0][0]
+    out.order_lists = [out.order_lists[sub0_idx]]
+    out.subsongs = [out.subsongs[sub0_idx]]
+    out.current_subsong = 0
+
+    pool = out._shared_pool()
+    used_pids: set[int] = {
+        step.pattern for ol in out.order_lists[0] for step in ol.steps
+    }
+    n_ch = out.n_channels
+    last_step_offsets = [0] * n_ch
+
+    for k in range(1, len(songs)):
+        src = songs[k]
+        assert isinstance(src, GoatTrackerSong)
+        src_idx = resolved_subs[k][0]
+        ctx = _merge_assets(out, src, src_idx, deduplicate_instruments=deduplicate_instruments)
+
+        if gap_orders > 0:
+            gap_pid = _alloc_free_tid(pool, MAX_GT_PATTERNS - 1, used_pids)
+            if gap_pid is None:
+                raise ValueError("GoatTracker pattern pool limit exceeded during concatenation.")
+            pool[gap_pid] = Track(out.subsongs[0].n_rows)
+            used_pids.add(gap_pid)
+            for ch in range(n_ch):
+                for _ in range(gap_orders):
+                    out.order_lists[0][ch].steps.append(GoatOrderStep(pattern=gap_pid, repeat=1, transpose=0))
+
+        src_pool = src._shared_pool()
+        pid_remap: dict[int, int] = {}
+        for ch in range(n_ch):
+            last_step_offsets[ch] = len(out.order_lists[0][ch].steps)
+            for step in src.order_lists[src_idx][ch].steps:
+                old_p = step.pattern
+                if old_p not in pid_remap:
+                    new_p = _alloc_free_tid(pool, MAX_GT_PATTERNS - 1, used_pids)
+                    if new_p is None:
+                        raise ValueError("GoatTracker pattern pool limit (208) exceeded during concatenation.")
+                    src_tr = src_pool.get(old_p)
+                    pool[new_p] = (
+                        _remap_track_copy(src_tr, ctx)
+                        if src_tr is not None
+                        else Track(out.subsongs[0].n_rows)
+                    )
+                    used_pids.add(new_p)
+                    pid_remap[old_p] = new_p
+                out.order_lists[0][ch].steps.append(
+                    GoatOrderStep(
+                        pattern=pid_remap[old_p],
+                        repeat=step.repeat,
+                        transpose=step.transpose,
+                    )
+                )
+
+        if preserve_tempo:
+            prev_spd, _, _, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
+            cur_spd = src.subsongs[src_idx].speeds[0]
+            if cur_spd != prev_spd and 3 <= cur_spd <= 0x7F and out.order_lists[0][0].steps:
+                first_step = out.order_lists[0][0].steps[last_step_offsets[0]]
+                # Check if row 0 of section k already sets speed on any channel.
+                row0_sets_speed = False
+                for ch_c in range(n_ch):
+                    if last_step_offsets[ch_c] < len(out.order_lists[0][ch_c].steps):
+                        st_c = out.order_lists[0][ch_c].steps[last_step_offsets[ch_c]]
+                        tr_c = pool.get(st_c.pattern)
+                        if tr_c is not None and tr_c.n_rows > 0:
+                            c_c = tr_c._peek_fast(0)
+                            if c_c is not None and any(
+                                out._is_global_effect(fx) for fx in _nonnull_effects(c_c.effects)
+                            ):
+                                row0_sets_speed = True
+                                break
+                if not row0_sets_speed:
+                    # Clone first_step.pattern if reused anywhere else in order_lists!
+                    pat_id = first_step.pattern
+                    ref_count = sum(
+                        1 for ol in out.order_lists[0] for st in ol.steps if st.pattern == pat_id
+                    )
+                    if ref_count > 1 or first_step.repeat > 1:
+                        clone_p = _alloc_free_tid(pool, MAX_GT_PATTERNS - 1, used_pids)
+                        if clone_p is not None and pat_id in pool:
+                            pool[clone_p] = pool[pat_id].copy()
+                            used_pids.add(clone_p)
+                            if first_step.repeat > 1:
+                                # Split repeat=R into (repeat=1 with tempo init) + (repeat=R-1 original)
+                                first_step.repeat -= 1
+                                out.order_lists[0][0].steps.insert(
+                                    last_step_offsets[0],
+                                    GoatOrderStep(pattern=clone_p, repeat=1, transpose=first_step.transpose),
+                                )
+                                first_step = out.order_lists[0][0].steps[last_step_offsets[0]]
+                            else:
+                                first_step.pattern = clone_p
+                    tr0 = pool.get(first_step.pattern)
+                    if tr0 is not None and tr0.n_rows > 0:
+                        c0 = tr0.peek_cell(0)
+                        ok, nfx = _cell_has_free_effect_slot(out, out.subsongs[0], 0, c0, Effect("F", cur_spd))
+                        if ok:
+                            upd = c0.copy()
+                            upd.effects = nfx
+                            tr0.set_cell(0, upd)
+
+        if k == len(songs) - 1:
+            for ch in range(n_ch):
+                src_ol = src.order_lists[src_idx][ch]
+                out.order_lists[0][ch].loop_step = min(
+                    last_step_offsets[ch] + src_ol.loop_step,
+                    len(out.order_lists[0][ch].steps),
+                )
+
+    out.sync_orders_from_order_lists(subsong=0)
+    return out
+
+
+def _concat_lsdj(
+    songs: Sequence[Song],
+    resolved_subs: Sequence[tuple[int, Subsong]],
+    *,
+    gap_orders: int,
+    preserve_tempo: bool,
+    deduplicate_instruments: bool = False,
+) -> Song:
+    from .formats.lsdj.instruments import LSDJ_CHAIN_COUNT, LSDJ_PHRASE_COUNT, LSDJ_SONG_ROW_COUNT
+    from .formats.lsdj.song import LSDJSong
+
+    out = songs[0].copy()
+    assert isinstance(out, LSDJSong)
+    sub0_idx = resolved_subs[0][0]
+    out._projects = [out._projects[sub0_idx]]
+    out.subsongs = [out.subsongs[sub0_idx]]
+    out._channel_steps = [out._channel_steps[sub0_idx]]
+    out.current_subsong = 0
+
+    dproj = out._projects[0]
+
+    def _active_song_rows(proj: Any) -> int:
+        max_len = 0
+        for ch in range(4):
+            r = 0
+            while r < LSDJ_SONG_ROW_COUNT and proj.song_chains[r][ch] is not None:
+                r += 1
+            if r > max_len:
+                max_len = r
+        return max_len
+
+    # Replace intermediate HFF halts in section 0 with H00 (immediate hop to next phrase, 0 silent drift!).
+    for _pid, tr in list(dproj.phrases.items()):
+        for row_i, cell in list(tr.iter_nonempty()):
+            changed = False
+            new_fx: list[Effect | None] = []
+            for fx in cell.effects:
+                if fx is not None and fx.code.upper() == "H" and fx.param == 0xFF:
+                    new_fx.append(Effect("H", 0x00))
+                    changed = True
+                else:
+                    new_fx.append(fx)
+            if changed:
+                upd = cell.copy()
+                upd.effects = tuple(new_fx)
+                tr.set_cell(row_i, upd)
+
+    cursor_row = _active_song_rows(dproj)
+    free_cids = [
+        cid
+        for cid in range(LSDJ_CHAIN_COUNT)
+        if not dproj.chains[cid].allocated and all(st.phrase is None for st in dproj.chains[cid].steps)
+    ]
+    free_pids = [pid for pid in range(LSDJ_PHRASE_COUNT) if pid not in dproj.phrases]
+
+    def _alloc_empty_chain() -> int:
+        if not free_cids or not free_pids:
+            raise ValueError("LSDJ chain/phrase bank full during concatenation.")
+        cid = free_cids.pop(0)
+        pid = free_pids.pop(0)
+        dproj.phrases[pid] = Track(16)
+        dproj.phrase_allocated[pid] = True
+        dproj.chains[cid].steps[0].phrase = pid
+        dproj.chains[cid].allocated = True
+        return cid
+
+    for k in range(1, len(songs)):
+        src = songs[k]
+        assert isinstance(src, LSDJSong)
+        s_idx = resolved_subs[k][0]
+        sproj = src._projects[s_idx]
+        ctx = _merge_assets(out, src, s_idx, deduplicate_instruments=deduplicate_instruments)
+
+        pad_cid: int | None = None
+        for ch in range(4):
+            for r in range(cursor_row):
+                if dproj.song_chains[r][ch] is None:
+                    if pad_cid is None:
+                        pad_cid = _alloc_empty_chain()
+                    dproj.song_chains[r][ch] = pad_cid
+
+        if gap_orders > 0:
+            if cursor_row + gap_orders > LSDJ_SONG_ROW_COUNT:
+                raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
+            if pad_cid is None:
+                pad_cid = _alloc_empty_chain()
+            for _ in range(gap_orders):
+                for ch in range(4):
+                    dproj.song_chains[cursor_row][ch] = pad_cid
+                cursor_row += 1
+
+        src_rows = _active_song_rows(sproj)
+        if cursor_row + src_rows > LSDJ_SONG_ROW_COUNT:
+            raise ValueError(f"LSDJ song row limit ({LSDJ_SONG_ROW_COUNT}) exceeded during concatenation.")
+
+        is_final = k == len(songs) - 1
+        c_remap: dict[int, int] = {}
+        p_remap: dict[int, int] = {}
+        section_first_row = cursor_row
+
+        for r in range(src_rows):
+            for ch in range(4):
+                old_c = sproj.song_chains[r][ch]
+                if old_c is None:
+                    continue
+                if old_c not in c_remap:
+                    if not free_cids:
+                        raise ValueError(f"LSDJ chain limit ({LSDJ_CHAIN_COUNT}) exceeded during concatenation.")
+                    nc = free_cids.pop(0)
+                    chain_copy = sproj.chains[old_c].copy()
+                    chain_copy.allocated = True
+                    for st in chain_copy.steps:
+                        if st.phrase is None:
+                            continue
+                        old_p = st.phrase
+                        if old_p not in p_remap:
+                            if not free_pids:
+                                raise ValueError(
+                                    f"LSDJ phrase limit ({LSDJ_PHRASE_COUNT}) exceeded during concatenation."
+                                )
+                            np = free_pids.pop(0)
+                            src_tr = sproj.phrases.get(old_p)
+                            cloned_p = _remap_track_copy(src_tr, ctx) if src_tr is not None else Track(16)
+                            if not is_final:
+                                for row_i, cell in list(cloned_p.iter_nonempty()):
+                                    changed = False
+                                    nfx: list[Effect | None] = []
+                                    for fx in _norm_cell_effects(cell.effects):
+                                        if fx is not None and fx.code.upper() == "H" and fx.param == 0xFF:
+                                            nfx.append(Effect("H", 0x00))
+                                            changed = True
+                                        else:
+                                            nfx.append(fx)
+                                    if changed:
+                                        upd = cell.copy()
+                                        upd.effects = tuple(nfx)
+                                        cloned_p.set_cell(row_i, upd)
+                            dproj.phrases[np] = cloned_p
+                            dproj.phrase_allocated[np] = True
+                            p_remap[old_p] = np
+                        st.phrase = p_remap[old_p]
+                    dproj.chains[nc] = chain_copy
+                    c_remap[old_c] = nc
+                dproj.song_chains[cursor_row + r][ch] = c_remap[old_c]
+
+        # Compare against previous section's ENDING tempo (not Song 0's header!) and clone shared chain/phrase first!
+        if preserve_tempo:
+            _, _, prev_end_hz, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
+            prev_end_bpm = round(prev_end_hz / 0.4)
+            if sproj.tempo != prev_end_bpm:
+                t_byte = sproj.tempo & 0xFF
+                # Skip if row 0 of section k already sets Txx on any channel.
+                row0_has_t = False
+                for ch_c in range(4):
+                    cc = dproj.song_chains[section_first_row][ch_c]
+                    if cc is None:
+                        continue
+                    pp = dproj.chains[cc].steps[0].phrase
+                    if pp is not None and pp in dproj.phrases:
+                        c0 = dproj.phrases[pp]._peek_fast(0)
+                        if c0 is not None and any(fx.code.upper() == "T" for fx in _nonnull_effects(c0.effects)):
+                            row0_has_t = True
+                            break
+                if not row0_has_t:
+                    for ch in range(4):
+                        ch_cid = dproj.song_chains[section_first_row][ch]
+                        if ch_cid is None:
+                            continue
+                        p0 = dproj.chains[ch_cid].steps[0].phrase
+                        if p0 is None or p0 not in dproj.phrases:
+                            continue
+                        tr0 = dproj.phrases[p0]
+                        cell0 = tr0.peek_cell(0)
+                        if _nonnull_effects(cell0.effects):
+                            continue
+                        # Clone chain & phrase if referenced elsewhere so Txx doesn't leak onto later repeats!
+                        c_refs = sum(
+                            1
+                            for r_i in range(LSDJ_SONG_ROW_COUNT)
+                            for c_i in range(4)
+                            if dproj.song_chains[r_i][c_i] == ch_cid
+                        )
+                        if c_refs > 1 and free_cids:
+                            nc0 = free_cids.pop(0)
+                            dproj.chains[nc0] = dproj.chains[ch_cid].copy()
+                            dproj.chains[nc0].allocated = True
+                            dproj.song_chains[section_first_row][ch] = nc0
+                            ch_cid = nc0
+                        p_refs = sum(
+                            1
+                            for ch_obj in dproj.chains
+                            if ch_obj.allocated
+                            for st_obj in ch_obj.steps
+                            if st_obj.phrase == p0
+                        )
+                        if p_refs > 1 and free_pids:
+                            np0 = free_pids.pop(0)
+                            dproj.phrases[np0] = tr0.copy()
+                            dproj.phrase_allocated[np0] = True
+                            dproj.chains[ch_cid].steps[0].phrase = np0
+                            p0 = np0
+                            tr0 = dproj.phrases[p0]
+                        upd = tr0.peek_cell(0).copy()
+                        upd.effects = (Effect("T", t_byte),)
+                        tr0.set_cell(0, upd)
+                        break
+
+        cursor_row += src_rows
+
+    out.sync_orders(subsong=0)
+    return out
+
+
+def _concat_arkos(
+    songs: Sequence[Song],
+    resolved_subs: Sequence[tuple[int, Subsong]],
+    *,
+    gap_orders: int,
+    preserve_tempo: bool,
+    deduplicate_instruments: bool,
+) -> Song:
+    from .formats.arkos.instruments import ArkosPattern, ArkosPosition, ArkosSpecialTrack, ArkosSubsong
+    from .formats.arkos.song import ArkosSong
+
+    out = songs[0].copy()
+    assert isinstance(out, ArkosSong)
+    sub0_idx = resolved_subs[0][0]
+    out.subsongs = [out.subsongs[sub0_idx]]
+    out.current_subsong = 0
+    out_sub = out.subsongs[0]
+    assert isinstance(out_sub, ArkosSubsong)
+
+    eff0 = out._effective_n_orders(out_sub)
+    while len(out_sub.orders) > eff0:
+        out.delete_order(len(out_sub.orders) - 1, subsong=0)
+
+    n_ch = out_sub.n_channels
+    next_tid = max((max(b.keys(), default=-1) for b in out_sub.tracks), default=-1) + 1
+    # IMPORTANT: Start new speed_tracks and event_tracks at >= 1 so slot 0 (empty default) is NEVER overwritten!
+    next_sp = max(out_sub.speed_tracks.keys(), default=0) + 1
+    next_ev = max(out_sub.event_tracks.keys(), default=0) + 1
+    last_section_start = 0
+
+    for k in range(1, len(songs)):
+        src = songs[k]
+        assert isinstance(src, ArkosSong)
+        s_idx = resolved_subs[k][0]
+        src_sub = src.subsongs[s_idx]
+        assert isinstance(src_sub, ArkosSubsong)
+        ctx = _merge_assets(out, src, s_idx, deduplicate_instruments=deduplicate_instruments)
+
+        if gap_orders > 0:
+            if len(out_sub.orders) + gap_orders > 256:
+                raise ValueError("Arkos order limit (256) exceeded during concatenation.")
+            gap_row = []
+            for ch in range(n_ch):
+                out_sub.tracks[ch][next_tid] = Track(out_sub.n_rows)
+                gap_row.append(next_tid)
+                next_tid += 1
+            gap_pat_idx = len(out_sub.patterns)
+            out_sub.patterns.append(
+                ArkosPattern(track_indexes=list(gap_row), speed_track_index=0, event_track_index=0)
+            )
+            for _ in range(gap_orders):
+                out_sub.orders.append_order(list(gap_row), transposes=[0] * n_ch)
+                out_sub.positions.append(
+                    ArkosPosition(pattern_index=gap_pat_idx, height=out_sub.n_rows, transpositions=[0] * n_ch)
+                )
+
+        eff_k = src._effective_n_orders(src_sub)
+        if len(out_sub.orders) + eff_k > 256:
+            raise ValueError("Arkos order limit (256) exceeded during concatenation.")
+
+        # Compare against PREVIOUS section's ending speed (so 3-song [6, 3, 6] resets back to 6!).
+        prev_end_speed, _, _, _, _ = _simulate_section_end_state(songs[k - 1], resolved_subs[k - 1][0])
+
+        last_section_start = len(out_sub.orders)
+        tr_remap: dict[tuple[int, int], int] = {}
+        sp_remap: dict[int, int] = {}
+        ev_remap: dict[int, int] = {}
+
+        for pos_i in range(eff_k):
+            src_pos = src_sub.positions[pos_i]
+            src_pat = src_sub.patterns[src_pos.pattern_index]
+            new_row: list[int] = []
+            for ch in range(n_ch):
+                old_t = src_sub.orders.get(pos_i, ch)
+                tkey = (ch, old_t)
+                if tkey not in tr_remap:
+                    src_tr = src_sub.tracks[ch].get(old_t)
+                    out_sub.tracks[ch][next_tid] = (
+                        _remap_track_copy(src_tr, ctx)
+                        if src_tr is not None
+                        else Track(max(src_pos.height, out_sub.n_rows))
+                    )
+                    tr_remap[tkey] = next_tid
+                    next_tid += 1
+                new_row.append(tr_remap[tkey])
+
+            old_sp = src_pat.speed_track_index
+            if old_sp not in sp_remap:
+                st_obj = src_sub.speed_tracks.get(old_sp)
+                cells_sp = dict(st_obj.cells) if st_obj is not None else {}
+                if cells_sp:
+                    out_sub.speed_tracks[next_sp] = ArkosSpecialTrack(index=next_sp, cells=cells_sp)
+                    sp_remap[old_sp] = next_sp
+                    next_sp += 1
+                else:
+                    sp_remap[old_sp] = 0
+            eff_sp = sp_remap[old_sp]
+
+            if preserve_tempo and pos_i == 0 and src_sub.initial_speed != prev_end_speed:
+                base_st = out_sub.speed_tracks.get(eff_sp)
+                st_cells = dict(base_st.cells) if base_st is not None else {}
+                if 0 not in st_cells:
+                    st_cells[0] = src_sub.initial_speed
+                    out_sub.speed_tracks[next_sp] = ArkosSpecialTrack(index=next_sp, cells=st_cells)
+                    eff_sp = next_sp
+                    next_sp += 1
+
+            old_ev = src_pat.event_track_index
+            if old_ev not in ev_remap:
+                et_obj = src_sub.event_tracks.get(old_ev)
+                cells_ev = (
+                    {r: ctx.inst_remap.get(v, v) for r, v in et_obj.cells.items()}
+                    if et_obj is not None
+                    else {}
+                )
+                if cells_ev:
+                    out_sub.event_tracks[next_ev] = ArkosSpecialTrack(index=next_ev, cells=cells_ev)
+                    ev_remap[old_ev] = next_ev
+                    next_ev += 1
+                else:
+                    ev_remap[old_ev] = 0
+
+            new_pat_idx = len(out_sub.patterns)
+            out_sub.patterns.append(
+                ArkosPattern(
+                    track_indexes=list(new_row),
+                    speed_track_index=eff_sp,
+                    event_track_index=ev_remap[old_ev],
+                    color_argb=src_pat.color_argb,
+                )
+            )
+            out_sub.orders.append_order(list(new_row), transposes=list(src_pos.transpositions))
+            out_sub.positions.append(
+                ArkosPosition(
+                    pattern_index=new_pat_idx,
+                    height=src_pos.height,
+                    transpositions=list(src_pos.transpositions),
+                )
+            )
+            if src_pos.height > out_sub.n_rows:
+                out_sub.n_rows = src_pos.height
+
+        if k == len(songs) - 1:
+            out_sub.end_position = len(out_sub.positions) - 1
+            out_sub.loop_start_position = min(
+                last_section_start + src_sub.loop_start_position,
+                out_sub.end_position,
+            )
+            out_sub.restart_order = out_sub.loop_start_position
+
+    out.remove_unused_tracks(subsong=0)
+    return out
+
+
+def _allocate_empty_order_row(
+    out: Song,
+    out_sub: Subsong,
+    *,
+    is_whole: bool,
+    is_shared: bool,
+) -> list[int]:
+    fmt = out.FORMAT_NAME
+    n_ch = out_sub.n_channels
+    order_jumps: dict[int, int] = getattr(out, "order_jumps", {}) or {}
+    if is_whole:
+        used_p = _collect_used_order_tids(out_sub, 0, skip_orders=set(order_jumps))
+        new_p = _alloc_free_tid(out_sub.tracks[0], out_sub.orders._max_track_idx, used_p)
+        if new_p is None:
+            raise ValueError(f"{fmt.upper()} pattern limit exceeded while inserting gap orders.")
+        for ch in range(n_ch):
+            out_sub.tracks[ch][new_p] = Track(out_sub.n_rows)
+        return [new_p] * n_ch
+    if is_shared:
+        pool = out_sub.tracks[0]
+        # ONLY reuse track 0 on AHX/HVL if track 0 is genuinely empty!
+        if fmt in ("ahx", "hvl") and 0 in pool and _track_is_empty(pool[0]):
+            return [0] * n_ch
+        used_s = _collect_used_order_tids(out_sub, None)
+        new_t = _alloc_free_tid(pool, out_sub.orders._max_track_idx, used_s)
+        if new_t is None:
+            raise ValueError(f"{fmt.upper()} track pool limit exceeded while inserting gap orders.")
+        pool[new_t] = Track(out_sub.n_rows)
+        return [new_t] * n_ch
+    row: list[int] = []
+    for ch in range(n_ch):
+        used_c = _collect_used_order_tids(out_sub, ch)
+        new_t = _alloc_free_tid(out_sub.tracks[ch], out_sub.orders._max_track_idx, used_c)
+        if new_t is None:
+            raise ValueError(f"{fmt.upper()} track limit exceeded while inserting gap orders.")
+        out_sub.tracks[ch][new_t] = Track(out_sub.n_rows)
+        row.append(new_t)
+    return row
+
+
+def _copy_whole_pattern_side_tables(
+    dst: Song,
+    src: Song,
+    old_p: int,
+    new_p: int,
+    *,
+    ornament_remap: dict[int, int] = {},
+) -> None:
+    fmt = dst.FORMAT_NAME
+    if fmt == "vt2":
+        from .formats.vt2.song import VT2Song
+
+        assert isinstance(dst, VT2Song) and isinstance(src, VT2Song)
+        if old_p in src.pattern_env_noise:
+            dst.pattern_env_noise[new_p] = dict(src.pattern_env_noise[old_p])
+        for (p, r, ch), (env, orn) in src.cell_env_orn.items():
+            if p == old_p:
+                new_orn = ornament_remap.get(orn, orn) if orn is not None else None
+                dst.cell_env_orn[(new_p, r, ch)] = (env, new_orn)
+    elif fmt == "rad":
+        from .formats.rad.song import RADSong
+
+        assert isinstance(dst, RADSong) and isinstance(src, RADSong)
+        if old_p in src.retrigger_cells:
+            dst.retrigger_cells[new_p] = set(src.retrigger_cells[old_p])
+    elif fmt == "a2m":
+        from .formats.a2m.song import A2MSong
+
+        assert isinstance(dst, A2MSong) and isinstance(src, A2MSong)
+        if old_p in src.fixed_note_cells:
+            dst.fixed_note_cells[new_p] = set(src.fixed_note_cells[old_p])
+        if old_p in src.pattern_names:
+            dst.pattern_names[new_p] = src.pattern_names[old_p]
+
+
+def _concat_order_matrix_songs(
+    songs: Sequence[Song],
+    resolved_subs: Sequence[tuple[int, Subsong]],
+    *,
+    gap_orders: int,
+    preserve_tempo: bool,
+    deduplicate_instruments: bool,
+) -> Song:
+    out = songs[0].copy()
+    fmt = out.FORMAT_NAME
+    sub0_idx = resolved_subs[0][0]
+    if len(out.subsongs) > 1 or sub0_idx != 0:
+        out.subsongs = [out.subsongs[sub0_idx]]
+        out.current_subsong = 0
+    out_sub = out.subsongs[0]
+
+    if fmt in ("ahx", "hvl") and out_sub.start_order > 0:
+        out_sub.start_order = 0
+
+    max_orders = _MAX_ORDERS_BY_FORMAT.get(fmt, 256)
+    is_whole = fmt in ("vt2", "rad", "a2m")
+    is_shared = out_sub.shared_track_pool
+    n_ch = out_sub.n_channels
+    out_jumps: dict[int, int] | None = getattr(out, "order_jumps", None)
+
+    if out_jumps:
+        while out_sub.n_orders > 0 and (out_sub.n_orders - 1) in out_jumps:
+            last_o = out_sub.n_orders - 1
+            del out_jumps[last_o]
+            out_sub.orders.remove_order(last_o)
+
+    section_ranges: list[tuple[int, int, int]] = [(0, out_sub.n_orders, 0)]
+
+    for k in range(1, len(songs)):
+        src = songs[k]
+        src_idx, src_sub = resolved_subs[k]
+        src_jumps: dict[int, int] = getattr(src, "order_jumps", {}) or {}
+        ctx = _merge_assets(out, src, src_idx, deduplicate_instruments=deduplicate_instruments)
+
+        if gap_orders > 0:
+            if out_sub.n_orders + gap_orders > max_orders:
+                raise ValueError(f"{fmt.upper()} order limit ({max_orders}) exceeded during concatenation.")
+            gap_row = _allocate_empty_order_row(out, out_sub, is_whole=is_whole, is_shared=is_shared)
+            tr_zeros = [0] * n_ch if out_sub.orders._transposes is not None else None
+            for _ in range(gap_orders):
+                out_sub.orders.append_order(list(gap_row), transposes=tr_zeros)
+
+        src_n_orders = src._effective_n_orders(src_sub)
+        if src_jumps and k < len(songs) - 1:
+            while src_n_orders > 0 and (src_n_orders - 1) in src_jumps:
+                src_n_orders -= 1
+
+        if out_sub.n_orders + src_n_orders > max_orders:
+            raise ValueError(f"{fmt.upper()} order limit ({max_orders}) exceeded during concatenation.")
+
+        sec_start = out_sub.n_orders
+
+        if is_whole:
+            used_w = _collect_used_order_tids(out_sub, 0, skip_orders=set(out_jumps or ()))
+            pat_remap: dict[int, int] = {}
+            for o in range(src_n_orders):
+                if o in src_jumps:
+                    out_sub.orders.append_order([0] * n_ch)
+                    if out_jumps is not None:
+                        out_jumps[sec_start + o] = sec_start + src_jumps[o]
+                    continue
+                old_p = src_sub.orders.get(o, 0)
+                if old_p not in pat_remap:
+                    new_p = _alloc_free_tid(out_sub.tracks[0], out_sub.orders._max_track_idx, used_w)
+                    if new_p is None:
+                        raise ValueError(f"{fmt.upper()} pattern limit exceeded during concatenation.")
+                    for ch in range(n_ch):
+                        src_tr = src_sub.tracks[ch].get(old_p)
+                        out_sub.tracks[ch][new_p] = (
+                            _remap_track_copy(src_tr, ctx)
+                            if src_tr is not None
+                            else Track(src_sub.n_rows)
+                        )
+                    _copy_whole_pattern_side_tables(
+                        out, src, old_p, new_p, ornament_remap=ctx.ornament_remap
+                    )
+                    used_w.add(new_p)
+                    pat_remap[old_p] = new_p
+                np = pat_remap[old_p]
+                out_sub.orders.append_order([np] * n_ch)
+        elif is_shared:
+            pool = out_sub.tracks[0]
+            src_pool = src_sub.tracks[0]
+            used_s = _collect_used_order_tids(out_sub, None)
+            tid_remap: dict[int, int] = {}
+            # ONLY reuse track 0 on AHX/HVL if BOTH dst track 0 and src track 0 are genuinely empty!
+            if (
+                fmt in ("ahx", "hvl")
+                and 0 in pool
+                and _track_is_empty(pool.get(0))
+                and _track_is_empty(src_pool.get(0))
+            ):
+                tid_remap[0] = 0
+            uge_tid_remap: dict[tuple[int, int], int] = {}
+            for o in range(src_n_orders):
+                row_tids: list[int] = []
+                for ch in range(n_ch):
+                    old_t = src_sub.orders.get(o, ch)
+                    if fmt == "uge":
+                        key_t = (ch, old_t)
+                        if key_t not in uge_tid_remap:
+                            new_t = _alloc_free_tid(pool, out_sub.orders._max_track_idx, used_s)
+                            if new_t is None:
+                                raise ValueError("hUGETracker pattern pool limit exceeded during concatenation.")
+                            src_tr = src_pool.get(old_t)
+                            pool[new_t] = (
+                                _remap_track_copy(src_tr, ctx, uge_channel=ch)
+                                if src_tr is not None
+                                else Track(src_sub.n_rows)
+                            )
+                            if getattr(src, "_raw_cell_volumes", None):
+                                for (pid_v, r_v), val_v in src._raw_cell_volumes.items():  # type: ignore[attr-defined]
+                                    if pid_v == old_t:
+                                        out._raw_cell_volumes[(new_t, r_v)] = val_v  # type: ignore[attr-defined]
+                            used_s.add(new_t)
+                            uge_tid_remap[key_t] = new_t
+                        row_tids.append(uge_tid_remap[key_t])
+                    else:
+                        if old_t not in tid_remap:
+                            new_t = _alloc_free_tid(pool, out_sub.orders._max_track_idx, used_s)
+                            if new_t is None:
+                                raise ValueError(f"{fmt.upper()} track pool limit exceeded during concatenation.")
+                            src_tr = src_pool.get(old_t)
+                            pool[new_t] = (
+                                _remap_track_copy(src_tr, ctx)
+                                if src_tr is not None
+                                else Track(src_sub.n_rows)
+                            )
+                            used_s.add(new_t)
+                            tid_remap[old_t] = new_t
+                        row_tids.append(tid_remap[old_t])
+                tr_vals = (
+                    list(src_sub.orders._transposes[o])
+                    if out_sub.orders._transposes is not None and src_sub.orders._transposes is not None
+                    else ([0] * n_ch if out_sub.orders._transposes is not None else None)
+                )
+                out_sub.orders.append_order(row_tids, transposes=tr_vals)
+        else:
+            # Per-channel track banks (Furnace, FTM, DMF, BTM)
+            used_by_ch = [_collect_used_order_tids(out_sub, ch) for ch in range(n_ch)]
+            ch_remaps: list[dict[int, int]] = [{} for _ in range(n_ch)]
+            for ch in range(n_ch):
+                if src_sub.effect_columns[ch] > out_sub.effect_columns[ch]:
+                    out_sub.effect_columns[ch] = src_sub.effect_columns[ch]
+            for o in range(src_n_orders):
+                row_tids = []
+                for ch in range(n_ch):
+                    old_t = src_sub.orders.get(o, ch)
+                    if old_t not in ch_remaps[ch]:
+                        new_t = _alloc_free_tid(out_sub.tracks[ch], out_sub.orders._max_track_idx, used_by_ch[ch])
+                        if new_t is None:
+                            raise ValueError(
+                                f"{fmt.upper()} track limit exceeded on channel {ch} during concatenation."
+                            )
+                        src_tr = src_sub.tracks[ch].get(old_t)
+                        out_sub.tracks[ch][new_t] = (
+                            _remap_track_copy(src_tr, ctx)
+                            if src_tr is not None
+                            else Track(src_sub.n_rows)
+                        )
+                        used_by_ch[ch].add(new_t)
+                        ch_remaps[ch][old_t] = new_t
+                    row_tids.append(ch_remaps[ch][old_t])
+                out_sub.orders.append_order(row_tids)
+
+        sec_end = out_sub.n_orders
+        section_ranges.append((sec_start, sec_end, sec_start))
+
+        # Preserve restart_order (loop point) from final section on VT2, AHX, and HVL!
+        if fmt in ("vt2", "ahx", "hvl") and k == len(songs) - 1:
+            out_sub.restart_order = min(sec_start + src_sub.restart_order, max(0, out_sub.n_orders - 1))
+
+    for idx_s, (s_start, s_end, s_offset) in enumerate(section_ranges):
+        is_final = idx_s == len(section_ranges) - 1
+        next_start = None if is_final else section_ranges[idx_s + 1][0]
+        _neutralize_and_offset_section_jumps(
+            out,
+            out_sub,
+            section_start=s_start,
+            section_end=s_end,
+            is_final=is_final,
+            next_section_start=next_start,
+            order_offset=s_offset,
+        )
+        if not is_final and out_jumps and next_start is not None:
+            for slot in list(out_jumps):
+                if s_start <= slot < s_end:
+                    tgt = out_jumps[slot]
+                    if tgt <= slot or tgt >= s_end:
+                        out_jumps[slot] = next_start
+
+    if preserve_tempo:
+        for k in range(1, len(songs)):
+            s_start = section_ranges[k][0]
+            if s_start < out_sub.n_orders:
+                _inject_section_tempo_init(
+                    out,
+                    out_sub,
+                    s_start,
+                    songs[k - 1],
+                    resolved_subs[k - 1][0],
+                    songs[k],
+                    resolved_subs[k][0],
+                )
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+
+def _concatenate_songs(
+    songs: Sequence[_SongT],
+    *,
+    subsong: int | Sequence[int | None] | None = None,
+    gap_orders: int = 0,
+    title: str | None = None,
+    author: str | None = None,
+    preserve_tempo: bool = True,
+    deduplicate_instruments: bool = False,
+) -> _SongT:
+    """Concatenate two or more compatible songs sequentially into one playable module.
+
+    Remaps order tables, track/pattern indices, instruments, wavetables,
+    samples, grooves, and format-native side tables cleanly, neutralizes
+    intermediate loop/halt jumps so each section flows into the next, and
+    injects speed/tempo initialization commands at section boundaries when
+    ``preserve_tempo=True``.
+
+    Note: ``songs[0]`` serves as the base module (preserving its existing
+    instrument bank), while only instruments referenced by ``songs[1:]`` are
+    imported and remapped. Pass ``deduplicate_instruments=True`` to reuse
+    exact-content identical instruments across sections instead of appending
+    duplicate slots.
+    """
+    if isinstance(songs, (str, bytes, bytearray)) or not isinstance(songs, Sequence):
+        raise TypeError(f"Expected a sequence of Song instances, got {type(songs).__name__}.")
+    if not songs:
+        raise ValueError("concatenate_songs requires at least one Song.")
+    for idx, s in enumerate(songs):
+        if not isinstance(s, Song):
+            raise TypeError(f"songs[{idx}] must be a Song, got {type(s).__name__}.")
+    gap = validate_int(gap_orders, min_value=0, max_value=64, name="gap_orders")
+    tempo_flag = validate_bool(preserve_tempo, name="preserve_tempo")
+    dedup_ins_flag = validate_bool(deduplicate_instruments, name="deduplicate_instruments")
+    if title is not None and not isinstance(title, str):
+        raise TypeError(f"title must be str or None, got {type(title).__name__}.")
+    if author is not None and not isinstance(author, str):
+        raise TypeError(f"author must be str or None, got {type(author).__name__}.")
+
+    if subsong is None or isinstance(subsong, int):
+        sub_args: list[int | None] = [subsong] * len(songs)
+    elif isinstance(subsong, Sequence) and not isinstance(subsong, (str, bytes, bytearray)):
+        if len(subsong) != len(songs):
+            raise ValueError(f"subsong sequence length ({len(subsong)}) must match songs length ({len(songs)}).")
+        sub_args = list(subsong)
+    else:
+        raise TypeError(f"subsong must be int, sequence of int|None, or None, got {type(subsong).__name__}.")
+
+    resolved_subs = [s._resolve_subsong(sa) for s, sa in zip(songs, sub_args)]
+    _check_concat_compatible(songs, resolved_subs)
+
+    if len(songs) == 1:
+        out_single = songs[0].copy()
+        out_single.current_subsong = resolved_subs[0][0]
+        if title is not None:
+            out_single.title = title
+        if author is not None:
+            out_single.author = author
+        return out_single
+
+    fmt = songs[0].FORMAT_NAME
+    if fmt == "goattracker":
+        result: Any = _concat_goattracker(
+            songs,
+            resolved_subs,
+            gap_orders=gap,
+            preserve_tempo=tempo_flag,
+            deduplicate_instruments=dedup_ins_flag,
+        )
+    elif fmt == "lsdj":
+        result = _concat_lsdj(
+            songs,
+            resolved_subs,
+            gap_orders=gap,
+            preserve_tempo=tempo_flag,
+            deduplicate_instruments=dedup_ins_flag,
+        )
+    elif fmt == "arkos":
+        result = _concat_arkos(
+            songs,
+            resolved_subs,
+            gap_orders=gap,
+            preserve_tempo=tempo_flag,
+            deduplicate_instruments=dedup_ins_flag,
+        )
+    else:
+        result = _concat_order_matrix_songs(
+            songs,
+            resolved_subs,
+            gap_orders=gap,
+            preserve_tempo=tempo_flag,
+            deduplicate_instruments=dedup_ins_flag,
+        )
+
+    # Concatenate VT2 TurboSound auxiliary second_chip recursively when present!
+    if fmt == "vt2":
+        from .formats.vt2.song import VT2Song
+
+        if isinstance(result, VT2Song) and songs[0]._auxiliary_song() is not None:
+            aux_list: list[VT2Song] = []
+            for s in songs:
+                aux = s._auxiliary_song()
+                assert isinstance(aux, VT2Song)
+                aux_list.append(aux)
+            result.second_chip = _concatenate_songs(
+                aux_list,
+                gap_orders=gap,
+                preserve_tempo=tempo_flag,
+                deduplicate_instruments=dedup_ins_flag,
+            )
+
+    if title is not None:
+        result.title = title
+    if author is not None:
+        result.author = author
+    return result  # type: ignore[no-any-return]

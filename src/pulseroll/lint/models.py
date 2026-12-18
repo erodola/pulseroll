@@ -132,6 +132,21 @@ class LintReport:
         return tuple(d for d in self.diagnostics if d.severity == "info")
 
     @property
+    def error_count(self) -> int:
+        """Number of ``error`` diagnostics in this report."""
+        return sum(1 for d in self.diagnostics if d.severity == "error")
+
+    @property
+    def warning_count(self) -> int:
+        """Number of ``warning`` diagnostics in this report."""
+        return sum(1 for d in self.diagnostics if d.severity == "warning")
+
+    @property
+    def info_count(self) -> int:
+        """Number of ``info`` diagnostics in this report."""
+        return sum(1 for d in self.diagnostics if d.severity == "info")
+
+    @property
     def ok(self) -> bool:
         """``True`` when no ``error`` diagnostics were emitted."""
         return not any(d.severity == "error" for d in self.diagnostics)
@@ -149,9 +164,9 @@ class LintReport:
             "format": self.format,
             "ok": self.ok,
             "summary": {
-                "errors": len(self.errors),
-                "warnings": len(self.warnings),
-                "info": len(self.infos),
+                "errors": self.error_count,
+                "warnings": self.warning_count,
+                "info": self.info_count,
                 "total": len(self.diagnostics),
                 "truncated": self.truncated,
             },
@@ -173,8 +188,8 @@ class LintReport:
         suffix = " (truncated)" if self.truncated else ""
         status = "OK" if self.ok else "FAILED"
         lines.append(
-            f"{status} ({self.target}): {len(self.errors)} error(s), "
-            f"{len(self.warnings)} warning(s), {len(self.infos)} info{suffix}."
+            f"{status} ({self.target}): {self.error_count} error(s), "
+            f"{self.warning_count} warning(s), {self.info_count} info{suffix}."
         )
         return "\n".join(lines)
 

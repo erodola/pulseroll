@@ -159,12 +159,14 @@ def test_v170_cli_tracks_rows_option(tmp_path: Any, capsys: pytest.CaptureFixtur
 
 
 def test_optimize_furnace_full_pipeline_and_playback_equivalence() -> None:
-    fur = FurnaceSong(n_rows=8, title="OptFur", compressed=False)
+    from pulseroll import FUR_CHIP_YM2612
+
+    fur = FurnaceSong(chips=[FUR_CHIP_YM2612], n_rows=8, title="OptFur", compressed=False)
     fur.instruments.append(FurnaceInstrument(name="Unused0"))
     fur.instruments.append(
         FurnaceInstrument(
             name="UsedLead",
-            macros=[FurnaceMacro(code=2, data=[1])],
+            macros=[FurnaceMacro(code=3, data=[1]), FurnaceMacro(code=2, data=[1])],
             sample_map=SampleMapFeature(init_sample=1),
         )
     )
@@ -174,9 +176,9 @@ def test_optimize_furnace_full_pipeline_and_playback_equivalence() -> None:
     fur.samples.append(FurnaceSample(name="UsedSmp", data=array.array("h", [1000] * 8)))
 
     # Order 0 -> jump 0B02 to Order 2 (Order 1 is unreachable!). Order 2 duplicates Order 0's ch0 track!
-    fur.orders.append_order([1, 1, 1, 1, 1])  # order 1 (unreachable)
-    fur.orders.append_order([2, 2, 2, 2, 2])  # order 2 (reachable, identical ch0 to order 0!)
-    for ch in range(5):
+    fur.orders.append_order([1] * 6)  # order 1 (unreachable)
+    fur.orders.append_order([2] * 6)  # order 2 (reachable, identical ch0 to order 0!)
+    for ch in range(6):
         fur.subsongs[0].tracks[ch][1] = Track(8)
         fur.subsongs[0].tracks[ch][2] = Track(8)
     fur.set_cell(0, 0, 0, note="C-4", instrument=1, volume=12)
@@ -371,14 +373,17 @@ def test_optimize_all_remaining_11_formats_playback_equivalent() -> None:
     assert math.isclose(rad.get_duration(), dur, rel_tol=1e-9) and _note_sig(rad) == notes
     assert rad.diff(load_song_from_bytes(rad.to_bytes())) == []
 
-    # 8. A2M
+    # 8. A2M (slots 0..8 are pinned for initial voice_table; slot 9 is unused and pruned)
     a2m = A2MSong(n_channels=9, n_rows=64, title="OptA2M")
-    a2m.instruments.extend([A2MInstrument(name="Unused"), A2MInstrument(name="Used")])
+    a2m.instruments.extend(
+        [A2MInstrument(name=f"Voice{i}") for i in range(9)]
+        + [A2MInstrument(name="UnusedExtra"), A2MInstrument(name="Used")]
+    )
     for ch in range(9):
         a2m.subsongs[0].tracks[ch][1] = Track(64)
     a2m.append_order_pattern(1)
-    a2m.set_cell(0, 0, 0, note="C-5", instrument=1)
-    a2m.set_cell(1, 0, 0, note="C-5", instrument=1)
+    a2m.set_cell(0, 0, 0, note="C-5", instrument=10)
+    a2m.set_cell(1, 0, 0, note="C-5", instrument=10)
     dur, notes = a2m.get_duration(), _note_sig(a2m)
     rep = a2m.compact()
     assert rep.tracks_deduplicated >= 1 and rep.instruments_removed == 1
@@ -603,7 +608,7 @@ def test_concatenate_multi_formats_gap_orders_and_error_handling() -> None:
     f1.set_cell(0, 7, 1, effects=[Effect("FF", 0)])  # halt in section 0 -> neutralized!
 
     f2 = FurnaceSong(n_rows=8, speeds=(4,), compressed=False)
-    f2.instruments.append(FurnaceInstrument(name="I2", macros=[FurnaceMacro(code=2, data=[0])]))
+    f2.instruments.append(FurnaceInstrument(name="I2", macros=[FurnaceMacro(code=3, data=[0])]))
     f2.wavetables.append(FurnaceWavetable(width=4, max_val=15, data=[8, 7, 6, 5]))
     f2.set_cell(0, 0, 0, note="E-4", instrument=0)
 

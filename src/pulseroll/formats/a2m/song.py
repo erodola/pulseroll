@@ -331,10 +331,84 @@ class A2MSong(Song):
                 seen.append(idx0 + 1)
         return sorted(seen) if order == "sorted" else seen
 
-    def remove_unused_instruments(self) -> dict[int, int]:
-        """Remove unreferenced instruments while keeping 4-op pairs intact and remapping ``ins_4op_flags``."""
+    def _channels_using_initial_voice_table(self) -> set[int]:
+        """Return 0-based channel indices that trigger notes/effects before any explicit instrument."""
+        sub = self.subsongs[0]
+        n_ch = min(sub.n_channels, len(self.instruments))
+        if n_ch <= 0:
+            return set()
+        used_init: set[int] = set()
+        decided: set[int] = set()
+        for o in range(self._effective_n_orders(sub)):
+            if o in self.order_jumps:
+                continue
+            for r in range(sub.n_rows):
+                for ch in range(n_ch):
+                    if ch in decided:
+                        continue
+                    tid = self._channel_order_track(sub, o, ch)
+                    if tid is None:
+                        continue
+                    tr = sub.tracks[ch].get(tid)
+                    if tr is None or r >= tr.n_rows:
+                        continue
+                    cell = tr._peek_fast(r)
+                    if cell is None or cell.is_empty():
+                        continue
+                    if cell.instrument is not None:
+                        decided.add(ch)
+                    elif cell.note or any(fx is not None for fx in cell.effects):
+                        used_init.add(ch)
+                        decided.add(ch)
+                if len(decided) == n_ch:
+                    return used_init
+        return used_init
+
+    def remove_unused_instruments(self, *, preserve_voice_table: bool = False) -> dict[int, int]:
+        """Remove unreferenced instruments while keeping 4-op pairs and initial ``voice_table`` slots safe.
+
+        In AdLib Tracker II, channel ``i`` initializes with ``voice_table[i] = i + 1``
+        (0-based instrument slot ``i``). Any channel that executes notes/effects before
+        an explicit instrument change (or all ``0..n_channels - 1`` when
+        ``preserve_voice_table=True``) is kept pinned at its original 0-based slot so
+        earlier unused slots never shift unrelated FM patches into active channels.
+        """
         old_pairs = self._active_4op_pairs()
-        remap = super().remove_unused_instruments()
+        old_count = len(self.instruments)
+        used_explicit: set[int] = set()
+        for idx in range(len(self.subsongs)):
+            used_explicit.update(self.get_used_instruments(scope="order", order="sorted", subsong=idx))
+
+        n_ch_pin = min(self.n_channels, old_count)
+        pinned: set[int] = set(range(n_ch_pin)) if preserve_voice_table else self._channels_using_initial_voice_table()
+        # Keep 4-op partners of pinned slots intact too.
+        for p in list(pinned):
+            if p in old_pairs and (p + 1) < old_count:
+                pinned.add(p + 1)
+
+        if not pinned:
+            remap = super().remove_unused_instruments()
+        else:
+            max_pinned = max(pinned)
+            kept_set = set(used_explicit) | pinned
+            # Preserve exact indices 0..max_pinned (blanking unreferenced slots < max_pinned)
+            # so no channel's initial voice_table[i] slot shifts!
+            new_instruments: list[A2MInstrument] = []
+            remap = {}
+            for i in range(max_pinned + 1):
+                if i in kept_set and i < old_count:
+                    new_instruments.append(self.instruments[i])
+                    remap[i] = i
+                else:
+                    new_instruments.append(A2MInstrument())
+            for i in range(max_pinned + 1, old_count):
+                if i in kept_set:
+                    new_idx = len(new_instruments)
+                    new_instruments.append(self.instruments[i])
+                    remap[i] = new_idx
+            self.instruments = new_instruments
+            self._remap_track_instruments(lambda ins: remap.get(ins) if ins < old_count else ins)
+
         if old_pairs:
             new_indices: list[int] = []
             seen_new: set[int] = set()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy as _copy
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -45,14 +46,77 @@ _PATTERN_BREAK_CODES_BY_FORMAT: dict[str, frozenset[str]] = {
     "uge": frozenset({"D"}),
 }
 
+# Continuous volume-slide / tremolo effect codes that remain active across subsequent rows until stopped (param==0).
+_CONTINUOUS_VOL_FX_BY_FORMAT: dict[str, frozenset[str]] = {
+    "fur": frozenset({"07", "0A", "FA", "F8", "F9"}),
+    "dmf": frozenset({"07", "0A"}),
+    "btm": frozenset({"07", "0A"}),
+    "ftm": frozenset({"7", "A"}),
+}
+
+# Row-delay effect codes (delayed cells must not be assumed to execute unconditionally immediately).
+_DELAY_FX_BY_FORMAT: dict[str, frozenset[str]] = {
+    "fur": frozenset({"ED"}),
+    "dmf": frozenset({"ED"}),
+    "btm": frozenset({"ED"}),
+    "ftm": frozenset({"G"}),
+}
+
 # Volume-modifying effect codes that invalidate tracked constant channel volume for redundant-volume stripping.
 _VOLUME_MOD_CODES_BY_FORMAT: dict[str, frozenset[str]] = {
-    "fur": frozenset({"07", "0A", "FA", "F3", "F4", "F8", "F9"}),
-    "dmf": frozenset({"07", "0A"}),
+    "fur": frozenset({"07", "0A", "14", "FA", "F3", "F4", "F8", "F9"}),
+    "dmf": frozenset({"07", "0A", "14"}),
     "btm": frozenset({"0A", "07"}),
     "ftm": frozenset({"A", "7", "Q", "R"}),
     "vt2": frozenset({"3", "4", "5", "6", "9", "A", "C", "D", "E", "F"}),
 }
+
+# Furnace chips whose channels default to wavetable 0 when no explicit wave macro is set.
+_FUR_WAVETABLE_CHIP_IDS: frozenset[int] = frozenset({
+    0x04,  # Game Boy
+    0x05,  # PC Engine
+    0x8A,  # FDS
+    0x8C,  # Namco 163
+    0x8D,  # Konami SCC
+    0x8E,  # Namco WSG
+    0x90,  # WonderSwan
+    0x91,  # Virtual Boy
+    0x93,  # Bubble System WSG
+    0x95,  # Seta X1-010
+    0x97,  # Sharp SM8521
+    0xA8,  # VERA
+    0xAC,  # Sound Unit
+    0xB5,  # Namco C15
+    0xB6,  # Namco C30
+    0xC7,  # Konami SCC+
+    0xDA,  # PV-1000
+    0xDC,  # DAVE
+    0xE1,  # Bubble System WSG
+})
+
+# Furnace instrument types that can implicitly reference wavetable 0.
+_FUR_WAVETABLE_INST_TYPES: frozenset[int] = frozenset({
+    2,   # GB
+    5,   # PCE
+    6,   # NAMCO
+    12,  # FDS
+    16,  # VBOY
+    17,  # N163
+    18,  # SCC
+    24,  # SWAN
+    27,  # X1-010
+    31,  # BUBSYS_WSG
+    34,  # SM8521
+    38,  # VERA
+    42,  # SOUND_UNIT
+})
+
+# Furnace chips where re-writing the same cell volume value can have hardware envelope/wave-level side effects.
+_FUR_VOL_SIDE_EFFECT_CHIP_IDS: frozenset[int] = frozenset({
+    0x04,  # Game Boy (CH3 Wave output-level reload / hardware envelope)
+    0x06,  # NES 2A03 (14xx hardware envelope / reload)
+    0xF1,  # 5E01
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +129,7 @@ class CompactReport:
     orders_removed: int = 0
     tracks_deduplicated: int = 0
     tracks_removed: int = 0
+    instruments_deduplicated: int = 0
     instruments_removed: int = 0
     wavetables_removed: int = 0
     samples_removed: int = 0
@@ -92,6 +157,7 @@ class CompactReport:
             "orders_removed": self.orders_removed,
             "tracks_deduplicated": self.tracks_deduplicated,
             "tracks_removed": self.tracks_removed,
+            "instruments_deduplicated": self.instruments_deduplicated,
             "instruments_removed": self.instruments_removed,
             "wavetables_removed": self.wavetables_removed,
             "samples_removed": self.samples_removed,
@@ -109,7 +175,8 @@ class CompactReport:
             f"  orders removed: {self.orders_removed} | "
             f"tracks deduplicated: {self.tracks_deduplicated} | "
             f"tracks removed: {self.tracks_removed}",
-            f"  instruments removed: {self.instruments_removed} | "
+            f"  instruments deduplicated: {self.instruments_deduplicated} | "
+            f"instruments removed: {self.instruments_removed} | "
             f"wavetables removed: {self.wavetables_removed} | "
             f"samples removed: {self.samples_removed} | "
             f"redundant cells cleaned: {self.redundant_cells_cleaned}",
@@ -179,11 +246,38 @@ def _count_active_instruments(song: Song) -> int:
                 if inst.allocated
             )
     if fmt == "uge":
+        from .formats.uge.instruments import UGE_INSTRUMENTS_PER_BANK, UGE_WAVE_COUNT, UGEInstrument
         from .formats.uge.song import UGESong
 
         if isinstance(song, UGESong):
-            used = set(song.get_used_instruments(scope="all"))
-            return len(used)
+            # Count slots that differ from UGESong.remove_unused_instruments()'s reset defaults.
+            count = 0
+            for i in range(UGE_INSTRUMENTS_PER_BANK):
+                if song._duty_instruments[i] != UGEInstrument(instrument_type="duty", duty=2, initial_volume=15):
+                    count += 1
+                if song._wave_instruments[i] != UGEInstrument(
+                    instrument_type="wave", output_level=1, waveform=i % UGE_WAVE_COUNT
+                ):
+                    count += 1
+                if song._noise_instruments[i] != UGEInstrument(
+                    instrument_type="noise", initial_volume=15, counter_step=15
+                ):
+                    count += 1
+            return count
+    if fmt == "goattracker":
+        from .formats.goattracker.instruments import GoatInstrument
+        from .formats.goattracker.song import GoatTrackerSong
+
+        if isinstance(song, GoatTrackerSong):
+            blank = GoatInstrument()
+            return sum(1 for inst in song.instruments if inst != blank)
+    if fmt == "a2m":
+        from .formats.a2m.instruments import A2MInstrument
+        from .formats.a2m.song import A2MSong
+
+        if isinstance(song, A2MSong):
+            blank_a2m = A2MInstrument()
+            return sum(1 for inst in song.instruments if inst != blank_a2m)
     return len(song.instruments)
 
 
@@ -235,6 +329,16 @@ def _prune_unreachable_orders(song: Song, *, max_steps: int) -> int:
                 for pos_idx in range(n_total - 1, eff - 1, -1):
                     song.delete_order(pos_idx, subsong=s_idx)
                     removed += 1
+                # Resync sub.n_rows and Track.n_rows to the max remaining position height
+                # so in-memory heights match reloaded .aks XML cleanly.
+                max_h = max((p.height for p in sub.positions[:eff]), default=sub.n_rows)
+                if max_h < sub.n_rows:
+                    sub.n_rows = max_h
+                    for ch in range(sub.n_channels):
+                        for tid, tr in list(sub.tracks[ch].items()):
+                            if tr.n_rows > max_h:
+                                trimmed = {r: c for r, c in tr.iter_nonempty() if r < max_h}
+                                sub.tracks[ch][tid] = Track._from_cells(max_h, trimmed, name=tr.name)
         return removed
 
     groups = _group_subsongs_by_orders(song, list(range(len(song.subsongs))))
@@ -456,16 +560,48 @@ def _collect_break_landing_rows(song: Song, sub: Subsong) -> set[int]:
     return landings
 
 
+def _channels_with_vol_side_effects(song: Song, sub: Subsong) -> set[int]:
+    """Return channels where writing the same volume value on a note-less row has hardware side effects."""
+    fmt = song.FORMAT_NAME
+    if fmt == "fur":
+        from .formats.furnace.song import FurnaceSong
+
+        if isinstance(song, FurnaceSong):
+            unsafe: set[int] = set()
+            cursor = 0
+            for chip in song.chips:
+                if chip.chip_id in _FUR_VOL_SIDE_EFFECT_CHIP_IDS:
+                    for c in range(cursor, min(cursor + chip.channels, sub.n_channels)):
+                        unsafe.add(c)
+                cursor += chip.channels
+            return unsafe
+    if fmt == "dmf":
+        from .formats.dmf.song import DMFSong
+        from .formats.dmf.systems import DMF_SYSTEM_GB, DMF_SYSTEM_NES, DMF_SYSTEM_NES_FDS, DMF_SYSTEM_NES_VRC7
+
+        if isinstance(song, DMFSong) and song.system_id in (
+            DMF_SYSTEM_GB,
+            DMF_SYSTEM_NES,
+            DMF_SYSTEM_NES_FDS,
+            DMF_SYSTEM_NES_VRC7,
+        ):
+            return set(range(sub.n_channels))
+    return set()
+
+
 def _strip_redundant_cells(song: Song) -> int:
     fmt = song.FORMAT_NAME
     cleaned = 0
     seen_tracks: set[int] = set()
     vol_mod_codes = _VOLUME_MOD_CODES_BY_FORMAT.get(fmt, frozenset())
+    cont_vol_codes = _CONTINUOUS_VOL_FX_BY_FORMAT.get(fmt, frozenset())
+    delay_codes = _DELAY_FX_BY_FORMAT.get(fmt, frozenset())
     has_volume = type(song).MIN_VOLUME is not None and type(song).MAX_VOLUME is not None
     vt2_cell_eo: dict[tuple[int, int, int], tuple[int, int | None]] = getattr(song, "cell_env_orn", {}) or {}
 
     for sub in song.subsongs:
         break_rows = _collect_break_landing_rows(song, sub)
+        unsafe_vol_chs = _channels_with_vol_side_effects(song, sub)
         for ch_u, tid, tr in sub.iter_unique_tracks():
             if id(tr) in seen_tracks:
                 continue
@@ -482,27 +618,57 @@ def _strip_redundant_cells(song: Song) -> int:
                     tr.set_cell(r, updated)
                     cleaned += 1
 
-            # 2. Safe redundant-volume stripping on rows with no intervening break/note/vol-mod.
+            # 2. Safe redundant-volume stripping on note-less rows with no intervening break/note/slide/delay/hw-env.
             if not has_volume:
                 continue
+            if ch_u is not None and ch_u in unsafe_vol_chs:
+                continue
             active_vol: int | None = None
+            active_cont_vol: set[str] = set()
             for r in range(tr.n_rows):
                 if r in break_rows:
                     active_vol = None
+                    active_cont_vol.clear()
                 cell_opt = tr._peek_fast(r)
                 if cell_opt is None:
                     continue
                 norm_fx = _nonnull_effects(cell_opt.effects)
+                has_delay = any(
+                    fx.code.upper() in delay_codes and (fx.param is None or fx.param > 0)
+                    for fx in norm_fx
+                )
+                # Track continuous volume slides/tremolo across rows until explicitly stopped (param == 0).
+                for fx in norm_fx:
+                    code_u = fx.code.upper()
+                    if code_u in cont_vol_codes:
+                        if fx.param == 0:
+                            active_cont_vol.discard(code_u)
+                        else:
+                            active_cont_vol.add(code_u)
                 has_vol_mod = any(fx.code.upper() in vol_mod_codes for fx in norm_fx)
+
                 if cell_opt.note or cell_opt.instrument is not None or norm_fx:
-                    if cell_opt.volume is not None and not has_vol_mod and cell_opt.note not in ("off", "cut"):
+                    if cell_opt.note and cell_opt.note not in ("off", "cut", "release", "macro_release"):
+                        # Note-on resets continuous slides only when no slide is on this row; be conservative!
+                        if not any(fx.code.upper() in cont_vol_codes and fx.param != 0 for fx in norm_fx):
+                            active_cont_vol.clear()
+                    if (
+                        cell_opt.volume is not None
+                        and not has_vol_mod
+                        and not has_delay
+                        and not active_cont_vol
+                        and cell_opt.note not in ("off", "cut", "release", "macro_release")
+                    ):
                         active_vol = cell_opt.volume
                     else:
                         active_vol = None
                     continue
-                # Pure volume-only cell
+                # Pure volume-only cell (no note, no instrument, no effects)
                 if cell_opt.volume is not None:
                     if fmt == "vt2" and ch_u is not None and (tid, r, ch_u) in vt2_cell_eo:
+                        active_vol = None
+                        continue
+                    if active_cont_vol:
                         active_vol = None
                         continue
                     if active_vol is not None and cell_opt.volume == active_vol:
@@ -854,6 +1020,204 @@ def _prune_unused_tracks(song: Song) -> int:
     return max(0, before - after)
 
 
+def _deduplicate_instruments(song: Song) -> int:
+    """Merge exact-content duplicate instrument definitions and remap pattern references."""
+    fmt = song.FORMAT_NAME
+
+    if fmt == "uge":
+        from .formats.uge.instruments import UGE_INSTRUMENTS_PER_BANK
+        from .formats.uge.song import UGESong
+
+        if not isinstance(song, UGESong):
+            return 0
+        sub = song.subsongs[0]
+        deduped = 0
+        for bank, channels in (
+            (song._duty_instruments, (0, 1)),
+            (song._wave_instruments, (2,)),
+            (song._noise_instruments, (3,)),
+        ):
+            used: set[int] = set()
+            for ch in channels:
+                for tr in sub.tracks[ch].values():
+                    for _, cell in tr.iter_nonempty():
+                        if cell.instrument is not None and 0 <= cell.instrument < UGE_INSTRUMENTS_PER_BANK:
+                            used.add(cell.instrument)
+            canon_by_idx: list[int] = []
+            remap: dict[int, int] = {}
+            for idx in sorted(used):
+                inst = bank[idx]
+                match = next((c for c in canon_by_idx if bank[c] == inst), None)
+                if match is not None:
+                    remap[idx] = match
+                else:
+                    canon_by_idx.append(idx)
+            if remap:
+                deduped += len(remap)
+                for ch in channels:
+                    for tr in sub.tracks[ch].values():
+                        for r, cell in list(tr.iter_nonempty()):
+                            if cell.instrument is not None and cell.instrument in remap:
+                                upd = cell.copy()
+                                upd.instrument = remap[cell.instrument]
+                                tr.set_cell(r, upd)
+        return deduped
+
+    if fmt == "lsdj":
+        from .formats.lsdj.song import LSDJSong
+
+        if not isinstance(song, LSDJSong):
+            return 0
+        deduped = 0
+        for proj in song._projects:
+            used_p: set[int] = set()
+            for tr in proj.phrases.values():
+                for _, cell in tr.iter_nonempty():
+                    if cell.instrument is not None and 0 <= cell.instrument < len(proj.instruments):
+                        used_p.add(cell.instrument)
+            canon_list: list[int] = []
+            remap_p: dict[int, int] = {}
+            for idx in sorted(used_p):
+                l_inst = proj.instruments[idx]
+                if not l_inst.allocated:
+                    continue
+                match = next((c for c in canon_list if proj.instruments[c] == l_inst), None)
+                if match is not None:
+                    remap_p[idx] = match
+                else:
+                    canon_list.append(idx)
+            if remap_p:
+                deduped += len(remap_p)
+                for tr in proj.phrases.values():
+                    for r, cell in list(tr.iter_nonempty()):
+                        if cell.instrument is not None and cell.instrument in remap_p:
+                            upd = cell.copy()
+                            upd.instrument = remap_p[cell.instrument]
+                            tr.set_cell(r, upd)
+        return deduped
+
+    if fmt == "vt2":
+        from .formats.vt2.song import VT2Song
+
+        if not isinstance(song, VT2Song):
+            return 0
+        used_v = set(song.get_used_instruments(scope="all", order="sorted"))
+        seen_v: dict[tuple[Any, ...], int] = {}
+        remap_v: dict[int, int] = {}
+        for smp in sorted(song.instruments, key=lambda s: s.index):
+            slot0 = smp.index - 1
+            if slot0 not in used_v or _vt2_sample_is_blank(smp):
+                continue
+            key_v = (smp.loop, tuple(smp.lines))
+            if key_v in seen_v:
+                remap_v[slot0] = seen_v[key_v]
+            else:
+                seen_v[key_v] = slot0
+        if remap_v:
+            song._remap_track_instruments(lambda ins: remap_v.get(ins, ins))
+        return len(remap_v)
+
+    if fmt == "ftm":
+        from .formats.famitracker.song import FTMSong
+
+        if not isinstance(song, FTMSong):
+            return 0
+        used_f = set(song.get_used_instruments(scope="all", order="sorted"))
+        canon_f: list[tuple[int, Any]] = []
+        remap_f: dict[int, int] = {}
+        for ins in sorted(song.instruments, key=lambda i: i.index):
+            if ins.index not in used_f:
+                continue
+            probe = _copy.deepcopy(ins)
+            probe.index = 0
+            match = next((ci for ci, cp in canon_f if cp == probe), None)
+            if match is not None:
+                remap_f[ins.index] = match
+            else:
+                canon_f.append((ins.index, probe))
+        if remap_f:
+            song._remap_track_instruments(lambda ins: remap_f.get(ins, ins))
+        return len(remap_f)
+
+    if fmt == "btm":
+        from .formats.bambootracker.song import BambooTrackerSong
+
+        if not isinstance(song, BambooTrackerSong):
+            return 0
+        used_b = set(song.get_used_instruments(scope="all", order="sorted"))
+        canon_b: list[tuple[int, Any]] = []
+        remap_b: dict[int, int] = {}
+        for b_ins in sorted(song.instruments, key=lambda i: i.index):
+            if b_ins.index not in used_b:
+                continue
+            try:
+                exp = song.export_instrument(b_ins.index)
+            except Exception:
+                continue
+            exp.index = 0
+            match = next((ci for ci, ce in canon_b if ce == exp), None)
+            if match is not None:
+                remap_b[b_ins.index] = match
+            else:
+                canon_b.append((b_ins.index, exp))
+        if remap_b:
+            song._remap_track_instruments(lambda ins: remap_b.get(ins, ins))
+        return len(remap_b)
+
+    if fmt == "rad":
+        from .formats.rad.song import RADSong
+
+        if not isinstance(song, RADSong):
+            return 0
+        used_r = set(song.get_used_instruments(scope="all", order="sorted"))
+        canon_r: list[tuple[int, Any]] = []
+        remap_r: dict[int, int] = {}
+        for r_ins in sorted(song.instruments, key=lambda i: i.index):
+            slot0 = r_ins.index - 1
+            if slot0 not in used_r:
+                continue
+            r_probe = _copy.deepcopy(r_ins)
+            r_probe.index = 1
+            match = next((ci for ci, cp in canon_r if cp == r_probe), None)
+            if match is not None:
+                remap_r[slot0] = match
+            else:
+                canon_r.append((slot0, r_probe))
+        if remap_r:
+            song._remap_track_instruments(lambda ins: remap_r.get(ins, ins))
+        return len(remap_r)
+
+    # Standard 0-based list formats: fur, dmf, ahx, hvl, arkos, goattracker, a2m
+    skip_slots: set[int] = set()
+    if fmt == "arkos":
+        skip_slots.add(0)  # Reserved RST slot
+    elif fmt == "goattracker":
+        skip_slots.add(62)  # Reserved tempo override slot (1-based 63)
+    elif fmt == "a2m":
+        from .formats.a2m.song import A2MSong
+
+        if isinstance(song, A2MSong):
+            if song.flag_4op != 0:
+                return 0
+            skip_slots.update(range(song.n_channels))
+
+    used_std = set(song.get_used_instruments(scope="all", order="sorted"))
+    canon_std: list[int] = []
+    remap_std: dict[int, int] = {}
+    for idx in sorted(used_std):
+        if idx in skip_slots or not (0 <= idx < len(song.instruments)):
+            continue
+        std_inst = song.instruments[idx]
+        match = next((c for c in canon_std if song.instruments[c] == std_inst), None)
+        if match is not None:
+            remap_std[idx] = match
+        else:
+            canon_std.append(idx)
+    if remap_std:
+        song._remap_track_instruments(lambda ins: remap_std.get(ins, ins))
+    return len(remap_std)
+
+
 def _prune_unused_instruments(song: Song) -> int:
     fmt = song.FORMAT_NAME
     before = _count_active_instruments(song)
@@ -870,6 +1234,21 @@ def _prune_unused_instruments(song: Song) -> int:
                 song.current_subsong = saved_cur
             after = _count_active_instruments(song)
             return max(0, before - after)
+    if fmt == "a2m":
+        from .formats.a2m.song import A2MSong
+
+        if isinstance(song, A2MSong):
+            song.remove_unused_instruments(preserve_voice_table=True)
+            after = _count_active_instruments(song)
+            return max(0, before - after)
+    if fmt == "rad":
+        from .formats.rad.song import RADSong
+
+        if isinstance(song, RADSong):
+            # Avoid silently renumbering sparse RAD slots when no instrument is actually unused.
+            used = set(song.get_used_instruments(scope="order", order="sorted"))
+            if all((ins.index - 1) in used for ins in song.instruments):
+                return 0
     song.remove_unused_instruments()
     after = _count_active_instruments(song)
     return max(0, before - after)
@@ -903,16 +1282,19 @@ def _prune_unused_assets(song: Song) -> tuple[int, int]:
         return _prune_dmf_assets(song)
     if fmt == "ftm":
         return _prune_ftm_assets(song)
+    if fmt == "btm":
+        return _prune_btm_assets(song)
     return 0, 0
 
 
 def _prune_furnace_assets(song: Song) -> tuple[int, int]:
     from .formats.furnace.song import FurnaceSong
+    from .lint.general import _collect_referenced_samples
 
     if not isinstance(song, FurnaceSong):
         return 0, 0
-    # Conservative guard: if any instrument has opaque raw_features, don't remap wavetable/sample tables.
-    if any(inst.raw_features for inst in song.instruments):
+    # Conservative guard: if any instrument has opaque raw_features or legacy_raw, don't remap wavetable/sample tables.
+    if any(inst.raw_features or inst.legacy_raw is not None for inst in song.instruments):
         return 0, 0
 
     waves_removed = 0
@@ -922,19 +1304,29 @@ def _prune_furnace_assets(song: Song) -> tuple[int, int]:
     if song.wavetables and not _has_pattern_effect_codes(song, frozenset({"10"})):
         n_w = len(song.wavetables)
         used_w: set[int] = set()
+        has_wave_chip = any(c.chip_id in _FUR_WAVETABLE_CHIP_IDS for c in song.chips)
+        if has_wave_chip and not song.instruments:
+            used_w.add(0)
         for inst in song.instruments:
+            inst_has_explicit_wave = False
             if inst.wave_synth is not None:
+                inst_has_explicit_wave = True
                 if 0 <= inst.wave_synth.wave1 < n_w:
                     used_w.add(inst.wave_synth.wave1)
                 if 0 <= inst.wave_synth.wave2 < n_w:
                     used_w.add(inst.wave_synth.wave2)
             if inst.n163 is not None and 0 <= inst.n163.wave < n_w:
+                inst_has_explicit_wave = True
                 used_w.add(inst.n163.wave)
             for m in inst.macros:
-                if m.code == 2:  # wave macro
+                if m.code == 3:  # Furnace macro code 3 == Wave (NOT 2 == Duty/Noise!)
+                    inst_has_explicit_wave = True
                     for v in m.data:
                         if 0 <= v < n_w:
                             used_w.add(v)
+            if not inst_has_explicit_wave and (has_wave_chip or inst.type in _FUR_WAVETABLE_INST_TYPES):
+                # Wavetable chips/instruments implicitly default to wavetable 0 when no wave macro is set.
+                used_w.add(0)
         if len(used_w) < n_w:
             kept_w = sorted(used_w)
             w_remap = {old: new for new, old in enumerate(kept_w)}
@@ -948,39 +1340,68 @@ def _prune_furnace_assets(song: Song) -> tuple[int, int]:
                 if inst.n163 is not None and inst.n163.wave in w_remap:
                     inst.n163.wave = w_remap[inst.n163.wave]
                 for m in inst.macros:
-                    if m.code == 2:
+                    if m.code == 3:
                         m.data = [w_remap.get(v, v) for v in m.data]
             waves_removed = n_w - len(kept_w)
 
-    # Samples (skip if pattern effect 17xx dynamically selects sample bank/mode)
+    # Samples (skip if pattern effect 17xx dynamically selects sample/DAC/ZX Beeper mode)
     if song.samples and not _has_pattern_effect_codes(song, frozenset({"17"})):
         n_s = len(song.samples)
-        used_s: set[int] = set()
-        for inst in song.instruments:
-            sm = inst.sample_map
-            if sm is not None:
-                if 0 <= sm.init_sample < n_s:
-                    used_s.add(sm.init_sample)
-                for _note, smp_idx in sm.sample_map:
-                    if 0 <= smp_idx < n_s:
-                        used_s.add(smp_idx)
-        if len(used_s) < n_s:
-            kept_s = sorted(used_s)
-            s_remap = {old: new for new, old in enumerate(kept_s)}
-            song.samples = [song.samples[i] for i in kept_s]
-            for inst in song.instruments:
-                sm = inst.sample_map
-                if sm is not None:
-                    if sm.init_sample in s_remap:
-                        sm.init_sample = s_remap[sm.init_sample]
-                    if sm.sample_map:
-                        sm.sample_map = [
-                            (note, s_remap.get(smp_idx, smp_idx))
-                            for note, smp_idx in sm.sample_map
-                        ]
-            samples_removed = n_s - len(kept_s)
+        used_s_raw, has_opaque = _collect_referenced_samples(song)
+        if not has_opaque:
+            used_s = {idx for idx in used_s_raw if 0 <= idx < n_s}
+            if len(used_s) < n_s:
+                kept_s = sorted(used_s)
+                s_remap = {old: new for new, old in enumerate(kept_s)}
+                song.samples = [song.samples[i] for i in kept_s]
+                for inst in song.instruments:
+                    sm = inst.sample_map
+                    if sm is not None:
+                        if sm.init_sample in s_remap:
+                            sm.init_sample = s_remap[sm.init_sample]
+                        if sm.sample_map:
+                            sm.sample_map = [
+                                (note, s_remap.get(smp_idx, smp_idx))
+                                for note, smp_idx in sm.sample_map
+                            ]
+                    for m in inst.macros:
+                        if m.code == 10:  # sample macro
+                            m.data = [s_remap.get(v, v) for v in m.data]
+                samples_removed = n_s - len(kept_s)
 
     return waves_removed, samples_removed
+
+
+def _prune_btm_assets(song: Song) -> tuple[int, int]:
+    from .formats.bambootracker.instruments import BTM_INST_ADPCM, BTM_INST_DRUMKIT
+    from .formats.bambootracker.song import BambooTrackerSong
+
+    if not isinstance(song, BambooTrackerSong) or not song.samples:
+        return 0, 0
+    used_s: set[int] = set()
+    for inst in song.instruments:
+        if inst.inst_type == BTM_INST_ADPCM:
+            used_s.add(inst.adpcm_sample_idx)
+        elif inst.inst_type == BTM_INST_DRUMKIT:
+            for entry in inst.drumkit:
+                used_s.add(entry.sample_idx)
+    before = len(song.samples)
+    kept = sorted((s for s in song.samples if s.index in used_s), key=lambda s: s.index)
+    if len(kept) >= before:
+        return 0, 0
+    s_remap: dict[int, int] = {}
+    for new_i, smp in enumerate(kept):
+        s_remap[smp.index] = new_i
+        smp.index = new_i
+    song.samples = kept
+    for inst in song.instruments:
+        if inst.inst_type == BTM_INST_ADPCM and inst.adpcm_sample_idx in s_remap:
+            inst.adpcm_sample_idx = s_remap[inst.adpcm_sample_idx]
+        elif inst.inst_type == BTM_INST_DRUMKIT:
+            for entry in inst.drumkit:
+                if entry.sample_idx in s_remap:
+                    entry.sample_idx = s_remap[entry.sample_idx]
+    return 0, before - len(kept)
 
 
 def _prune_dmf_assets(song: Song) -> tuple[int, int]:
@@ -1074,6 +1495,7 @@ def compact_song(
     song: Song,
     *,
     deduplicate_tracks: bool = True,
+    deduplicate_instruments: bool = False,
     prune_unreachable_orders: bool = True,
     prune_unused_tracks: bool = True,
     prune_unused_instruments: bool = True,
@@ -1085,10 +1507,26 @@ def compact_song(
 
     Returns a :class:`CompactReport` detailing serialized byte savings and every
     structural optimization performed.
+
+    Parameters
+    ----------
+    deduplicate_instruments:
+        When ``True``, merge exact-content duplicate instrument definitions and
+        remap pattern references before pruning unused instruments (respecting
+        reserved slots such as Arkos slot 0, GoatTracker slot 62, A2M initial
+        ``voice_table`` slots, and UGE per-bank boundaries).
+    strip_redundant_cells:
+        When ``True``, clear redundant same-volume cells on continuation rows
+        (rows with no note trigger, no instrument change, and no active
+        volume-modifying or row-delay effects; skipped on chips with volume
+        reload side effects such as Game Boy and NES). Repeated instrument
+        numbers on note triggers are intentionally preserved because triggering
+        a note resets/reloads the instrument envelope.
     """
     if not isinstance(song, Song):
         raise TypeError(f"Expected Song, got {type(song).__name__}.")
     dedup_flag = validate_bool(deduplicate_tracks, name="deduplicate_tracks")
+    dedup_ins_flag = validate_bool(deduplicate_instruments, name="deduplicate_instruments")
     prune_ord_flag = validate_bool(prune_unreachable_orders, name="prune_unreachable_orders")
     prune_tr_flag = validate_bool(prune_unused_tracks, name="prune_unused_tracks")
     prune_ins_flag = validate_bool(prune_unused_instruments, name="prune_unused_instruments")
@@ -1110,6 +1548,12 @@ def compact_song(
         redundant_cleaned = _strip_redundant_cells(song)
         if redundant_cleaned:
             actions.append(f"cleaned {redundant_cleaned} redundant cell(s)")
+
+    instruments_deduped = 0
+    if dedup_ins_flag:
+        instruments_deduped = _deduplicate_instruments(song)
+        if instruments_deduped:
+            actions.append(f"deduplicated {instruments_deduped} identical instrument(s)")
 
     tracks_deduped = 0
     if dedup_flag:
@@ -1144,6 +1588,7 @@ def compact_song(
         aux_report = compact_song(
             aux,
             deduplicate_tracks=dedup_flag,
+            deduplicate_instruments=dedup_ins_flag,
             prune_unreachable_orders=prune_ord_flag,
             prune_unused_tracks=prune_tr_flag,
             prune_unused_instruments=prune_ins_flag,
@@ -1154,6 +1599,7 @@ def compact_song(
         orders_removed += aux_report.orders_removed
         tracks_deduped += aux_report.tracks_deduplicated
         tracks_removed += aux_report.tracks_removed
+        instruments_deduped += aux_report.instruments_deduplicated
         instruments_removed += aux_report.instruments_removed
         waves_removed += aux_report.wavetables_removed
         samples_removed += aux_report.samples_removed
@@ -1169,6 +1615,7 @@ def compact_song(
         orders_removed=orders_removed,
         tracks_deduplicated=tracks_deduped,
         tracks_removed=tracks_removed,
+        instruments_deduplicated=instruments_deduped,
         instruments_removed=instruments_removed,
         wavetables_removed=waves_removed,
         samples_removed=samples_removed,
@@ -1182,6 +1629,7 @@ def optimize_song(
     *,
     in_place: bool = False,
     deduplicate_tracks: bool = True,
+    deduplicate_instruments: bool = False,
     prune_unreachable_orders: bool = True,
     prune_unused_tracks: bool = True,
     prune_unused_instruments: bool = True,
@@ -1192,7 +1640,9 @@ def optimize_song(
     """Optimize ``song`` and return ``(optimized_song, CompactReport)``.
 
     By default ``in_place=False`` returns a compacted copy without mutating the
-    input song; set ``in_place=True`` to compact ``song`` directly.
+    input song; set ``in_place=True`` to compact ``song`` directly. See
+    :func:`compact_song` for option semantics including
+    ``deduplicate_instruments`` and ``strip_redundant_cells``.
     """
     if not isinstance(song, Song):
         raise TypeError(f"Expected Song, got {type(song).__name__}.")
@@ -1201,6 +1651,7 @@ def optimize_song(
     report = compact_song(
         target,
         deduplicate_tracks=deduplicate_tracks,
+        deduplicate_instruments=deduplicate_instruments,
         prune_unreachable_orders=prune_unreachable_orders,
         prune_unused_tracks=prune_unused_tracks,
         prune_unused_instruments=prune_unused_instruments,

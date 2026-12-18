@@ -4,6 +4,37 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-18
+
+Live-engine audit fixes for `optimize_song()` (`#239`), `split_stems()` (`#240`), `concatenate_songs()` (`#241`, `#242`), and composer UX QoL polish (`#243`).
+
+### Added
+- **Composer UX QoL polish (`#243`)**:
+  - Lazily re-exported all `FUR_CHIP_*` constants at top-level `pulseroll` (via PEP 562 `__getattr__`, preserving zero eager submodule imports) and in `pulseroll.formats.furnace`.
+  - Added optional `deduplicate_instruments: bool = False` to `compact_song()`, `optimize_song()`, `Song.compact()`, and `concatenate_songs()`, plus `CompactReport.instruments_deduplicated`, safely merging exact-content duplicate instruments while respecting reserved slots (Arkos slot 0, GoatTracker slot 62, A2M initial `voice_table`, UGE per-bank boundaries).
+  - Added `Track.set_note(row, note, *, instrument=..., volume=..., effect=..., effects=...)` convenience helper preserving lazy sparse storage.
+  - Added channel column headers (`subsong.channel_names`, plus chip-channel labels on `FurnaceSong`) to `Song.to_ascii()` / `pulseroll tracks`.
+  - Added read-only `LintReport.error_count`, `LintReport.warning_count`, and `LintReport.info_count` properties.
+  - Clarified `strip_redundant_cells=True` semantics and `concatenate_songs()` Part A vs Part B instrument-bank handling in docstrings and `docs/usage.md`.
+
+### Fixed
+- **`optimize_song()` / `compact_song()` live-engine & asset pruning fixes (`#239`)**:
+  - Fixed Furnace wavetable pruning to inspect macro `code == 3` (Wave) instead of `code == 2` (Duty/Noise), preserved implicit wavetable `0` on wavetable chips/instruments, reused `_collect_referenced_samples` for implicit sample `0` and `code == 10` sample macro remapping, and guarded `legacy_raw` instruments.
+  - Hardened `strip_redundant_cells=True` to track continuous volume slides/tremolo across rows until explicitly stopped (`param == 0`), skip row-delayed cells (`EDxx`/`Gxx`), and skip chips with hardware volume side effects (Game Boy, NES, `5E01`, DMF GB/NES).
+  - Updated `A2MSong.remove_unused_instruments()` (with `preserve_voice_table: bool = False`) to protect initial `voice_table` slots (`0..n_channels-1`) against OPL3 register shifts on frame 0 and uninstrumented channels.
+  - Resynchronized Arkos `sub.n_rows` and `Track.n_rows` after pruning unreachable orders of greater height; fixed accurate `CompactReport.instruments_removed` reporting on UGE, GT2, and A2M; avoided silent RAD sparse-slot renumbering when 0 instruments are removed; and added BTM ADPCM sample pruning.
+- **`split_stems()` lockstep & audio fixes (`#240`)**:
+  - Excluded sparse order-referenced TIDs from `_alloc_free_track_id()` so sparse tracks are never clobbered.
+  - Preserved rightmost-winner row execution precedence per global-effect family when relocating muted global effects.
+  - Fixed AHX/HVL non-empty Track 0 preservation (`track0_saved`), GoatTracker 2 multi-length `empty_pid_by_len` caching, and LSDJ `processed_chains` deduplication / in-place unshared phrase stripping (eliminating phrase bank overflow on repeated-chain songs).
+  - Relocated Furnace/DMF Genesis YM2612 chip-global `17xx` DAC enable onto stems containing FM6, cleaned Arkos empty `event_tracks` cleanly for round-trip parity, and emitted an automatic `"Digidrum"` stem when splitting Arkos songs with digidrum events.
+- **`concatenate_songs()` core, timing, side-table & compatibility fixes (`#241`, `#242`)**:
+  - Fixed sparse instrument slot lookups, allocation, and canonical sorting on BTM, RAD, and FTM, plus blank-slot reuse on A2M and GT2 (preserving slot 62 tempo override) and Arkos `event_tracks[0]` protection (`next_ev >= 1`).
+  - Skipped row-0 tempo/speed injection for effect families already explicitly set on Section B row 0; cloned shared patterns/chains/phrases before mutating jumps or injecting tempo on whole-pattern formats, GT2, and LSDJ.
+  - Synchronized Furnace multi-speed grooves (`09xx`) and `virtual_tempo_num/den`, DMF `09xx` (`speed2`), 3-song ending-speed comparisons on Arkos/GT2/LSDJ, LSDJ intermediate `HFF -> H00`, AHX non-empty Track 0 and `restart_order`, FTM `speed_split_point`, and UGE `(ch, old_t)` pattern caching & 127-order cap.
+  - Merged format-native side tables across GoatTracker 2 (`wave`/`pulse`/`filter`/`speed` tables + jump/ptr/FX offsets), BTM (`properties`, `samples`, `grooves` + `0Oxx`), LSDJ (`tables`, `grooves`, `synths`, `wavetables` + `Axx`/`Gxx`), UGE (`wavetables`, `routines` + `6xx`), VT2 (`ornaments` + recursive TurboSound `second_chip`), Arkos (`arpeggios`, `pitch_tables` + `A`/`P`), A2M (`arpeggio_tables`, `vibrato_tables` + `fmreg_table`), and Furnace/DMF (`grooves`, `10xx`, macro `code == 3`).
+  - Added clock/playback-rate/mode compatibility `ValueError` guards across Furnace, DMF, FTM, AHX/HVL, VT2, Arkos, RAD, UGE, BTM, and A2M.
+
 ## [1.7.0] - 2026-12-18
 
 Song optimization & size compaction (`#90`), sync-safe stem splitting & seamless song concatenation (`#94`), and `v1.6.7` follow-up polish (`#237`).

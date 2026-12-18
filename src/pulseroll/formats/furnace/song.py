@@ -11,7 +11,7 @@ from ...effects import Effect
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls
 from ...timing import LoopRules, TimingEvent, TimingSetup
-from ...types import Cell, RawBlock
+from ...types import Cell, RawBlock, Subsong
 from ...views import CellView
 from .blocks import (
     CANONICAL_FUR_VERSION,
@@ -225,6 +225,22 @@ class FurnaceSong(Song):
         if resolved is not None:
             return chip_name(resolved[0])
         return self.system or None
+
+    def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
+        short_names = sub.channel_short_names if isinstance(sub, FurnaceSubsong) else []
+        out: list[str] = []
+        for ch in channels:
+            if 0 <= ch < len(sub.channel_names) and sub.channel_names[ch].strip():
+                out.append(sub.channel_names[ch].strip())
+            elif 0 <= ch < len(short_names) and short_names[ch].strip():
+                out.append(short_names[ch].strip())
+            else:
+                resolved = self._resolve_channel_chip(ch)
+                if resolved is not None:
+                    out.append(f"{chip_name(resolved[0])} {resolved[1] + 1}")
+                else:
+                    out.append(f"Ch {ch}")
+        return out or None
 
     def _normalize_midi_volume(self, subsong_idx: int, channel: int, volume: int, scale: int) -> int:
         del subsong_idx
