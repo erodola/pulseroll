@@ -1507,8 +1507,7 @@ def _prune_unused_assets(song: Song) -> tuple[int, int, int]:
     if fmt == "ftm":
         return _prune_ftm_assets(song)
     if fmt == "btm":
-        w, s = _prune_btm_assets(song)
-        return w, s, 0
+        return _prune_btm_assets(song)
     if fmt == "goattracker":
         return 0, 0, _prune_gt2_tables(song)
     return 0, 0, 0
@@ -1599,36 +1598,110 @@ def _prune_furnace_assets(song: Song) -> tuple[int, int]:
     return waves_removed, samples_removed
 
 
-def _prune_btm_assets(song: Song) -> tuple[int, int]:
-    from .formats.bambootracker.instruments import BTM_INST_ADPCM, BTM_INST_DRUMKIT
+def _prune_btm_assets(song: Song) -> tuple[int, int, int]:
+    from .formats.bambootracker.instruments import (
+        BTM_INST_ADPCM,
+        BTM_INST_DRUMKIT,
+        BTM_INST_FM,
+        BTM_INST_SSG,
+        PROP_ADPCM_ARPEGGIO,
+        PROP_ADPCM_ENVELOPE,
+        PROP_ADPCM_PAN,
+        PROP_ADPCM_PITCH,
+        PROP_FM_ARPEGGIO,
+        PROP_FM_OPSEQ_START,
+        PROP_FM_PAN,
+        PROP_FM_PITCH,
+        PROP_SSG_ARPEGGIO,
+        PROP_SSG_ENVELOPE,
+        PROP_SSG_PITCH,
+        PROP_SSG_TONE_NOISE,
+        PROP_SSG_WAVEFORM,
+    )
     from .formats.bambootracker.song import BambooTrackerSong
 
-    if not isinstance(song, BambooTrackerSong) or not song.samples:
-        return 0, 0
-    used_s: set[int] = set()
+    if not isinstance(song, BambooTrackerSong):
+        return 0, 0, 0
+
+    samples_removed = 0
+    if song.samples:
+        used_s: set[int] = set()
+        for inst in song.instruments:
+            if inst.inst_type == BTM_INST_ADPCM:
+                used_s.add(inst.adpcm_sample_idx)
+            elif inst.inst_type == BTM_INST_DRUMKIT:
+                for entry in inst.drumkit:
+                    used_s.add(entry.sample_idx)
+        before = len(song.samples)
+        kept = sorted((s for s in song.samples if s.index in used_s), key=lambda s: s.index)
+        if len(kept) < before:
+            s_remap: dict[int, int] = {}
+            for new_i, smp in enumerate(kept):
+                s_remap[smp.index] = new_i
+                smp.index = new_i
+            song.samples = kept
+            for inst in song.instruments:
+                if inst.inst_type == BTM_INST_ADPCM and inst.adpcm_sample_idx in s_remap:
+                    inst.adpcm_sample_idx = s_remap[inst.adpcm_sample_idx]
+                elif inst.inst_type == BTM_INST_DRUMKIT:
+                    for entry in inst.drumkit:
+                        if entry.sample_idx in s_remap:
+                            entry.sample_idx = s_remap[entry.sample_idx]
+            samples_removed = before - len(kept)
+
+    # Prune unreferenced BTMProperties (fm_envelopes, fm_lfos, sequences)
+    props = song.properties
+    used_envs: set[int] = set()
+    used_lfos: set[int] = set()
+    used_seqs: set[tuple[int, int]] = set()
     for inst in song.instruments:
-        if inst.inst_type == BTM_INST_ADPCM:
-            used_s.add(inst.adpcm_sample_idx)
-        elif inst.inst_type == BTM_INST_DRUMKIT:
-            for entry in inst.drumkit:
-                used_s.add(entry.sample_idx)
-    before = len(song.samples)
-    kept = sorted((s for s in song.samples if s.index in used_s), key=lambda s: s.index)
-    if len(kept) >= before:
-        return 0, 0
-    s_remap: dict[int, int] = {}
-    for new_i, smp in enumerate(kept):
-        s_remap[smp.index] = new_i
-        smp.index = new_i
-    song.samples = kept
-    for inst in song.instruments:
-        if inst.inst_type == BTM_INST_ADPCM and inst.adpcm_sample_idx in s_remap:
-            inst.adpcm_sample_idx = s_remap[inst.adpcm_sample_idx]
-        elif inst.inst_type == BTM_INST_DRUMKIT:
-            for entry in inst.drumkit:
-                if entry.sample_idx in s_remap:
-                    entry.sample_idx = s_remap[entry.sample_idx]
-    return 0, before - len(kept)
+        if inst.inst_type == BTM_INST_FM:
+            used_envs.add(inst.env_idx)
+            if inst.lfo_enabled:
+                used_lfos.add(inst.lfo_idx)
+            for op_i in range(min(38, len(inst.opseq_enabled), len(inst.opseq_idx))):
+                if inst.opseq_enabled[op_i]:
+                    used_seqs.add((PROP_FM_OPSEQ_START + op_i, inst.opseq_idx[op_i]))
+            for slot in range(min(5, len(inst.arp_enabled), len(inst.arp_idx))):
+                if inst.arp_enabled[slot]:
+                    used_seqs.add((PROP_FM_ARPEGGIO, inst.arp_idx[slot]))
+            for slot in range(min(5, len(inst.pitch_enabled), len(inst.pitch_idx))):
+                if inst.pitch_enabled[slot]:
+                    used_seqs.add((PROP_FM_PITCH, inst.pitch_idx[slot]))
+            if inst.pan_enabled:
+                used_seqs.add((PROP_FM_PAN, inst.pan_idx))
+        elif inst.inst_type == BTM_INST_SSG:
+            for enabled, pid, s_idx in (
+                (inst.ssg_wave_enabled, PROP_SSG_WAVEFORM, inst.ssg_wave_idx),
+                (inst.ssg_tn_enabled, PROP_SSG_TONE_NOISE, inst.ssg_tn_idx),
+                (inst.ssg_env_enabled, PROP_SSG_ENVELOPE, inst.ssg_env_idx),
+                (inst.ssg_arp_enabled, PROP_SSG_ARPEGGIO, inst.ssg_arp_idx),
+                (inst.ssg_pitch_enabled, PROP_SSG_PITCH, inst.ssg_pitch_idx),
+            ):
+                if enabled:
+                    used_seqs.add((pid, s_idx))
+        elif inst.inst_type == BTM_INST_ADPCM:
+            for enabled, pid, s_idx in (
+                (inst.adpcm_env_enabled, PROP_ADPCM_ENVELOPE, inst.adpcm_env_idx),
+                (inst.adpcm_arp_enabled, PROP_ADPCM_ARPEGGIO, inst.adpcm_arp_idx),
+                (inst.adpcm_pitch_enabled, PROP_ADPCM_PITCH, inst.adpcm_pitch_idx),
+                (inst.adpcm_pan_enabled, PROP_ADPCM_PAN, inst.adpcm_pan_idx),
+            ):
+                if enabled:
+                    used_seqs.add((pid, s_idx))
+
+    props_removed = 0
+    for k in [k for k in props.fm_envelopes if k not in used_envs]:
+        del props.fm_envelopes[k]
+        props_removed += 1
+    for k in [k for k in props.fm_lfos if k not in used_lfos]:
+        del props.fm_lfos[k]
+        props_removed += 1
+    for sk in [sk for sk in props.sequences if sk not in used_seqs]:
+        del props.sequences[sk]
+        props_removed += 1
+
+    return 0, samples_removed, props_removed
 
 
 def _prune_dmf_assets(song: Song) -> tuple[int, int]:
@@ -1779,12 +1852,15 @@ def _prune_gt2_tables(song: Song) -> int:
 
     total_removed = 0
 
+    def _is_tempo_sentinel(idx: int, inst: Any) -> bool:
+        return idx == 62 and inst.wave_ptr == 0 and inst.ad >= 2
+
     # 1. Wave table (pruned first so dead wave-table 0xF1..0xFE commands don't keep dead pulse/filter/speed rows!)
     wave_remap: dict[int, int] = {}
     if song.wave_table:
         w_roots = set(pat_wave_roots)
         for idx, inst in enumerate(song.instruments):
-            if idx != 62 and inst.wave_ptr > 0:
+            if not _is_tempo_sentinel(idx, inst) and inst.wave_ptr > 0:
                 w_roots.add(inst.wave_ptr)
         w_used = _walk_sequential_table(song.wave_table, w_roots, is_wave=True)
         if len(w_used) < len(song.wave_table):
@@ -1801,7 +1877,7 @@ def _prune_gt2_tables(song: Song) -> int:
             total_removed += len(song.wave_table) - len(new_wt)
             song.wave_table = new_wt
             for idx, inst in enumerate(song.instruments):
-                if idx != 62 and inst.wave_ptr in wave_remap:
+                if not _is_tempo_sentinel(idx, inst) and inst.wave_ptr in wave_remap:
                     inst.wave_ptr = wave_remap[inst.wave_ptr]
 
     # Collect embedded wave-table command roots from SURVIVING wave_table entries!
@@ -1823,7 +1899,7 @@ def _prune_gt2_tables(song: Song) -> int:
     if song.pulse_table:
         p_roots = pat_pulse_roots | wt_pulse_roots
         for idx, inst in enumerate(song.instruments):
-            if idx != 62 and inst.pulse_ptr > 0:
+            if not _is_tempo_sentinel(idx, inst) and inst.pulse_ptr > 0:
                 p_roots.add(inst.pulse_ptr)
         p_used = _walk_sequential_table(song.pulse_table, p_roots)
         if len(p_used) < len(song.pulse_table):
@@ -1838,7 +1914,7 @@ def _prune_gt2_tables(song: Song) -> int:
             total_removed += len(song.pulse_table) - len(new_pt)
             song.pulse_table = new_pt
             for idx, inst in enumerate(song.instruments):
-                if idx != 62 and inst.pulse_ptr in pulse_remap:
+                if not _is_tempo_sentinel(idx, inst) and inst.pulse_ptr in pulse_remap:
                     inst.pulse_ptr = pulse_remap[inst.pulse_ptr]
 
     # 3. Filter table
@@ -1846,7 +1922,7 @@ def _prune_gt2_tables(song: Song) -> int:
     if song.filter_table:
         f_roots = pat_filter_roots | wt_filter_roots
         for idx, inst in enumerate(song.instruments):
-            if idx != 62 and inst.filter_ptr > 0:
+            if not _is_tempo_sentinel(idx, inst) and inst.filter_ptr > 0:
                 f_roots.add(inst.filter_ptr)
         f_used = _walk_sequential_table(song.filter_table, f_roots)
         if len(f_used) < len(song.filter_table):
@@ -1861,7 +1937,7 @@ def _prune_gt2_tables(song: Song) -> int:
             total_removed += len(song.filter_table) - len(new_ft)
             song.filter_table = new_ft
             for idx, inst in enumerate(song.instruments):
-                if idx != 62 and inst.filter_ptr in filter_remap:
+                if not _is_tempo_sentinel(idx, inst) and inst.filter_ptr in filter_remap:
                     inst.filter_ptr = filter_remap[inst.filter_ptr]
 
     # 4. Speed table (direct 1-based row lookups — no sequential fallthrough or 0xFF jumps)
@@ -1869,7 +1945,7 @@ def _prune_gt2_tables(song: Song) -> int:
     if song.speed_table:
         s_roots = pat_speed_roots | wt_speed_roots
         for idx, inst in enumerate(song.instruments):
-            if idx != 62 and inst.speed_ptr > 0:
+            if not _is_tempo_sentinel(idx, inst) and inst.speed_ptr > 0:
                 s_roots.add(inst.speed_ptr)
         n_s = len(song.speed_table)
         s_used = {r for r in s_roots if 1 <= r <= n_s}
@@ -1880,7 +1956,7 @@ def _prune_gt2_tables(song: Song) -> int:
             total_removed += n_s - len(new_st)
             song.speed_table = new_st
             for idx, inst in enumerate(song.instruments):
-                if idx != 62 and inst.speed_ptr in speed_remap:
+                if not _is_tempo_sentinel(idx, inst) and inst.speed_ptr in speed_remap:
                     inst.speed_ptr = speed_remap[inst.speed_ptr]
 
     # Remap embedded wave_table commands referencing pulse/filter/speed tables

@@ -112,7 +112,7 @@ def _channel_labels(
     for ch in range(sub.n_channels):
         if is_vt2 and 0 <= ch < 3:
             default_vt2 = ("A", "B", "C")[ch]
-            custom_hdr = headers[ch].strip() if headers and ch < len(headers) else ""
+            custom_hdr = sub.channel_names[ch].strip() if ch < len(sub.channel_names) else ""
             if custom_hdr and custom_hdr != default_vt2:
                 labels.append(custom_hdr)
             else:

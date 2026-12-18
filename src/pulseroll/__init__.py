@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.7.3"
+__version__ = "1.7.4"
 
 if TYPE_CHECKING:
     from .analysis import (

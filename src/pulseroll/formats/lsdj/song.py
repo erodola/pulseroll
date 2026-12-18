@@ -653,7 +653,7 @@ class LSDJSong(Song):
         inst_idx = cell.instrument if cell.instrument is not None else running_inst
         if inst_idx is not None and 0 <= inst_idx < LSDJ_INSTRUMENT_COUNT:
             proj = self._projects[subsong_idx]
-            if proj.instruments[inst_idx].instrument_type in ("kit", "noise"):
+            if inst_idx < len(proj.instruments) and proj.instruments[inst_idx].instrument_type in ("kit", "noise"):
                 return False
         return True
 
@@ -1457,7 +1457,10 @@ class LSDJSong(Song):
         )
 
     def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
-        del subsong_idx, chip_hint
+        del chip_hint
+        sub = self.subsongs[subsong_idx]
+        if 0 <= channel < len(sub.channel_names) and sub.channel_names[channel].strip():
+            return sub.channel_names[channel].strip()
         if 0 <= channel < len(LSDJ_CHANNEL_NAMES):
             return LSDJ_CHANNEL_NAMES[channel]
         return f"Ch {channel}"
@@ -1569,7 +1572,7 @@ class LSDJSong(Song):
         # Otherwise derive initial loudness from instrument envelope/volume
         if ev.instrument is not None:
             proj = self._projects[subsong_idx]
-            if 0 <= ev.instrument < LSDJ_INSTRUMENT_COUNT:
+            if 0 <= ev.instrument < min(LSDJ_INSTRUMENT_COUNT, len(proj.instruments)):
                 inst = proj.instruments[ev.instrument]
                 if inst.instrument_type in ("wave", "kit"):
                     return nr32_vel[(inst.wave_volume >> 5) & 0x03]

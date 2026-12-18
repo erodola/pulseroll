@@ -432,7 +432,10 @@ class UGESong(Song):
         return "Game Boy DMG"
 
     def _midi_channel_name(self, subsong_idx: int, channel: int, chip_hint: str | None) -> str:
-        del subsong_idx, chip_hint
+        del chip_hint
+        sub = self.subsongs[subsong_idx]
+        if 0 <= channel < len(sub.channel_names) and sub.channel_names[channel].strip():
+            return sub.channel_names[channel].strip()
         if 0 <= channel < len(UGE_CHANNEL_NAMES):
             return UGE_CHANNEL_NAMES[channel]
         return f"Ch {channel}"

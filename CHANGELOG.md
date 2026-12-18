@@ -4,6 +4,27 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-12-18
+
+Live-engine (`liblsdj.dylib`, `gt2reloc`, `Furnace 0.6.8.3`) and 38-fixture stress-test fixes for `concatenate_songs()` (`#258`), plus targeted `optimize_song()`, `to_midi()`, `to_html()`, and CLI/lint fixes (`#259`).
+
+### Fixed
+- **`concatenate_songs()` live-engine & stress-test fixes (`#258`)**:
+  - Cleared dead LSDJ scratchpad chains below each channel's first `None` terminator before appending sections so dead chains are never resurrected into live playback.
+  - Normalized concatenated LSDJ output to single-project `.lsdsng` via `get_subsong_as_lsdsng()` (preventing `.sav` self-concat metadata wipe on reload) and skipped silent-chain padding on channels unused across every section (preventing `H00` 4× polyrhythmic blowup).
+  - Merged LSDJ default `grooves[0]` when sections differ, propagated per-channel active groove resets (`Gxx`) across section boundaries and loop wrap, and restricted `Gxx -> Txx` fallback replacement to channels whose previous section actually ended on that exact groove index.
+  - Relocated GoatTracker 2 embedded `wave_table` command pointers (`0xF1..0xF4, 0xFE` -> `+s_off`; `0xF8` -> `+w_off`; `0xF9` -> `+p_off`; `0xFA` -> `+f_off`) during both slice deduplication and append, and stopped treating `speed_table` `left == 0xFF` entries as `$FF` jumps.
+  - Preserved 0CC-FamiTracker (`Oxx`) and BambooTracker (`0Oxx`) groove mode across `concatenate_songs(..., preserve_tempo=True)` instead of cancelling grooves with flat `Fxx`/`0Fxx`, and merged/remapped FTM & BTM grooves cleanly.
+  - Tracked active Furnace speed-slot count in `out` across 3+ concatenated sections and simulated mid-song `FDxx`/`FExx` virtual tempo mutations against base `F0xx`/`C0..C3` clock rate so `FDxx`/`FExx` restores cleanly without injecting spurious `F0xx`.
+  - Moved neutralized FTM intermediate `C00` halts to `Bxx` on `row - 1` when `r > 0` (matching FamiTracker's halt-before-ticks semantics) and guarded `speed_split_point` mismatches in `_check_concat_compatible()`.
+- **`optimize_song()`, `to_midi()`, `to_html()` & CLI/lint fixes (`#259`)**:
+  - Restricted GoatTracker 2 `_prune_gt2_tables()` slot-62 skip strictly to tempo-override sentinels (`idx == 62 and inst.wave_ptr == 0 and inst.ad >= 2`), preserving live tables when slot 62 is used as a regular instrument.
+  - Guarded `LSDJSong._extract_midi_velocity()` and `_is_transposable_cell()` against short/empty `proj.instruments`.
+  - Honored non-empty custom `sub.channel_names` in `UGESong._midi_channel_name()` and `LSDJSong._midi_channel_name()` before falling back to hardware defaults.
+  - Extended `_prune_btm_assets()` to prune orphaned `BTMProperties` (`fm_envelopes`, `fm_lfos`, `sequences`) and report them in `CompactReport.sequences_removed`.
+  - Fixed `VT2Song.to_html()` Chip 1 empty-string `sub.channel_names` fallback to read `sub.channel_names[ch]` directly (`AY A/B/C` / `AY1 A/B/C` instead of `Ch 0`).
+  - Sanitized missing-path stderr output in `pulseroll probe` and diagnostic messages/suggestions in `LintDiagnostic.format_line()` via `sanitize_terminal_text()`.
+
 ## [1.7.3] - 2026-12-18
 
 4-persona v1.7.2 audit fixes across `optimize_song()` (`#252`), `concatenate_songs()` (`#253`), terminal/HTML/round-trip `diff` security & hardening (`#254`), and MIDI/linter/exports/docs polish (`#255`).
