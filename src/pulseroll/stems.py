@@ -215,6 +215,9 @@ def _is_timing_critical_effect(
         return True
     if song.FORMAT_NAME == "lsdj" and fx.code.upper() in ("T", "G", "H"):
         return True
+    if song.FORMAT_NAME == "goattracker" and fx.code.upper() in ("E", "F"):
+        # GT2 per-channel tempo (F80..FFF) shifts when muted channels hit global F0x/Exx!
+        return True
     if (
         fx.code.upper() == "17"
         and ch in ym2612_dac_map
@@ -1068,6 +1071,7 @@ def split_stems(
     stems: dict[str, _SongT] = {}
     base_n_ch = sub.n_channels
     arkos_digidrums = _arkos_has_digidrums(song, sub_idx)
+    emit_digidrum_stem = groups is None and arkos_digidrums
 
     for stem_name, group_chs in group_map.items():
         stem = song.copy()
@@ -1081,9 +1085,14 @@ def split_stems(
             keep_aux = {ch - base_n_ch for ch in group_chs if ch >= base_n_ch}
             _mute_channel_single_chip(aux, 0, keep_aux, relocate_global_effects=reloc_flag)
 
-        # On Arkos, delete event_tracks cleanly when muting digidrums so reload diff() stays empty.
-        if stem.FORMAT_NAME == "arkos" and len(keep_primary) < base_n_ch:
-            _clear_arkos_digidrums(stem, sub_idx)
+        # On Arkos, delete event_tracks cleanly when muting digidrums (including single-PSG by="chip"
+        # when a dedicated "Digidrum" stem is emitted) and resync per-track n_rows to match XML reload!
+        if stem.FORMAT_NAME == "arkos":
+            from .optimize import _normalize_arkos_track_heights
+
+            if len(keep_primary) < base_n_ch or emit_digidrum_stem:
+                _clear_arkos_digidrums(stem, sub_idx)
+            _normalize_arkos_track_heights(stem.subsongs[sub_idx])
 
         if prune_flag:
             stem.remove_unused_tracks(subsong=sub_idx)
@@ -1096,10 +1105,13 @@ def split_stems(
 
     # When splitting an Arkos song with digidrums automatically (groups is None), emit a dedicated
     # "Digidrum" stem preserving all event_tracks triggers in exact lockstep!
-    if groups is None and arkos_digidrums:
+    if emit_digidrum_stem:
+        from .optimize import _normalize_arkos_track_heights
+
         dd_stem = song.copy()
         dd_stem.current_subsong = sub_idx
         _mute_channel_single_chip(dd_stem, sub_idx, set(), relocate_global_effects=False)
+        _normalize_arkos_track_heights(dd_stem.subsongs[sub_idx])
         if prune_flag:
             dd_stem.remove_unused_tracks(subsong=sub_idx)
             dd_stem.remove_unused_instruments()

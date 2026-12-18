@@ -4,6 +4,25 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-18
+
+Remaining edge-case fixes in `concatenate_songs()` (`#245`), `optimize_song()` / `split_stems()` / `deduplicate_instruments` (`#246`), and `to_ascii()` / UX polish (`#247`).
+
+### Fixed
+- **`concatenate_songs()` edge-case fixes (`#245`)**:
+  - Treated uniform multi-entry Furnace speeds (e.g. `[6, 6]`, `[8, 8]`) as single speed `0Fxx` rather than appending a groove, avoided mutating `out.grooves` before checking `_row_already_has_family`, and upgraded legacy `09xx` speed1 commands to groove entries whenever groove mode is enabled.
+  - Separated FTM `Fxx` speed (`< speed_split_point`) vs tempo (`>= speed_split_point`) and BTM `0Fxx` speed (`< 0x20`) vs BPM (`>= 0x20`) families in `_row_already_has_family()` so row-0 speed commands no longer suppress Section B tempo injection.
+  - Iterated `list(src.cell_env_orn.items())` in VT2 `_copy_whole_pattern_side_tables()` (fixing `RuntimeError: dictionary changed size during iteration` when cloning repeated patterns) and checked `orn.values` instead of non-existent `orn.offsets` in `_vt2_ornament_is_blank()`.
+  - Reused A2M blank instrument slots by checking zero OPL/macro data (handling AT2 pre-named blank slots such as `' st-021: '`), sorted FTM `sequences` in canonical chip block order (`2a03` → `vrc6` → `n163` → `s5b`), and synced `LSDJSong.project_name` when `title=...` is passed.
+- **`optimize_song()`, `split_stems()` & sub-asset instrument deduplication (`#246`)**:
+  - Preserved GoatTracker 2 per-channel tempo effects (`E`/`F`, including `F80..FFF`) in `split_stems()` so muted channels never desync global tempo changes.
+  - Normalized Arkos per-track `Track.n_rows` to `max(max_ref_pos_height, max_nonempty_row + 1)` across surviving positions in both `optimize_song()` and `split_stems()`, and cleared digidrums on single-PSG Arkos `by="chip"` stems whenever a dedicated `"Digidrum"` stem is emitted.
+  - Deduplicated sub-assets (wavetables, samples, grooves, FTM sequences/DPCM samples, GT2 4-table slices, LSDJ tables/grooves/wave synth banks) before instrument comparison under `concatenate_songs(..., deduplicate_instruments=True)` so `[s, copy(s)]` deduplicates `N -> N` cleanly across all 13 formats.
+- **UX & `to_ascii()` header polish (`#247`)**:
+  - Honored custom `sub.channel_names` in `UGESong`, `LSDJSong`, and `ArkosSong` `_ascii_channel_headers()` (falling back to hardware defaults only when empty).
+  - Sanitized control characters (`\n`, `\r`, `\t`, C0/DEL) in `Song.to_ascii()` channel headers so untrusted channel names never split header lines.
+  - Clarified `Track.set_note()` overwrite semantics vs `Song.set_note()` (`UNSET`) in docstrings and noted top-level `from pulseroll import FUR_CHIP_*` re-exports in `docs/usage.md`.
+
 ## [1.7.1] - 2026-12-18
 
 Live-engine audit fixes for `optimize_song()` (`#239`), `split_stems()` (`#240`), `concatenate_songs()` (`#241`, `#242`), and composer UX QoL polish (`#243`).

@@ -624,13 +624,17 @@ class ArkosSong(Song):
     def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
         if not isinstance(sub, ArkosSubsong):
             return None
+        names = sub.channel_names
         letters = ("A", "B", "C")
         multi = len(sub.psgs) > 1
         out: list[str] = []
         for ch in channels:
-            psg_num = (ch // 3) + 1
-            letter = letters[ch % 3]
-            out.append(f"P{psg_num}{letter}" if multi else letter)
+            if 0 <= ch < len(names) and names[ch].strip():
+                out.append(names[ch].strip())
+            else:
+                psg_num = (ch // 3) + 1
+                letter = letters[ch % 3]
+                out.append(f"P{psg_num}{letter}" if multi else letter)
         return out
 
     def _extract_cell_note_controls(self, cell: CellView | Cell) -> _CellNoteControls:

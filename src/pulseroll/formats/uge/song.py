@@ -433,8 +433,13 @@ class UGESong(Song):
         return f"{note_s} {inst_s} ..."
 
     def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
-        del sub
-        return [UGE_CHANNEL_NAMES[ch] if 0 <= ch < len(UGE_CHANNEL_NAMES) else f"Ch {ch}" for ch in channels]
+        names = sub.channel_names
+        return [
+            names[ch].strip()
+            if 0 <= ch < len(names) and names[ch].strip()
+            else (UGE_CHANNEL_NAMES[ch] if 0 <= ch < len(UGE_CHANNEL_NAMES) else f"Ch {ch}")
+            for ch in channels
+        ]
 
     def _timing_setup(self, subsong_idx: int) -> TimingSetup:
         sub = self.subsongs[subsong_idx]

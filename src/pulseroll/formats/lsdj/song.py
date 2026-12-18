@@ -1297,8 +1297,13 @@ class LSDJSong(Song):
         return f"{note_s} {inst_s} ..."
 
     def _ascii_channel_headers(self, sub: Subsong, channels: Sequence[int]) -> list[str] | None:
-        del sub
-        return [LSDJ_CHANNEL_NAMES[ch] if 0 <= ch < len(LSDJ_CHANNEL_NAMES) else f"CH{ch}" for ch in channels]
+        names = sub.channel_names
+        return [
+            names[ch].strip()
+            if 0 <= ch < len(names) and names[ch].strip()
+            else (LSDJ_CHANNEL_NAMES[ch] if 0 <= ch < len(LSDJ_CHANNEL_NAMES) else f"CH{ch}")
+            for ch in channels
+        ]
 
     def _extra_subsong_dict(self, subsong_idx: int, serializer: Any) -> dict[str, Any]:
         if len(self._projects) <= 1 and self._container_format != "sav":
