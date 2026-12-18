@@ -64,6 +64,15 @@ Timing Engine & Analysis
 .. automodule:: pulseroll.lint
    :members:
 
+Optimization, Stems & Concatenation
+-----------------------------------
+
+.. automodule:: pulseroll.optimize
+   :members:
+
+.. automodule:: pulseroll.stems
+   :members:
+
 Export & Inspection CLI
 -----------------------
 

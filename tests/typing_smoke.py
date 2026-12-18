@@ -48,6 +48,7 @@ from pulseroll import (
     BambooTrackerSong,
     Cell,
     CellView,
+    CompactReport,
     DICT_SCHEMA_VERSION,
     DMFC64Params,
     DMFFMOperator,
@@ -141,6 +142,8 @@ from pulseroll import (
     VT2Sample,
     arkos_effect,
     check_driver,
+    compact_song,
+    concatenate_songs,
     decode_arkos_effect,
     VT2SampleLine,
     VT2Song,
@@ -155,6 +158,7 @@ from pulseroll import (
     list_lint_targets,
     load_instrument,
     load_instrument_from_bytes,
+    optimize_song,
     probe_instrument,
     register_lint_target,
     save_song_midi,
@@ -162,6 +166,7 @@ from pulseroll import (
     song_to_html,
     song_to_json,
     song_to_midi,
+    split_stems,
     probe_instrument_bytes,
 )
 
@@ -472,6 +477,23 @@ def main() -> None:
     html_buf = io.StringIO()
     export_html_report(uge, html_buf)
     assert html_buf.getvalue().startswith("<!DOCTYPE html>")
+
+    # v1.7.0 optimization, stem splitting & concatenation smoke
+    ftm_s = FTMSong(n_rows=8)
+    ftm_s.instruments.append(FTMInstrument(index=0, name="Lead"))
+    ftm_s.set_note(0, 0, 0, "C-4", instrument=0)
+    opt_ftm, opt_rep = optimize_song(ftm_s)
+    assert isinstance(opt_rep, CompactReport)
+    assert isinstance(opt_ftm, FTMSong)
+    rep_in_place: CompactReport = opt_ftm.compact()
+    assert rep_in_place.bytes_after >= 0
+    _ = compact_song(opt_ftm)
+    stems_map: dict[str, FTMSong] = split_stems(ftm_s, groups={"lead": [0], "bass": [2]})
+    assert set(stems_map) == {"lead", "bass"}
+    stems_meth: dict[str, FTMSong] = ftm_s.split_stems(by="chip")
+    assert len(stems_meth) >= 1
+    joined: FTMSong = concatenate_songs([ftm_s, ftm_s])
+    assert joined.n_orders >= ftm_s.n_orders * 2
 
 
 if __name__ == "__main__":

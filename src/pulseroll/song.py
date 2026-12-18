@@ -6,7 +6,7 @@ import copy
 import io
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace as _dc_replace
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, TextIO, TypeVar
@@ -46,6 +46,7 @@ from .views import CellView, EffectView, PlaybackRowView, RowView, SongDifferenc
 
 if TYPE_CHECKING:
     from .lint import LintReport
+    from .optimize import CompactReport
 
 __all__ = ["Song", "UNSET"]
 
@@ -1032,6 +1033,60 @@ class Song(ABC):
         self._remap_track_instruments(lambda ins: remap.get(ins) if ins < old_count else ins)
         return remap
 
+    def compact(
+        self,
+        *,
+        deduplicate_tracks: bool = True,
+        prune_unreachable_orders: bool = True,
+        prune_unused_tracks: bool = True,
+        prune_unused_instruments: bool = True,
+        prune_unused_assets: bool = True,
+        strip_redundant_cells: bool = False,
+        max_steps: int = 250_000,
+    ) -> CompactReport:
+        """Compact and optimize this song in place while preserving playback equivalence.
+
+        Delegates to :func:`pulseroll.optimize.compact_song` and returns a
+        :class:`~pulseroll.optimize.CompactReport` summarizing byte savings and
+        every structural optimization performed.
+        """
+        from .optimize import compact_song
+
+        return compact_song(
+            self,
+            deduplicate_tracks=deduplicate_tracks,
+            prune_unreachable_orders=prune_unreachable_orders,
+            prune_unused_tracks=prune_unused_tracks,
+            prune_unused_instruments=prune_unused_instruments,
+            prune_unused_assets=prune_unused_assets,
+            strip_redundant_cells=strip_redundant_cells,
+            max_steps=max_steps,
+        )
+
+    def split_stems(
+        self: TSong,
+        *,
+        groups: Mapping[str, Sequence[int]] | Sequence[Sequence[int]] | None = None,
+        by: Literal["channel", "chip"] = "channel",
+        subsong: int | None = None,
+        relocate_global_effects: bool = True,
+        prune_unused: bool = False,
+    ) -> dict[str, TSong]:
+        """Split this song into sync-safe independent playable stem songs.
+
+        Delegates to :func:`pulseroll.stems.split_stems` without mutating ``self``.
+        """
+        from .stems import split_stems as _split_stems
+
+        return _split_stems(
+            self,
+            groups=groups,
+            by=by,
+            subsong=subsong,
+            relocate_global_effects=relocate_global_effects,
+            prune_unused=prune_unused,
+        )
+
     # ------------------------------------------------------------------
     # Inspection, iteration, views, ASCII dump
     # ------------------------------------------------------------------
@@ -1942,13 +1997,13 @@ class Song(ABC):
         if rows is None:
             return None
         if isinstance(rows, slice):
-            if rows.step == 0:
-                raise ValueError("rows slice step cannot be zero.")
             for part_name, part in (("start", rows.start), ("stop", rows.stop), ("step", rows.step)):
                 if part is not None and (isinstance(part, bool) or not isinstance(part, int)):
                     raise TypeError(
                         f"rows slice {part_name} must be int or None, got {type(part).__name__}."
                     )
+            if rows.step == 0:
+                raise ValueError("rows slice step cannot be zero.")
             return rows
         if isinstance(rows, (bool, int, str, bytes, bytearray)) or not isinstance(rows, Sequence):
             raise TypeError(f"rows must be a slice or sequence of ints, got {type(rows).__name__}.")
@@ -1982,6 +2037,8 @@ class Song(ABC):
             stop_s = "" if rows_spec.stop is None else str(rows_spec.stop)
             step_s = "" if rows_spec.step is None else f":{rows_spec.step}"
             return f"{start_s}:{stop_s}{step_s}"
+        if not rows_spec:
+            return "empty"
         if len(rows_spec) <= 8:
             return ",".join(str(r) for r in rows_spec)
         return f"{len(rows_spec)} selected"
@@ -2173,9 +2230,22 @@ class Song(ABC):
                     f"Channels: {ch_desc} | Orders: {sub.n_orders}{rows_part} | "
                     f"Tick Hz: {sub.tick_hz:g} | Speeds: {sub.speeds}"
                 )
+        pool_tids_for_channels: set[int] | None = None
+        if ch_set is not None and sub.shared_track_pool:
+            eff_orders = self._effective_n_orders(sub)
+            pool_tids_for_channels = {
+                tid
+                for o in range(eff_orders)
+                for ch in ch_set
+                if (tid := self._channel_order_track(sub, o, ch)) is not None
+            }
         for ch_u, tid, tr_u in sub.iter_unique_tracks():
-            if ch_set is not None and ch_u is not None and ch_u not in ch_set:
-                continue
+            if ch_set is not None:
+                if ch_u is not None:
+                    if ch_u not in ch_set:
+                        continue
+                elif pool_tids_for_channels is not None and tid not in pool_tids_for_channels:
+                    continue
             ch_label = "pool" if ch_u is None else f"ch{ch_u}"
             row_indices = self._select_ascii_rows(rows_spec, tr_u._n_rows)
             lines.append(f"--- Track {ch_label}:{tid:02X} ({tr_u.n_rows} rows) ---")
