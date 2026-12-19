@@ -1,4 +1,4 @@
-"""Commodore 64 SID and GoatTracker 2 playroutine lint profiles (``gt2_standard``, ``sid_hardware``)."""
+"""Commodore 64 SID, GoatTracker 2, and SID Factory II playroutine lint profiles (``gt2_standard``, ``sf2_standard``, ``sid_hardware``)."""
 
 from __future__ import annotations
 
@@ -423,6 +423,304 @@ def _check_gt2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
     return diags
 
 
+def _check_sf2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
+    """Lint SID Factory II (``.sf2``) hard driver limits and table bounds."""
+    if song.FORMAT_NAME != "sf2":
+        return _incompatible_diag("sf2_standard", song, "a SID Factory II module (.sf2)")
+
+    from ..errors import FormatError
+    from ..formats.sf2.codec import pack_orderlist, pack_sequence
+    from ..formats.sf2.instruments import MAX_SF2_COMMANDS, MAX_SF2_INSTRUMENTS, MAX_SF2_SEQUENCES
+    from ..formats.sf2.song import SF2Song
+
+    assert isinstance(song, SF2Song)
+    diags: list[LintDiagnostic] = []
+    md = song.music_data
+
+    if song.speed_multiplier > 1:
+        diags.append(
+            LintDiagnostic(
+                severity="warning",
+                code="SF2005",
+                target="sf2_standard",
+                message=(
+                    f"Multi-speed {song.speed_multiplier}x call rate requires {song.speed_multiplier} raster IRQs "
+                    "per frame on C64 (and speed_multiplier is not persisted in .sf2 PRG headers)."
+                ),
+                location=LintLocation(section="header"),
+            )
+        )
+
+    # Hard driver limits: <= 128 sequences, <= 32 instruments, <= 64 commands, Init subsong cap
+    seq_cap = min(MAX_SF2_SEQUENCES, md.sequence_count)
+    if len(song.sequences) > seq_cap:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="SF2001",
+                target="sf2_standard",
+                message=f"Sequence count ({len(song.sequences)}) exceeds driver limit ({seq_cap}).",
+                location=LintLocation(section="tracks"),
+            )
+        )
+    for sid in sorted(song.sequences):
+        if sid < 0 or sid >= seq_cap:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="SF2001",
+                    target="sf2_standard",
+                    message=f"Sequence index {sid} exceeds driver limit (0..{seq_cap - 1}).",
+                    location=LintLocation(section="tracks", track_id=sid),
+                )
+            )
+    if len(song.instruments) > MAX_SF2_INSTRUMENTS:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="SF2001",
+                target="sf2_standard",
+                message=f"Instrument count ({len(song.instruments)}) exceeds SID Factory II limit ({MAX_SF2_INSTRUMENTS}).",
+                location=LintLocation(section="instruments"),
+            )
+        )
+    cmd_tbl = song._get_commands_table()
+    if cmd_tbl is not None and len(cmd_tbl.rows) > MAX_SF2_COMMANDS:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="SF2001",
+                target="sf2_standard",
+                message=f"Commands table row count ({len(cmd_tbl.rows)}) exceeds SID Factory II limit ({MAX_SF2_COMMANDS}).",
+                location=LintLocation(section="commands"),
+            )
+        )
+    init_tbl = song.get_table("Init")
+    if init_tbl is not None and len(song.subsongs) > init_tbl.definition.row_count:
+        diags.append(
+            LintDiagnostic(
+                severity="error",
+                code="SF2001",
+                target="sf2_standard",
+                message=f"Subsong count ({len(song.subsongs)}) exceeds Init table capacity ({init_tbl.definition.row_count}).",
+                location=LintLocation(section="header"),
+            )
+        )
+
+    # 256-byte packed orderlist cap and step bounds
+    used_seqs: set[int] = set()
+    for s_idx in subsongs:
+        if s_idx >= len(song.order_lists):
+            continue
+        for ch_idx, ol in enumerate(song.order_lists[s_idx]):
+            for st in ol.steps:
+                used_seqs.add(st.sequence)
+                if st.sequence >= seq_cap:
+                    diags.append(
+                        LintDiagnostic(
+                            severity="error",
+                            code="SF2002",
+                            target="sf2_standard",
+                            message=f"Order list references sequence {st.sequence} >= driver limit ({seq_cap}).",
+                            location=LintLocation(subsong=s_idx, channel=ch_idx),
+                        )
+                    )
+            try:
+                pack_orderlist(ol, max_bytes=md.order_list_size)
+            except (FormatError, ValueError) as exc:
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2002",
+                        target="sf2_standard",
+                        message=f"Subsong {s_idx} channel {ch_idx} order list fails wire packing: {exc}",
+                        location=LintLocation(subsong=s_idx, channel=ch_idx),
+                    )
+                )
+
+    # 256-byte packed sequence cap & sequence cell wire constraints
+    for sid, tr in sorted(song.sequences.items()):
+        is_used = sid in used_seqs
+        try:
+            pack_sequence(tr, max_bytes=md.sequence_size)
+        except (FormatError, ValueError) as exc:
+            diags.append(
+                LintDiagnostic(
+                    severity="error" if is_used else "warning",
+                    code="SF2003",
+                    target="sf2_standard",
+                    message=f"Sequence {sid}{'' if is_used else ' (unused)'} fails wire packing: {exc}",
+                    location=LintLocation(section="tracks", track_id=sid),
+                    suggestion="Split dense sequences or shorten rows so each packed sequence fits in <= 256 bytes.",
+                )
+            )
+
+    # Driver table shape & byte bounds
+    for tbl in song.table_list:
+        defn = tbl.definition
+        if len(tbl.rows) != defn.row_count:
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="SF2004",
+                    target="sf2_standard",
+                    message=f"Table {defn.name!r} has {len(tbl.rows)} rows (driver expects {defn.row_count}).",
+                    location=LintLocation(section=defn.name),
+                )
+            )
+            continue
+        for r_i, row in enumerate(tbl.rows):
+            if len(row) != defn.column_count or any(not (0 <= int(v) <= 255) for v in row):
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2004",
+                        target="sf2_standard",
+                        message=f"Table {defn.name!r} row {r_i} violates {defn.column_count}x uint8 driver bounds.",
+                        location=LintLocation(section=defn.name, row=r_i),
+                    )
+                )
+                break
+
+    # Referenced instrument table pointers & HR index bounds
+    used_insts: set[int] = set()
+    if song.instruments:
+        used_insts.add(0)
+    for s_idx in subsongs:
+        used_insts.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+
+    wave_tbl = song.get_table("Wave")
+    pulse_tbl = song.get_table("Pulse")
+    filter_tbl = song.get_table("Filter")
+    hr_tbl = song.get_table("HR")
+    arp_tbl = song.get_table("Arp")
+    tempo_tbl = song.get_table("Tempo")
+    drv_major, drv_minor, _ = song.driver_version
+
+    for idx in sorted(used_insts):
+        if idx >= len(song.instruments):
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="SF2004",
+                    target="sf2_standard",
+                    message=f"Referenced instrument {idx} exceeds instrument table length ({len(song.instruments)}).",
+                    location=LintLocation(section="instruments", instrument=idx),
+                )
+            )
+            continue
+        rb = song.instruments[idx].raw_bytes
+        if drv_major == 11 and len(rb) >= 6:
+            if wave_tbl is not None and rb[5] >= len(wave_tbl.rows):
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2004",
+                        target="sf2_standard",
+                        message=f"Instrument {idx} wave_ptr={rb[5]} exceeds Wave table rows ({len(wave_tbl.rows)}).",
+                        location=LintLocation(section="instruments", instrument=idx),
+                    )
+                )
+            if pulse_tbl is not None and (rb[2] & 0x10) and rb[4] >= len(pulse_tbl.rows):
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2004",
+                        target="sf2_standard",
+                        message=f"Instrument {idx} pulse_ptr={rb[4]} exceeds Pulse table rows ({len(pulse_tbl.rows)}).",
+                        location=LintLocation(section="instruments", instrument=idx),
+                    )
+                )
+            if filter_tbl is not None and (rb[2] & 0x20) and rb[3] >= len(filter_tbl.rows):
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2004",
+                        target="sf2_standard",
+                        message=f"Instrument {idx} filter_ptr={rb[3]} exceeds Filter table rows ({len(filter_tbl.rows)}).",
+                        location=LintLocation(section="instruments", instrument=idx),
+                    )
+                )
+            if hr_tbl is not None and (rb[2] & 0x80) and (rb[2] & 0x0F) >= len(hr_tbl.rows):
+                diags.append(
+                    LintDiagnostic(
+                        severity="error",
+                        code="SF2004",
+                        target="sf2_standard",
+                        message=f"Instrument {idx} HR index {rb[2] & 0x0F} exceeds HR table rows ({len(hr_tbl.rows)}).",
+                        location=LintLocation(section="instruments", instrument=idx),
+                    )
+                )
+        elif drv_major in (15, 16) and len(rb) >= 5 and wave_tbl is not None and rb[4] >= len(wave_tbl.rows):
+            diags.append(
+                LintDiagnostic(
+                    severity="error",
+                    code="SF2004",
+                    target="sf2_standard",
+                    message=f"Instrument {idx} wave_ptr={rb[4]} exceeds Wave table rows ({len(wave_tbl.rows)}).",
+                    location=LintLocation(section="instruments", instrument=idx),
+                )
+            )
+
+    # Referenced Cxx command table bounds & Driver 11.02+ Td/Te warnings on < 11.02
+    seen_cmd_issues: set[tuple[int, str]] = set()
+    for s_idx in subsongs:
+        for o, r, ch, _tid, cell in _iter_order_cells(song, s_idx):
+            for fx in cell.effects:
+                if fx is None or fx.code.upper() != "C" or fx.param is None:
+                    continue
+                c_idx = fx.param
+                if cmd_tbl is None or c_idx < 0 or c_idx >= len(cmd_tbl.rows):
+                    if (c_idx, "oob") not in seen_cmd_issues:
+                        seen_cmd_issues.add((c_idx, "oob"))
+                        diags.append(
+                            LintDiagnostic(
+                                severity="error",
+                                code="SF2004",
+                                target="sf2_standard",
+                                message=f"Command C{c_idx:02X} exceeds Commands table capacity ({0 if cmd_tbl is None else len(cmd_tbl.rows)}).",
+                                location=LintLocation(subsong=s_idx, order_idx=o, row=r, channel=ch),
+                            )
+                        )
+                    continue
+                if drv_major == 11 and len(cmd_tbl.rows[c_idx]) >= 3:
+                    crow = cmd_tbl.rows[c_idx]
+                    op = crow[0] & 0x0F
+                    if op in (0x0D, 0x0E) and drv_minor < 2 and (c_idx, "ver") not in seen_cmd_issues:
+                        seen_cmd_issues.add((c_idx, "ver"))
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="SF2004",
+                                target="sf2_standard",
+                                message=f"Command C{c_idx:02X} uses opcode T{op:x} which requires Driver 11.02+ (file uses Driver 11.{drv_minor:02d}).",
+                                location=LintLocation(subsong=s_idx, order_idx=o, row=r, channel=ch),
+                            )
+                        )
+                    target_map = {
+                        0x03: ("Arp", arp_tbl),
+                        0x0A: ("Filter", filter_tbl),
+                        0x0B: ("Wave", wave_tbl),
+                        0x0C: ("Pulse", pulse_tbl),
+                        0x0D: ("Tempo", tempo_tbl),
+                    }
+                    if op in target_map:
+                        t_label, t_obj = target_map[op]
+                        if t_obj is not None and crow[2] >= len(t_obj.rows) and (c_idx, t_label) not in seen_cmd_issues:
+                            seen_cmd_issues.add((c_idx, t_label))
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="error",
+                                    code="SF2004",
+                                    target="sf2_standard",
+                                    message=f"Command C{c_idx:02X} target index {crow[2]} exceeds {t_label} table rows ({len(t_obj.rows)}).",
+                                    location=LintLocation(subsong=s_idx, order_idx=o, row=r, channel=ch),
+                                )
+                            )
+
+    return diags
+
+
 def _sid_channels(song: Song) -> set[int]:
     """Return 0-based channel indices belonging to SID chips (skipping non-SID chips and C64+PCM DAC channel)."""
     if song.FORMAT_NAME in ("goattracker", "sf2"):
@@ -482,17 +780,29 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         # PAL C64 (985,248 Hz): B-7 (3,951.07 Hz) requires $106D0 > $FFFF (16-bit SID register overflow)
         max_sid_semi = 94 if is_pal else 95
         max_lbl = "A#7 (PAL)" if is_pal else "B-7 (NTSC)"
+        min_sid_semi = 1 if song.FORMAT_NAME == "sf2" else 0
+        min_lbl = "C#0" if song.FORMAT_NAME == "sf2" else "C-0"
+        sf2_ols = getattr(song, "order_lists", ()) if song.FORMAT_NAME == "sf2" else ()
         for o, r, ch, _tid, cell in _iter_order_cells(song, sub_idx):
             if ch not in sid_chans:
                 continue
             semi = _parse_semitone_safe(cell.note)
-            if semi is not None and (semi < 0 or semi > max_sid_semi):
+            if semi is None:
+                continue
+            tr = 0
+            if song.FORMAT_NAME == "sf2" and sub_idx < len(sf2_ols) and ch < len(sf2_ols[sub_idx]):
+                steps = sf2_ols[sub_idx][ch].steps
+                if o < len(steps):
+                    tr = int(steps[o].transpose)
+            eff_semi = semi + tr
+            if eff_semi < min_sid_semi or eff_semi > max_sid_semi:
+                tr_note = f" (transposed {tr:+d} semitones)" if tr else ""
                 diags.append(
                     LintDiagnostic(
                         severity="warning",
                         code="SID002",
                         target="sid_hardware",
-                        message=f"Note {cell.note} overflows SID 16-bit frequency register (valid C-0..{max_lbl}).",
+                        message=f"Note {cell.note}{tr_note} overflows SID 16-bit frequency register (valid {min_lbl}..{max_lbl}).",
                         location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                     )
                 )
@@ -513,17 +823,56 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
         get_tbl = getattr(song, "get_table", None)
         wave_tbl = get_tbl("Wave") if callable(get_tbl) else None
         if wave_tbl is not None:
-            for row in getattr(wave_tbl, "rows", ()):
+            w_rows: Sequence[Sequence[int]] = getattr(wave_tbl, "rows", ()) or ()
+            n_w = len(w_rows)
+            # Trace ONLY Wave table rows reachable from used instruments (including implicit slot 0)
+            # and referenced Driver 11 wave-program (0x0B) commands.
+            used_insts: set[int] = set()
+            if song.instruments:
+                used_insts.add(0)
+            for s_idx in subsongs:
+                used_insts.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+            start_indices: set[int] = set()
+            for inst_i in used_insts:
+                if 0 <= inst_i < len(song.instruments):
+                    rb: Sequence[int] = getattr(song.instruments[inst_i], "raw_bytes", ())
+                    if len(rb) >= 5:
+                        start_indices.add(int(rb[-1]))
+            cmd_tbl = song._get_commands_table() if hasattr(song, "_get_commands_table") else None
+            drv_ver = getattr(song, "driver_version", (11, 0, 0))
+            if cmd_tbl is not None and drv_ver[0] == 11 and cmd_tbl.definition.column_count >= 3:
+                for s_idx in subsongs:
+                    for _o, _r, _ch, _tid, cell in _iter_order_cells(song, s_idx):
+                        for fx in cell.effects:
+                            if fx is not None and fx.code.upper() == "C" and fx.param is not None:
+                                if 0 <= fx.param < len(cmd_tbl.rows):
+                                    crow = cmd_tbl.rows[fx.param]
+                                    if (crow[0] & 0x0F) == 0x0B:
+                                        start_indices.add(int(crow[2]))
+            visited_w: set[int] = set()
+            stack_w = [i for i in start_indices if 0 <= i < n_w]
+            while stack_w:
+                cur_w = stack_w.pop()
+                if cur_w in visited_w or not (0 <= cur_w < n_w):
+                    continue
+                visited_w.add(cur_w)
+                row = w_rows[cur_w]
                 if not row:
                     continue
                 wave = int(row[0])
                 if wave == 0x7F:
+                    if len(row) >= 2:
+                        tgt_w = int(row[1])
+                        if 0 <= tgt_w < n_w and tgt_w not in visited_w:
+                            stack_w.append(tgt_w)
                     continue
                 if 0x10 <= wave <= 0xFF:
                     if (wave & 0x80) and (wave & 0x70):
                         noise_lockup_found = True
                     elif bin((wave >> 4) & 0x07).count("1") >= 2:
                         combined_found = True
+                if cur_w + 1 < n_w and (cur_w + 1) not in visited_w:
+                    stack_w.append(cur_w + 1)
     elif song.FORMAT_NAME == "fur":
         for inst in song.instruments:
             c64 = getattr(inst, "c64", None)

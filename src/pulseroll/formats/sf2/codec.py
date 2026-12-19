@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,7 @@ from .instruments import (
     SF2_MAGIC,
     SF2_REGION_NTSC,
     SF2_REGION_PAL,
+    SF2_SID_6581,
     SF2_SID_8580,
     SF2_TABLE_COMMANDS,
     SF2_TABLE_GENERIC,
@@ -314,6 +316,69 @@ def unpack_sequence(raw: bytes | bytearray) -> Track:
     return Track._from_cells(n_rows, cells)
 
 
+def _sf2_sid_label(sid_model: int) -> str:
+    return "MOS 6581" if sid_model == SF2_SID_6581 else "MOS 8580"
+
+
+def _sf2_system_name(n_channels: int, sid_model: int) -> str:
+    sid_str = _sf2_sid_label(sid_model)
+    n_sids = max(1, (n_channels + 2) // 3)
+    if n_sids == 1:
+        return f"Commodore 64 SID ({sid_str})"
+    if n_sids == 2:
+        return f"Commodore 64 Dual SID ({sid_str})"
+    return f"Commodore 64 {n_sids}xSID ({sid_str})"
+
+
+def _sf2_chips(n_channels: int, sid_model: int) -> list[str]:
+    sid_str = _sf2_sid_label(sid_model)
+    n_sids = max(1, (n_channels + 2) // 3)
+    if n_sids == 1:
+        return [sid_str]
+    return [f"{sid_str} #{i + 1}" for i in range(n_sids)]
+
+
+def _validate_sf2_cell(
+    instrument: int | None,
+    effects: Sequence[Effect | None],
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[Effect, ...]:
+    """Validate and canonicalize SF2 cell effects (``C`` before ``L``; no duplicate ``C``/``L``; no ``inst + L00``)."""
+    cmd_fx: Effect | None = None
+    tie_fx: Effect | None = None
+    for fx in effects:
+        if fx is None:
+            continue
+        code = fx.code.upper()
+        if code == "C":
+            if cmd_fx is not None:
+                raise error_cls("SID Factory II supports at most one command effect ('C') per cell.")
+            p = 0 if fx.param is None else fx.param
+            if not (0 <= p < MAX_SF2_COMMANDS):
+                raise error_cls(f"SF2 command index must be in 0..{MAX_SF2_COMMANDS - 1}, got {p}.")
+            cmd_fx = Effect("C", p)
+        elif code == "L":
+            if tie_fx is not None:
+                raise error_cls("SID Factory II supports at most one tie-note effect ('L') per cell.")
+            p = 0 if fx.param is None else fx.param
+            if p != 0:
+                raise error_cls(f"SF2 tie-note effect ('L') parameter must be 0, got {p}.")
+            tie_fx = Effect("L", 0)
+        else:
+            raise error_cls(f"Unsupported SF2 sequence effect code {fx.code!r} (expected 'C' or 'L').")
+    if tie_fx is not None and instrument is not None:
+        raise error_cls(
+            "SID Factory II tie-note ('L00') cannot be combined with an instrument trigger on the same cell."
+        )
+    out: list[Effect] = []
+    if cmd_fx is not None:
+        out.append(cmd_fx)
+    if tie_fx is not None:
+        out.append(tie_fx)
+    return tuple(out)
+
+
 def pack_sequence(track: Track, *, max_bytes: int = 0x100) -> bytes:
     """Pack a :class:`Track` into a canonical SID Factory II sequence byte stream ending with ``0x7F``."""
     cap = min(max_bytes, 0x100)
@@ -331,21 +396,15 @@ def pack_sequence(track: Track, *, max_bytes: int = 0x100) -> bytes:
             events.append((0x80, 0x80, raw_note))
             continue
 
+        norm_fxs = _validate_sf2_cell(c.instrument, c.effects, error_cls=FormatError)
         raw_cmd = 0x80
         tie_note = False
-        for fx in c.effects:
-            if fx is None:
-                continue
-            code = fx.code.upper()
-            if code == "C":
-                p = 0 if fx.param is None else fx.param
-                if not (0 <= p < MAX_SF2_COMMANDS):
-                    raise FormatError(f"SF2 command index must be in 0..{MAX_SF2_COMMANDS - 1}, got {p}.")
-                raw_cmd = 0xC0 | p
-            elif code == "L":
+        for fx in norm_fxs:
+            if fx.code == "C":
+                assert fx.param is not None
+                raw_cmd = 0xC0 | fx.param
+            elif fx.code == "L":
                 tie_note = True
-            else:
-                raise FormatError(f"Unsupported SF2 sequence effect code {fx.code!r} (expected 'C' or 'L').")
 
         if tie_note:
             raw_inst = 0x90
@@ -567,30 +626,39 @@ def _serialize_aux_hw(aux: SF2AuxiliaryData) -> tuple[int, bytes]:
 
 
 def _serialize_aux_songs(aux: SF2AuxiliaryData) -> tuple[int, bytes]:
-    count = max(1, min(255, len(aux.song_names)))
+    names = list(aux.song_names) if aux.song_names else [""]
+    count = min(255, len(names))
     out = bytearray([count, min(aux.selected_song, count - 1) & 0xFF])
-    if aux.songs_version == 1 and not any(aux.song_names):
+    if aux.songs_version == 1 and not any(names[:count]):
         return 1, bytes(out)
-    for name in aux.song_names[:count]:
+    for name in names[:count]:
         out.extend(_encode_aux_str256(name))
     return 2, bytes(out)
 
 
 def _serialize_aux_table_text(aux: SF2AuxiliaryData) -> tuple[int, bytes]:
+    if len(aux.table_texts) > 255:
+        raise FormatError(f"SF2 auxiliary table text count ({len(aux.table_texts)}) exceeds 255.")
     ver = aux.table_text_version
     if any(len(layers) > 1 for layers in aux.table_texts.values()):
         ver = 2
-    out = bytearray([len(aux.table_texts) & 0xFF])
+    out = bytearray([len(aux.table_texts)])
     for tid, layers in aux.table_texts.items():
         out.extend(struct.pack("<I", tid & 0xFFFFFFFF))
         if ver == 1:
             layer0 = layers[0] if layers else []
+            if len(layer0) > 0xFFFF:
+                raise FormatError(f"SF2 auxiliary table text row count ({len(layer0)}) exceeds 65535.")
             out.extend(struct.pack("<H", len(layer0)))
             for s in layer0:
                 out.extend(_encode_aux_str256(s))
         else:
+            if len(layers) > 0xFFFF:
+                raise FormatError(f"SF2 auxiliary table text layer count ({len(layers)}) exceeds 65535.")
             out.extend(struct.pack("<H", len(layers)))
             for layer in layers:
+                if len(layer) > 0xFFFF:
+                    raise FormatError(f"SF2 auxiliary table text row count ({len(layer)}) exceeds 65535.")
                 out.extend(struct.pack("<H", len(layer)))
                 for s in layer:
                     out.extend(_encode_aux_str256(s))
@@ -602,7 +670,11 @@ def _serialize_aux_collection(aux: SF2AuxiliaryData) -> bytes:
     emitted_types: set[int] = set()
 
     def _emit(t_id: int, ver: int, payload: bytes) -> None:
-        out.extend(struct.pack("<BHH", t_id, ver, len(payload)))
+        if len(payload) > 0xFFFF:
+            raise FormatError(
+                f"SF2 auxiliary block 0x{t_id:02X} payload ({len(payload)} bytes) exceeds 65535-byte limit."
+            )
+        out.extend(struct.pack("<BHH", t_id & 0xFF, ver & 0xFFFF, len(payload)))
         out.extend(payload)
         emitted_types.add(t_id)
 
@@ -655,6 +727,8 @@ class _ParsedSF2:
     orig_seq_snapshots: dict[int, tuple[Track, bytes]] = field(default_factory=dict)
     orig_aux_bytes: bytes = b""
     orig_aux_snapshot: SF2AuxiliaryData | None = None
+    orig_inst_rows: list[list[int]] = field(default_factory=list)
+    orig_inst_names: list[str] = field(default_factory=list)
 
 
 def parse_sf2_bytes(data: bytes | bytearray | memoryview) -> _ParsedSF2:
@@ -771,6 +845,8 @@ def parse_sf2_bytes(data: bytes | bytearray | memoryview) -> _ParsedSF2:
                 t_cols, p = _read_u16(mem, p, b_end, "TableDefinition.column_count")
                 t_rows, p = _read_u16(mem, p, b_end, "TableDefinition.row_count")
                 t_vis, p = _read_u8(mem, p, b_end, "TableDefinition.visible_row_count")
+                if t_rows > 0 and t_cols == 0:
+                    raise FormatError(f"SF2 table {t_name!r} declares 0 columns with {t_rows} rows.")
                 table_defs.append(
                     SF2TableDefinition(
                         table_type=t_type,
@@ -877,6 +953,8 @@ def parse_sf2_bytes(data: bytes | bytearray | memoryview) -> _ParsedSF2:
     # Decode driver tables and attach layer-0 table texts from AuxiliaryDataTableText
     tables: list[SF2Table] = []
     instruments: list[SF2Instrument] = []
+    orig_inst_rows: list[list[int]] = []
+    orig_inst_names: list[str] = []
     for defn in table_defs:
         rows_data = _read_table_data(mem, defn)
         texts: list[str] = []
@@ -887,7 +965,9 @@ def parse_sf2_bytes(data: bytes | bytearray | memoryview) -> _ParsedSF2:
         if defn.is_instruments:
             for r_i, r_vals in enumerate(rows_data):
                 i_name = texts[r_i] if r_i < len(texts) else ""
-                instruments.append(SF2Instrument(raw_bytes=r_vals[:], name=i_name))
+                instruments.append(SF2Instrument(raw_bytes=r_vals, name=i_name))
+                orig_inst_rows.append(r_vals[:])
+                orig_inst_names.append(i_name)
 
     # Decode order lists for every subsong and channel
     n_subsongs = max(1, len(auxiliary.song_names))
@@ -954,6 +1034,8 @@ def parse_sf2_bytes(data: bytes | bytearray | memoryview) -> _ParsedSF2:
         orig_seq_snapshots=orig_seq_snapshots,
         orig_aux_bytes=orig_aux_bytes,
         orig_aux_snapshot=auxiliary.copy(),
+        orig_inst_rows=orig_inst_rows,
+        orig_inst_names=orig_inst_names,
     )
 
 
@@ -976,6 +1058,59 @@ def _relocate_irq_stub(stub: bytes, new_irq_addr: int, orig_irq_addr: int, drive
     return stub
 
 
+def _resolve_sf2_instruments(song: SF2Song) -> tuple[list[list[int]], list[str]]:
+    """Resolve effective instrument rows and texts between ``song.instruments`` and the Instruments table without mutating ``song``."""
+    inst_table = song._get_instrument_table()
+    if inst_table is None:
+        return [], []
+    n_rows = inst_table.definition.row_count
+    n_cols = inst_table.definition.column_count
+    resolved_rows: list[list[int]] = []
+    resolved_texts: list[str] = []
+    orig_rows = song._orig_inst_rows
+    orig_names = song._orig_inst_names
+
+    for i in range(n_rows):
+        tbl_row = inst_table.rows[i] if i < len(inst_table.rows) else [0] * n_cols
+        tbl_txt = inst_table.row_texts[i] if i < len(inst_table.row_texts) else ""
+        if i < len(song.instruments):
+            inst = song.instruments[i]
+            inst_row = inst.raw_bytes[:n_cols]
+            if len(inst_row) < n_cols:
+                inst_row = inst_row + [0] * (n_cols - len(inst_row))
+            if i < len(orig_rows) and inst_row == orig_rows[i] and tbl_row != orig_rows[i]:
+                chosen_row = tbl_row[:n_cols]
+            else:
+                chosen_row = inst_row
+            if len(chosen_row) < n_cols:
+                chosen_row = chosen_row + [0] * (n_cols - len(chosen_row))
+            resolved_rows.append(
+                [validate_int(v, min_value=0, max_value=255, name="instrument byte") for v in chosen_row]
+            )
+
+            orig_nm = orig_names[i] if i < len(orig_names) else ""
+            if inst.name == orig_nm and tbl_txt != orig_nm:
+                resolved_texts.append(tbl_txt)
+            else:
+                resolved_texts.append(inst.name)
+        else:
+            chosen_row = tbl_row[:n_cols]
+            if len(chosen_row) < n_cols:
+                chosen_row = chosen_row + [0] * (n_cols - len(chosen_row))
+            resolved_rows.append(
+                [validate_int(v, min_value=0, max_value=255, name="instrument byte") for v in chosen_row]
+            )
+            resolved_texts.append(tbl_txt)
+
+    if not any(resolved_texts) and not inst_table.row_texts:
+        return resolved_rows, []
+    if not any(resolved_texts):
+        return resolved_rows, list(inst_table.row_texts)
+    # Match SF2Table.set_text length if original row_texts was shorter and trailing names are blank
+    max_len = max(len(inst_table.row_texts), max((idx + 1 for idx, t in enumerate(resolved_texts) if t), default=0))
+    return resolved_rows, resolved_texts[:max_len]
+
+
 def serialize_sf2(song: SF2Song) -> bytes:
     """Serialize an :class:`SF2Song` back into a valid SID Factory II C64 PRG ``.sf2`` binary."""
     mem = bytearray(song._raw_mem)
@@ -985,36 +1120,37 @@ def serialize_sf2(song: SF2Song) -> bytes:
     n_ch = md.track_count
     n_subsongs = len(song.order_lists)
 
-    # Sync instrument rows & names back into the driver's Instruments table + auxiliary table_texts
+    # Resolve instrument rows & names non-destructively (never mutate song in place on to_bytes()).
     inst_table = song._get_instrument_table()
-    if inst_table is not None:
-        n_rows = inst_table.definition.row_count
-        n_cols = inst_table.definition.column_count
-        for i in range(min(n_rows, len(song.instruments))):
-            inst = song.instruments[i]
-            row_vals = inst.raw_bytes[:n_cols]
-            if len(row_vals) < n_cols:
-                row_vals = row_vals + [0] * (n_cols - len(row_vals))
-            inst_table.rows[i] = [validate_int(v, min_value=0, max_value=255, name="instrument byte") for v in row_vals]
-            if inst.name or i < len(inst_table.row_texts):
-                inst_table.set_text(i, inst.name)
+    resolved_inst_rows, resolved_inst_texts = _resolve_sf2_instruments(song)
 
-    # Write all driver tables into C64 RAM and sync table texts into auxiliary data
+    # Write all driver tables into C64 RAM and sync table texts into local auxiliary copy
     aux = song.auxiliary.copy()
     for tbl in song.table_list:
-        _write_table_data(mem, tbl)
+        if tbl is inst_table:
+            tmp_tbl = SF2Table(definition=tbl.definition, rows=resolved_inst_rows, row_texts=resolved_inst_texts)
+            _write_table_data(mem, tmp_tbl)
+            eff_texts = resolved_inst_texts
+        else:
+            _write_table_data(mem, tbl)
+            eff_texts = list(tbl.row_texts)
         tid = tbl.definition.table_id
         if tid in aux.table_texts and aux.table_texts[tid]:
-            aux.table_texts[tid][0] = list(tbl.row_texts)
-        elif any(tbl.row_texts):
-            aux.table_texts[tid] = [list(tbl.row_texts)]
+            aux.table_texts[tid][0] = list(eff_texts)
+        elif any(eff_texts):
+            aux.table_texts[tid] = [list(eff_texts)]
 
     # Sync hardware preferences & song names
     aux.region = SF2_REGION_PAL if song.pal else SF2_REGION_NTSC
     aux.sid_model = song.sid_model
-    aux.song_names = [sub.name for sub in song.subsongs]
+    song_names = [sub.name for sub in song.subsongs]
+    if song_names:
+        song_names[0] = song.title
+    else:
+        song_names = [song.title]
+    aux.song_names = song_names
     aux.selected_song = min(song.current_subsong, max(0, n_subsongs - 1))
-    if n_subsongs > 1 or any(aux.song_names):
+    if n_subsongs > 1 or any(aux.song_names) or aux.selected_song != 0:
         aux.has_songs_block = True
 
     # Check if sequence00_address needs to move (e.g. if subsongs were added beyond original allocation)
@@ -1064,6 +1200,7 @@ def serialize_sf2(song: SF2Song) -> bytes:
 
     # Write sequences
     any_seq_changed = seq00_addr != md.sequence00_address
+    last_seq_written_len = md.sequence_size
     for sq_i in range(highest_seq + 1):
         sq_addr = seq00_addr + sq_i * md.sequence_size
         tr_opt = song.sequences.get(sq_i)
@@ -1073,16 +1210,29 @@ def serialize_sf2(song: SF2Song) -> bytes:
             if sq_addr + len(raw_sq) > 0x10000:
                 raise FormatError("SF2 sequence overflows 64 KiB C64 memory.")
             mem[sq_addr : sq_addr + len(raw_sq)] = raw_sq
+            last_seq_written_len = len(raw_sq)
         else:
             any_seq_changed = True
-            if sq_addr + md.sequence_size > 0x10000:
-                raise FormatError("SF2 sequence overflows 64 KiB C64 memory.")
             packed_sq = pack_sequence(tr_opt, max_bytes=md.sequence_size) if tr_opt is not None else b"\x80\x00\x7f"
-            mem[sq_addr : sq_addr + md.sequence_size] = packed_sq.ljust(md.sequence_size, b"\x00")
+            if sq_i == highest_seq:
+                # Match upstream SID Factory II: final sequence ends right after 0x7F (min 3 bytes for parser)
+                final_sq = packed_sq if len(packed_sq) >= 3 else packed_sq.ljust(3, b"\x00")
+                if sq_addr + len(final_sq) > 0x10000:
+                    raise FormatError("SF2 sequence overflows 64 KiB C64 memory.")
+                mem[sq_addr : sq_addr + len(final_sq)] = final_sq
+                last_seq_written_len = len(final_sq)
+            else:
+                if sq_addr + md.sequence_size > 0x10000:
+                    raise FormatError("SF2 sequence overflows 64 KiB C64 memory.")
+                mem[sq_addr : sq_addr + md.sequence_size] = packed_sq.ljust(md.sequence_size, b"\x00")
+                last_seq_written_len = md.sequence_size
 
-    needed_music_end = seq00_addr + (highest_seq + 1) * md.sequence_size
+    needed_music_end = seq00_addr + highest_seq * md.sequence_size + last_seq_written_len
     if not any_seq_changed and song._orig_music_end >= seq00_addr:
-        music_end = song._orig_music_end
+        if needed_music_end <= song._orig_music_end - md.sequence_size:
+            music_end = needed_music_end
+        else:
+            music_end = song._orig_music_end
     else:
         music_end = needed_music_end
     if music_end > 0x10000:
@@ -1096,7 +1246,15 @@ def serialize_sf2(song: SF2Song) -> bytes:
     )
     if aux_unchanged:
         aux_bytes = song._orig_aux_bytes
-    elif aux.has_aux or aux.has_songs_block or aux.has_table_text_block or aux.table_texts or not song.pal or song.sid_model != SF2_SID_8580:
+    elif (
+        aux.has_aux
+        or aux.has_songs_block
+        or aux.has_table_text_block
+        or aux.table_texts
+        or not song.pal
+        or song.sid_model != SF2_SID_8580
+        or aux.selected_song != 0
+    ):
         aux_bytes = _serialize_aux_collection(aux)
     else:
         aux_bytes = b""
@@ -1344,9 +1502,8 @@ def probe_sf2(path: str, data: bytes) -> ProbeResult:
         )
     desc = parsed.descriptor
     md = parsed.music_data
-    sid_str = "MOS 6581" if parsed.auxiliary.sid_model == 0 else "MOS 8580"
-    n_sids = max(1, (md.track_count + 2) // 3)
-    chips = [sid_str] * n_sids
+    sid_str = _sf2_sid_label(parsed.auxiliary.sid_model)
+    chips = _sf2_chips(md.track_count, parsed.auxiliary.sid_model)
     meta: dict[str, object] = {
         "title": parsed.auxiliary.song_names[0] if parsed.auxiliary.song_names else "",
         "driver_name": desc.driver_name,
@@ -1360,7 +1517,7 @@ def probe_sf2(path: str, data: bytes) -> ProbeResult:
         "pal": parsed.auxiliary.region == SF2_REGION_PAL,
         "sid_model": sid_str,
         "chips": chips,
-        "system": f"Commodore 64 {'Dual SID' if n_sids == 2 else (f'{n_sids}xSID' if n_sids > 2 else 'SID')} ({sid_str})",
+        "system": _sf2_system_name(md.track_count, parsed.auxiliary.sid_model),
         "has_auxiliary_data": parsed.auxiliary.has_aux,
     }
     return ProbeResult(

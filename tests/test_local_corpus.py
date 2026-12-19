@@ -23,7 +23,7 @@ from pulseroll import load_song, load_song_from_bytes, probe_file
 
 CORPUS_ENV = os.environ.get("PULSEROLL_CORPUS_DIR", "")
 HVL2WAV_BIN = os.environ.get("HVL2WAV_BIN") or shutil.which("hvl2wav") or ""
-SUPPORTED_EXTS = (".fur", ".ftm", ".0cc", ".dnm", ".ahx", ".hvl", ".dmf", ".vt2", ".sng", ".btm", ".rad", ".a2m")
+SUPPORTED_EXTS = (".fur", ".ftm", ".0cc", ".dnm", ".ahx", ".hvl", ".dmf", ".vt2", ".sng", ".btm", ".rad", ".a2m", ".lsdsng", ".sav", ".uge", ".aks", ".sf2")
 
 
 def _discover_corpus_files() -> list[Path]:

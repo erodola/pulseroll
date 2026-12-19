@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -58,8 +59,12 @@ def _json_safe(val: Any) -> Any:
     return repr(val)
 
 
+_JSON_CTRL_ESCAPE_RE = re.compile(r"[\x7f-\x9f]")
+
+
 def _dump_json(obj: Any) -> str:
-    return json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)
+    raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)
+    return _JSON_CTRL_ESCAPE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", raw)
 
 
 def _format_duration(seconds: float) -> str:
@@ -522,8 +527,19 @@ def _cmd_instruments(args: argparse.Namespace) -> int:
         for idx in range(song.n_subsongs):
             used_set.update(song.get_used_instruments(scope=scope, order="sorted", subsong=idx))
 
+    inst_items = list(enumerate(song.instruments))
+    if song.FORMAT_NAME == "sf2":
+        while inst_items:
+            last_idx, last_inst = inst_items[-1]
+            last_slot = song._instrument_slot(last_idx, last_inst)
+            is_empty_fn = getattr(last_inst, "is_empty", None)
+            if callable(is_empty_fn) and is_empty_fn() and last_slot not in used_set:
+                inst_items.pop()
+            else:
+                break
+
     inst_entries: list[dict[str, Any]] = []
-    for idx, inst in enumerate(song.instruments):
+    for idx, inst in inst_items:
         slot = song._instrument_slot(idx, inst)
         inst_name = str(getattr(inst, "name", "") or "")
         inst_type = type(inst).__name__

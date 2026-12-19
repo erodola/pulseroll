@@ -9,7 +9,7 @@ reference tools when installed:
   and duration parity (including ``-loops 0`` and ``-loops 1``).
 * **mido** (optional Python library via ``pytest.importorskip("mido")``):
   independent SMF Type 1 structural, stuck-note, range, and duration validation
-  across all 13 supported tracker formats.
+  across all 14 supported tracker formats.
 * **liblsdj** (optional C shared library via ``LIBLSDJ`` env var or system loader):
   independent binary parity verification for ``.lsdsng`` and ``.sav`` fixtures.
 
@@ -397,7 +397,7 @@ def test_oracle_furnace_ftm_dnm_and_dmf_roundtrip_wav_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Independent mido SMF oracle across all 13 formats
+# 4. Independent mido SMF oracle across all 14 formats
 # ---------------------------------------------------------------------------
 
 

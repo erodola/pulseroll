@@ -911,28 +911,50 @@ def _mute_sf2_stem(stem: Song, sub_idx: int, keep_channels: set[int]) -> None:
     max_seq_id = stem.music_data.sequence_count - 1
     sub_ols = stem.order_lists[sub_idx]
     mute_channels = [ch for ch in range(len(sub_ols)) if ch not in keep_channels]
-    used_sids: set[int] = {
+
+    # Sequences still referenced by kept channels or other subsongs must NEVER be overwritten.
+    kept_sids: set[int] = set()
+    for s_i, ols in enumerate(stem.order_lists):
+        for ch_i, ol in enumerate(ols):
+            if s_i != sub_idx or ch_i in keep_channels:
+                for step in ol.steps:
+                    kept_sids.add(step.sequence)
+    muted_only_sids: set[int] = {
         step.sequence
-        for ols in stem.order_lists
-        for ol in ols
-        for step in ol.steps
+        for mch in mute_channels
+        for step in sub_ols[mch].steps
+        if step.sequence not in kept_sids
     }
+    used_sids: set[int] = set(kept_sids)
+    # Snapshot original muted tracks before reusing any muted-only slot IDs
+    orig_tracks: dict[int, Track] = {sid: pool[sid].copy() for sid in muted_only_sids if sid in pool}
+    reusable_sids: list[int] = sorted(muted_only_sids)
     silent_cache: dict[int, int] = {}
     empty_sid_by_len: dict[int, int] = {}
+
+    def _alloc_stem_sid() -> int:
+        while reusable_sids:
+            cand = reusable_sids.pop(0)
+            if cand not in used_sids:
+                used_sids.add(cand)
+                return cand
+        new_sid = _alloc_free_track_id(pool, max_seq_id, used_tids=used_sids)
+        if new_sid is None:
+            raise ValueError("SF2 sequence pool is full; cannot allocate silent stem sequence.")
+        used_sids.add(new_sid)
+        return new_sid
 
     def _get_empty_sid(n_rows: int) -> int:
         cached = empty_sid_by_len.get(n_rows)
         if cached is not None:
             return cached
-        for sid, tr in sorted(pool.items()):
-            if tr.n_rows == n_rows and all(c.is_empty() for _, c in tr.iter_nonempty()):
+        for sid in sorted(kept_sids):
+            tr = pool.get(sid)
+            if tr is not None and tr.n_rows == n_rows and all(c.is_empty() for _, c in tr.iter_nonempty()):
                 empty_sid_by_len[n_rows] = sid
                 return sid
-        new_sid = _alloc_free_track_id(pool, max_seq_id, used_tids=used_sids)
-        if new_sid is None:
-            raise ValueError("SF2 sequence pool is full; cannot allocate silent stem sequence.")
+        new_sid = _alloc_stem_sid()
         pool[new_sid] = Track(n_rows)
-        used_sids.add(new_sid)
         empty_sid_by_len[n_rows] = new_sid
         return new_sid
 
@@ -942,7 +964,7 @@ def _mute_sf2_stem(stem: Song, sub_idx: int, keep_channels: set[int]) -> None:
             if old_sid in silent_cache:
                 step.sequence = silent_cache[old_sid]
                 continue
-            src = pool.get(old_sid)
+            src = orig_tracks.get(old_sid) if old_sid in orig_tracks else pool.get(old_sid)
             if src is None:
                 continue
             timing_cells: dict[int, Cell] = {}
@@ -953,14 +975,21 @@ def _mute_sf2_stem(stem: Song, sub_idx: int, keep_channels: set[int]) -> None:
             if not timing_cells:
                 new_sid = _get_empty_sid(src.n_rows)
             else:
-                alloc_sid = _alloc_free_track_id(pool, max_seq_id, used_tids=used_sids)
-                if alloc_sid is None:
-                    raise ValueError("SF2 sequence pool is full; cannot clone timing-only stem sequence.")
+                alloc_sid = _alloc_stem_sid()
                 pool[alloc_sid] = Track._from_cells(src.n_rows, timing_cells)
-                used_sids.add(alloc_sid)
                 new_sid = alloc_sid
             silent_cache[old_sid] = new_sid
             step.sequence = new_sid
+
+    # Drop trailing unreferenced muted-only sequences above highest used slot,
+    # and clear any intermediate gap slots cleanly to empty tracks of subsong height.
+    max_used = max(used_sids, default=-1)
+    for orphan_sid in reusable_sids:
+        if orphan_sid not in used_sids:
+            if orphan_sid > max_used:
+                pool.pop(orphan_sid, None)
+            else:
+                pool[orphan_sid] = Track(stem.subsongs[sub_idx].n_rows)
 
     stem._orig_ol_snapshots.clear()
     stem._orig_seq_snapshots.clear()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from ..._validation import validate_int
 
@@ -150,6 +151,8 @@ class SF2DriverCommon:
 @dataclass(slots=True)
 class SF2MusicData:
     """Header block 5 (``ID_MusicData``) defining order list and sequence memory geometry."""
+
+    _DIFF_SKIP: ClassVar[frozenset[str]] = frozenset({"sequence00_address"})
 
     track_count: int = 3
     track_order_list_ptrs_lo: int = 0
@@ -427,6 +430,19 @@ class SF2OrderList:
 @dataclass
 class SF2AuxiliaryData:
     """Editor auxiliary metadata stored at the tail of an ``.sf2`` PRG file."""
+
+    _DIFF_SKIP: ClassVar[frozenset[str]] = frozenset({
+        "has_aux",
+        "has_songs_block",
+        "has_table_text_block",
+        "hw_version",
+        "songs_version",
+        "table_text_version",
+        "region",
+        "sid_model",
+        "song_names",
+        "table_texts",
+    })
 
     has_aux: bool = False
     sid_model: int = SF2_SID_8580

@@ -1,4 +1,4 @@
-"""Seamless multi-section song concatenation across all 13 chip-tracker formats."""
+"""Seamless multi-section song concatenation across all 14 chip-tracker formats."""
 
 from __future__ import annotations
 
@@ -267,12 +267,25 @@ def _check_concat_compatible(songs: Sequence[Song], resolved_subs: Sequence[tupl
                     f"SF2 driver family mismatch at song[{idx}]: "
                     f"Driver {first.driver_version[0]} != Driver {s.driver_version[0]}."
                 )
+            if first.driver_version[1] != s.driver_version[1]:
+                raise ValueError(
+                    f"SF2 driver version mismatch at song[{idx}]: "
+                    f"Driver {first.driver_version[0]}.{first.driver_version[1]:02d} != "
+                    f"Driver {s.driver_version[0]}.{s.driver_version[1]:02d}."
+                )
             d_it = first._get_instrument_table()
             s_it = s._get_instrument_table()
             if (d_it is not None and s_it is not None) and d_it.definition.column_count != s_it.definition.column_count:
                 raise ValueError(
                     f"SF2 instrument table column mismatch at song[{idx}]: "
                     f"{d_it.definition.column_count} != {s_it.definition.column_count}."
+                )
+            d_ct = first._get_commands_table()
+            s_ct = s._get_commands_table()
+            if (d_ct is not None and s_ct is not None) and d_ct.definition.column_count != s_ct.definition.column_count:
+                raise ValueError(
+                    f"SF2 commands table column mismatch at song[{idx}]: "
+                    f"{d_ct.definition.column_count} != {s_ct.definition.column_count}."
                 )
         elif fmt == "vt2":
             from .formats.vt2.song import VT2Song
@@ -1599,19 +1612,187 @@ def _merge_sf2_assets(
     *,
     deduplicate: bool,
 ) -> _MergeContext:
+    from .formats.sf2.instruments import SF2Table
     from .formats.sf2.song import SF2Song
 
     assert isinstance(dst, SF2Song) and isinstance(src, SF2Song)
+
+    # Helper to copy/deduplicate and relocate sound-table slices (Wave, Pulse, Filter, Arp, HR, Tempo)
+    dst_free_end: dict[str, int] = {}
+    slice_cache: dict[tuple[str, int], int] = {}
+
+    def _table_used_end(tbl: SF2Table, extra_min_end: int = 0) -> int:
+        last = -1
+        for i, row in enumerate(tbl.rows):
+            if any(row) or tbl.get_text(i):
+                last = i
+        return max(last + 1, extra_min_end)
+
+    def _relocate_table_slice(table_name: str, start_idx: int, kind: str) -> int:
+        key = (table_name, start_idx)
+        if key in slice_cache:
+            return slice_cache[key]
+        dst_tbl = dst.get_table(table_name)
+        src_tbl = src.get_table(table_name)
+        if dst_tbl is None or src_tbl is None:
+            return start_idx
+        if dst_tbl.definition.column_count != src_tbl.definition.column_count:
+            raise ValueError(
+                f"SF2 {table_name} table column mismatch during concatenation: "
+                f"{dst_tbl.definition.column_count} != {src_tbl.definition.column_count}."
+            )
+        n_src = len(src_tbl.rows)
+        n_dst = len(dst_tbl.rows)
+        if not (0 <= start_idx < n_src):
+            return start_idx
+
+        if table_name not in dst_free_end:
+            dst_free_end[table_name] = _table_used_end(dst_tbl)
+        used_end = dst_free_end[table_name]
+
+        if kind == "single_row":
+            target_row = list(src_tbl.rows[start_idx])
+            for cand in range(used_end):
+                if dst_tbl.rows[cand] == target_row:
+                    slice_cache[key] = cand
+                    return cand
+            if used_end >= n_dst:
+                raise ValueError(f"SF2 {table_name} table limit ({n_dst}) exceeded during concatenation.")
+            dst_tbl.rows[used_end] = target_row
+            s_txt = src_tbl.get_text(start_idx)
+            if s_txt:
+                dst_tbl.set_text(used_end, s_txt)
+            dst_free_end[table_name] = used_end + 1
+            slice_cache[key] = used_end
+            return used_end
+
+        if kind in ("arp", "tempo"):
+            end_i = start_idx
+            while end_i < n_src:
+                v0 = src_tbl.rows[end_i][0] if src_tbl.rows[end_i] else 0x7F
+                if kind == "arp" and (0x70 <= v0 <= 0x7F):
+                    break
+                if kind == "tempo" and v0 == 0x7F:
+                    break
+                end_i += 1
+            if end_i >= n_src:
+                end_i = n_src - 1
+            raw_slice = [list(src_tbl.rows[i]) for i in range(start_idx, end_i + 1)]
+            span = len(raw_slice)
+            for cand in range(max(0, used_end - span + 1)):
+                if all(dst_tbl.rows[cand + j] == raw_slice[j] for j in range(span)):
+                    slice_cache[key] = cand
+                    return cand
+            if used_end + span > n_dst:
+                raise ValueError(f"SF2 {table_name} table limit ({n_dst}) exceeded during concatenation.")
+            for j, rvals in enumerate(raw_slice):
+                dst_tbl.rows[used_end + j] = rvals
+                s_txt = src_tbl.get_text(start_idx + j)
+                if s_txt:
+                    dst_tbl.set_text(used_end + j, s_txt)
+            dst_free_end[table_name] = used_end + span
+            slice_cache[key] = used_end
+            return used_end
+
+        # kind == "jump_col1" (Wave, Pulse, Filter): trace reachable indices via linear advance + 0x7F col1 jumps
+        visited: set[int] = set()
+        stack: list[int] = [start_idx]
+        while stack:
+            cur = stack.pop()
+            if cur in visited or not (0 <= cur < n_src):
+                continue
+            visited.add(cur)
+            row = src_tbl.rows[cur]
+            if row and row[0] == 0x7F:
+                if len(row) >= 2:
+                    tgt = row[1]
+                    if 0 <= tgt < n_src and tgt not in visited:
+                        stack.append(tgt)
+            elif cur + 1 < n_src:
+                stack.append(cur + 1)
+
+        min_idx = min(visited)
+        max_idx = max(visited)
+        span = max_idx - min_idx + 1
+        entry_off = start_idx - min_idx
+
+        def _relocated_rows(dst_base: int) -> list[list[int]]:
+            delta = dst_base - min_idx
+            out_rows: list[list[int]] = []
+            for src_i in range(min_idx, max_idx + 1):
+                rvals = list(src_tbl.rows[src_i])
+                if src_i in visited and rvals and rvals[0] == 0x7F and len(rvals) >= 2:
+                    tgt_new = rvals[1] + delta
+                    if not (0 <= tgt_new < n_dst):
+                        raise ValueError(
+                            f"SF2 {table_name} jump target 0x{tgt_new:02X} exceeds table size ({n_dst})."
+                        )
+                    rvals[1] = tgt_new
+                out_rows.append(rvals)
+            return out_rows
+
+        for cand in range(max(0, used_end - span + 1)):
+            try:
+                expected = _relocated_rows(cand)
+            except ValueError:
+                continue
+            if all(dst_tbl.rows[cand + j] == expected[j] for j in range(span)):
+                for s_i in visited:
+                    slice_cache[(table_name, s_i)] = cand + (s_i - min_idx)
+                return cand + entry_off
+
+        if used_end + span > n_dst:
+            raise ValueError(f"SF2 {table_name} table limit ({n_dst}) exceeded during concatenation.")
+        reloc = _relocated_rows(used_end)
+        for j, rvals in enumerate(reloc):
+            dst_tbl.rows[used_end + j] = rvals
+            s_txt = src_tbl.get_text(min_idx + j)
+            if s_txt:
+                dst_tbl.set_text(used_end + j, s_txt)
+        dst_free_end[table_name] = used_end + span
+        for s_i in visited:
+            slice_cache[(table_name, s_i)] = used_end + (s_i - min_idx)
+        return used_end + entry_off
+
+    # Seed dst_free_end for Wave/Pulse/Filter/HR so existing dst instrument pointers (even to zeroed row 0) aren't clobbered
+    used_dst_insts = set(dst.get_used_instruments(scope="order", order="sorted", subsong=0))
+    if dst.instruments:
+        used_dst_insts.add(0)
+    for tname in ("Wave", "Pulse", "Filter", "Arp", "HR", "Tempo"):
+        dt = dst.get_table(tname)
+        if dt is not None:
+            min_end = 0
+            if tname == "Wave":
+                for di in used_dst_insts:
+                    if 0 <= di < len(dst.instruments) and len(dst.instruments[di].raw_bytes) >= 5:
+                        min_end = max(min_end, dst.instruments[di].wave_ptr + 1)
+            elif tname == "Pulse":
+                for di in used_dst_insts:
+                    if 0 <= di < len(dst.instruments) and len(dst.instruments[di].raw_bytes) >= 6:
+                        if (dst.instruments[di].raw_bytes[2] & 0x10) or dst.instruments[di].pulse_ptr:
+                            min_end = max(min_end, dst.instruments[di].pulse_ptr + 1)
+            elif tname == "Filter":
+                for di in used_dst_insts:
+                    if 0 <= di < len(dst.instruments) and len(dst.instruments[di].raw_bytes) >= 6:
+                        if (dst.instruments[di].raw_bytes[2] & 0x20) or dst.instruments[di].filter_ptr:
+                            min_end = max(min_end, dst.instruments[di].filter_ptr + 1)
+            elif tname == "HR":
+                for di in used_dst_insts:
+                    if 0 <= di < len(dst.instruments) and len(dst.instruments[di].raw_bytes) >= 3:
+                        if dst.instruments[di].raw_bytes[2] & 0x80:
+                            min_end = max(min_end, (dst.instruments[di].raw_bytes[2] & 0x0F) + 1)
+            dst_free_end[tname] = _table_used_end(dt, extra_min_end=min_end)
 
     # 1. Merge Commands table rows referenced by Cxx effects in src's active subsong
     cmd_remap: dict[int, int] = {}
     dst_cmd_tbl = dst._get_commands_table()
     src_cmd_tbl = src._get_commands_table()
-    if (
-        dst_cmd_tbl is not None
-        and src_cmd_tbl is not None
-        and dst_cmd_tbl.definition.column_count == src_cmd_tbl.definition.column_count
-    ):
+    if dst_cmd_tbl is not None and src_cmd_tbl is not None:
+        if dst_cmd_tbl.definition.column_count != src_cmd_tbl.definition.column_count:
+            raise ValueError(
+                f"SF2 Commands table column mismatch during concatenation: "
+                f"{dst_cmd_tbl.definition.column_count} != {src_cmd_tbl.definition.column_count}."
+            )
         used_src_cmds: set[int] = set()
         for ol in src.order_lists[src_sub_idx]:
             for st in ol.steps:
@@ -1638,10 +1819,24 @@ def _merge_sf2_assets(
             for i in range(len(dst_cmd_tbl.rows))
             if i not in used_dst_cmds and not any(dst_cmd_tbl.rows[i])
         ]
+        is_drv11 = dst.driver_version[0] == 11 and dst_cmd_tbl.definition.column_count >= 3
+        can_td = is_drv11 and dst.driver_version[1] >= 2
         for old_c in sorted(used_src_cmds):
             if not (0 <= old_c < len(src_cmd_tbl.rows)):
                 continue
             s_row = list(src_cmd_tbl.rows[old_c])
+            if is_drv11:
+                op = s_row[0] & 0x0F
+                if op == 0x03:
+                    s_row[2] = _relocate_table_slice("Arp", s_row[2], "arp")
+                elif op == 0x0A:
+                    s_row[2] = _relocate_table_slice("Filter", s_row[2], "jump_col1")
+                elif op == 0x0B:
+                    s_row[2] = _relocate_table_slice("Wave", s_row[2], "jump_col1")
+                elif op == 0x0C:
+                    s_row[2] = _relocate_table_slice("Pulse", s_row[2], "jump_col1")
+                elif op == 0x0D and can_td:
+                    s_row[2] = _relocate_table_slice("Tempo", s_row[2], "tempo")
             match_c = next(
                 (i for i in sorted(used_dst_cmds) if 0 <= i < len(dst_cmd_tbl.rows) and dst_cmd_tbl.rows[i] == s_row),
                 None,
@@ -1659,18 +1854,41 @@ def _merge_sf2_assets(
             used_dst_cmds.add(new_c)
             cmd_remap[old_c] = new_c
 
-    # 2. Merge referenced instruments into free empty slots
-    used_dst_insts = set(dst.get_used_instruments(scope="order", order="sorted", subsong=0))
+    # 2. Relocate sound-table pointers for referenced src instruments, THEN deduplicate/merge into free empty slots
     free_insts = [
         i
         for i, inst in enumerate(dst.instruments)
         if i not in used_dst_insts and inst.is_empty()
     ]
     remap: dict[int, int] = {}
+    drv_major = dst.driver_version[0]
+    src_pulse_tbl = src.get_table("Pulse")
+    src_filter_tbl = src.get_table("Filter")
     for old_i in used_src:
         if not (0 <= old_i < len(src.instruments)):
             continue
         ic = src.instruments[old_i].copy()
+        rb = ic.raw_bytes
+        if drv_major == 11 and len(rb) >= 6:
+            # Wave pointer (byte 5)
+            rb[5] = _relocate_table_slice("Wave", rb[5], "jump_col1")
+            # Pulse pointer (byte 4) when pulse flag (bit 4) or non-zero ptr or non-empty Pulse[0]
+            if src_pulse_tbl is not None and (
+                (rb[2] & 0x10) or rb[4] != 0 or (rb[4] < len(src_pulse_tbl.rows) and any(src_pulse_tbl.rows[rb[4]]))
+            ):
+                rb[4] = _relocate_table_slice("Pulse", rb[4], "jump_col1")
+            # Filter pointer (byte 3) when filter flag (bit 5) or non-zero ptr or non-empty Filter[0]
+            if src_filter_tbl is not None and (
+                (rb[2] & 0x20) or rb[3] != 0 or (rb[3] < len(src_filter_tbl.rows) and any(src_filter_tbl.rows[rb[3]]))
+            ):
+                rb[3] = _relocate_table_slice("Filter", rb[3], "jump_col1")
+            # Hard Restart table index (low nibble of byte 2) when HR bit (0x80) is set
+            if (rb[2] & 0x80) and src.get_table("HR") is not None and dst.get_table("HR") is not None:
+                hr_new = _relocate_table_slice("HR", rb[2] & 0x0F, "single_row")
+                rb[2] = (rb[2] & 0xF0) | (hr_new & 0x0F)
+        elif drv_major in (15, 16) and len(rb) >= 5 and src.get_table("Wave") is not None:
+            rb[4] = _relocate_table_slice("Wave", rb[4], "jump_col1")
+
         if deduplicate:
             match_i = next(
                 (
@@ -1690,12 +1908,19 @@ def _merge_sf2_assets(
         used_dst_insts.add(new_i)
         remap[old_i] = new_i
 
-    # Sync merged instrument & command table texts into dst.table_list and dst.auxiliary.table_texts
+    # Sync merged instrument rows & table texts into dst.table_list and dst.auxiliary.table_texts
     dst_inst_tbl = dst._get_instrument_table()
     if dst_inst_tbl is not None:
+        n_cols = dst_inst_tbl.definition.column_count
         for idx_i, inst_obj in enumerate(dst.instruments):
+            if idx_i < len(dst_inst_tbl.rows):
+                r_padded = inst_obj.raw_bytes[:n_cols] + [0] * max(0, n_cols - len(inst_obj.raw_bytes))
+                dst_inst_tbl.rows[idx_i] = list(r_padded)
+                inst_obj.raw_bytes = dst_inst_tbl.rows[idx_i]
             if inst_obj.name or idx_i < len(dst_inst_tbl.row_texts):
                 dst_inst_tbl.set_text(idx_i, inst_obj.name)
+        dst._orig_inst_rows = [r[:] for r in dst_inst_tbl.rows]
+        dst._orig_inst_names = [inst.name for inst in dst.instruments]
     for tbl_obj in dst.table_list:
         if tbl_obj.row_texts:
             tid_t = tbl_obj.definition.table_id
@@ -2456,6 +2681,23 @@ def _simulate_section_groove_end_state(song: Song, sub_idx: int) -> tuple[bool, 
     return False, None, 0
 
 
+def _scale_furnace_vtempo(vtn: int, vtd: int) -> tuple[int, int]:
+    """Scale Furnace ``virtual_tempo_num/den`` into ``1..255`` preserving exact ratio and high Bresenham precision."""
+    n = max(1, vtn)
+    d = max(1, vtd)
+    if n <= 0xFF and d <= 0xFF:
+        return n, d
+    g = math.gcd(n, d)
+    rn = n // g
+    rd = d // g
+    if rn > 0xFF or rd > 0xFF:
+        raise ValueError(
+            f"Cannot represent Furnace virtual tempo {vtn}/{vtd} via FDxx/FExx (range 1..255) during concatenation."
+        )
+    scale = 0xFF // max(rn, rd)
+    return rn * scale, rd * scale
+
+
 def _inject_section_tempo_init(
     out: Song,
     out_sub: Subsong,
@@ -2559,15 +2801,7 @@ def _inject_section_tempo_init(
             tgt_vtd = max(1, cur_sub.virtual_tempo_den)
             if tgt_vtn * max(1, prev_vtd) != max(1, prev_vtn) * tgt_vtd:
                 was_scaled = tgt_vtn > 0xFF or tgt_vtd > 0xFF or prev_vtn > 0xFF or prev_vtd > 0xFF
-                if tgt_vtn > 0xFF or tgt_vtd > 0xFF:
-                    g_vt = math.gcd(tgt_vtn, tgt_vtd)
-                    tgt_vtn //= g_vt
-                    tgt_vtd //= g_vt
-                if tgt_vtn > 0xFF or tgt_vtd > 0xFF:
-                    raise ValueError(
-                        f"Cannot represent Furnace virtual tempo {cur_sub.virtual_tempo_num}/"
-                        f"{cur_sub.virtual_tempo_den} via FDxx/FExx (range 1..255) during concatenation."
-                    )
+                tgt_vtn, tgt_vtd = _scale_furnace_vtempo(tgt_vtn, tgt_vtd)
                 if was_scaled or tgt_vtn != prev_vtn:
                     effects_to_inject.append(Effect("FD", tgt_vtn))
                 if was_scaled or tgt_vtd != prev_vtd:
@@ -2837,6 +3071,14 @@ def _concat_goattracker(
                         if tr_probe is None or tr_probe.n_rows <= 0:
                             continue
                         c_probe = tr_probe.peek_cell(0)
+                        # In GT2, channels evaluate left-to-right: NEVER inject global F03..F7F to the
+                        # right of a channel that sets per-channel tempo F80..FFF (it would clobber it!).
+                        has_per_ch_tempo = any(
+                            fx.code.upper() == "F" and fx.param is not None and fx.param >= 0x80
+                            for fx in _nonnull_effects(c_probe.effects)
+                        )
+                        if has_per_ch_tempo:
+                            break
                         ok_probe, _ = _cell_has_free_effect_slot(out, out.subsongs[0], ch_try, c_probe, fx_spd)
                         if not ok_probe:
                             continue
@@ -2955,7 +3197,7 @@ def _concat_sf2(
         n_trows = len(tempo_tbl.rows)
         t_idx: int | None = None
         for i in range(n_trows - len(raw_pat) + 1):
-            if [tempo_tbl.rows[i + j][0] for j in range(len(raw_pat))] == raw_pat:
+            if [tempo_tbl.rows[i + j][0] if tempo_tbl.rows[i + j] else 0x7F for j in range(len(raw_pat))] == raw_pat:
                 t_idx = i
                 break
         if t_idx is None:
@@ -2989,7 +3231,29 @@ def _concat_sf2(
                 return ci
         return None
 
-    def _inject_sf2_row0_cmd(step_offsets: list[int], cmd_idx: int) -> None:
+    def _sf2_row0_has_tempo_cmd(step_offsets: list[int]) -> bool:
+        if out.driver_version[0] != 11 or out.driver_version[1] < 2:
+            return False
+        cmd_tbl = out._get_commands_table()
+        if cmd_tbl is None or cmd_tbl.definition.column_count < 3:
+            return False
+        for ch_c in range(n_ch):
+            if step_offsets[ch_c] >= len(out.order_lists[0][ch_c].steps):
+                continue
+            st_c = out.order_lists[0][ch_c].steps[step_offsets[ch_c]]
+            tr_c = pool.get(st_c.sequence)
+            if tr_c is None or tr_c.n_rows <= 0:
+                continue
+            c0 = tr_c._peek_fast(0)
+            if c0 is None:
+                continue
+            for fx in _nonnull_effects(c0.effects):
+                if fx.code.upper() == "C" and fx.param is not None and 0 <= fx.param < len(cmd_tbl.rows):
+                    if (cmd_tbl.rows[fx.param][0] & 0x0F) == 0x0D:
+                        return True
+        return False
+
+    def _inject_sf2_row0_cmd(step_offsets: list[int], cmd_idx: int) -> bool:
         fx = Effect("C", cmd_idx)
         for ch_try in range(n_ch):
             if step_offsets[ch_try] >= len(out.order_lists[0][ch_try].steps):
@@ -3015,10 +3279,58 @@ def _concat_sf2(
             fxs.insert(0, fx)
             upd.effects = tuple(fxs[:2])
             tr0.set_cell(0, upd)
-            return
+            return True
+        return False
+
+    def _simulate_out_tempo_end(start_steps: list[int], init_t_idx: int, init_phase: int) -> tuple[int, tuple[int, ...], int]:
+        """Advance SF2 global tempo state across ``out`` rows from ``start_steps`` to current end."""
+        tempo_tbl = out.get_table("Tempo")
+        t_rows = [r[0] if r else 0x7F for r in tempo_tbl.rows] if (tempo_tbl is not None and tempo_tbl.rows) else [5, 0x7F]
+        n_t = len(t_rows)
+        cmd_tbl = out._get_commands_table()
+        can_td = (
+            out.driver_version[0] == 11
+            and out.driver_version[1] >= 2
+            and cmd_tbl is not None
+            and cmd_tbl.definition.column_count >= 3
+        )
+        c_rows = cmd_tbl.rows if (can_td and cmd_tbl is not None) else []
+
+        t_start = init_t_idx % n_t
+        cur_g = out.get_tempo_groove(start_idx=t_start)
+        phase = init_phase % max(1, len(cur_g))
+        # Build flat per-channel row stream for the slice [start_steps .. end]
+        ch_streams: list[list[Cell | None]] = []
+        for ch_i in range(n_ch):
+            stream: list[Cell | None] = []
+            for st in out.order_lists[0][ch_i].steps[start_steps[ch_i] :]:
+                tr = pool.get(st.sequence)
+                nr = tr.n_rows if tr is not None else out.subsongs[0].n_rows
+                if tr is None:
+                    stream.extend([None] * nr)
+                else:
+                    for r_i in range(nr):
+                        stream.append(tr._peek_fast(r_i))
+            ch_streams.append(stream)
+        total_rows = max((len(s) for s in ch_streams), default=0)
+        for row_i in range(total_rows):
+            if can_td:
+                for ch_i in range(n_ch):
+                    if row_i < len(ch_streams[ch_i]):
+                        cell = ch_streams[ch_i][row_i]
+                        if cell is not None and cell.effects:
+                            for fx in _nonnull_effects(cell.effects):
+                                if fx.code.upper() == "C" and fx.param is not None and 0 <= fx.param < len(c_rows):
+                                    if (c_rows[fx.param][0] & 0x0F) == 0x0D:
+                                        t_start = c_rows[fx.param][2] % n_t
+                                        cur_g = out.get_tempo_groove(start_idx=t_start)
+                                        phase = 0
+            phase = (phase + 1) % max(1, len(cur_g))
+        return t_start, cur_g, phase
 
     _pad_section_rows([0] * n_ch)
-    prev_groove = out.get_tempo_groove(subsong=0)
+    prev_t_idx = out._initial_tempo_index(0)
+    prev_t_idx, prev_groove, prev_phase = _simulate_out_tempo_end([0] * n_ch, prev_t_idx, 0)
     last_step_offsets = [0] * n_ch
 
     for k in range(1, len(songs)):
@@ -3028,10 +3340,12 @@ def _concat_sf2(
         ctx = _merge_assets(out, src, src_idx, deduplicate_instruments=deduplicate_instruments)
 
         if gap_orders > 0:
+            gap_start = [len(out.order_lists[0][ch].steps) for ch in range(n_ch)]
             gap_sid = _get_silent_seq(out.subsongs[0].n_rows)
             for ch in range(n_ch):
                 for _ in range(gap_orders):
                     out.order_lists[0][ch].steps.append(SF2OrderStep(sequence=gap_sid, transpose=0))
+            prev_t_idx, prev_groove, prev_phase = _simulate_out_tempo_end(gap_start, prev_t_idx, prev_phase)
 
         sec_start_steps = [len(out.order_lists[0][ch].steps) for ch in range(n_ch)]
         last_step_offsets = list(sec_start_steps)
@@ -3062,11 +3376,22 @@ def _concat_sf2(
         _pad_section_rows(sec_start_steps)
 
         cur_groove = src.get_tempo_groove(subsong=src_idx)
-        if preserve_tempo and cur_groove != prev_groove:
+        needs_tempo = (cur_groove != prev_groove) or (len(cur_groove) > 1 and prev_phase != 0)
+        if preserve_tempo and needs_tempo and not _sf2_row0_has_tempo_cmd(sec_start_steps):
             cmd_i = _alloc_sf2_tempo_cmd(cur_groove)
-            if cmd_i is not None:
-                _inject_sf2_row0_cmd(sec_start_steps, cmd_i)
-        prev_groove = cur_groove
+            if cmd_i is None:
+                raise ValueError(
+                    f"Cannot preserve SF2 tempo {prev_groove} (phase {prev_phase}) -> {cur_groove} at song[{k}]: "
+                    f"driver {out.driver_name!r} (v{out.driver_version[0]}.{out.driver_version[1]:02d}) "
+                    "lacks Driver 11.02+ Td tempo-program support or its Tempo/Commands table is full."
+                )
+            if not _inject_sf2_row0_cmd(sec_start_steps, cmd_i):
+                raise ValueError(
+                    f"Cannot preserve SF2 tempo {prev_groove} -> {cur_groove} at song[{k}]: "
+                    "all channels at row 0 of this section already hold a Cxx command."
+                )
+
+        prev_t_idx, prev_groove, prev_phase = _simulate_out_tempo_end(sec_start_steps, prev_t_idx, prev_phase)
 
         if k == len(songs) - 1:
             for ch in range(n_ch):
@@ -4399,6 +4724,26 @@ def _concat_order_matrix_songs(
                         out_jumps[slot] = next_start
 
     if preserve_tempo:
+        if fmt == "fur":
+            from .formats.furnace.blocks import FurnaceSubsong
+
+            if isinstance(out_sub, FurnaceSubsong) and (
+                out_sub.virtual_tempo_num > 0xFF or out_sub.virtual_tempo_den > 0xFF
+            ):
+                base_n = max(1, out_sub.virtual_tempo_num)
+                base_d = max(1, out_sub.virtual_tempo_den)
+                has_vtempo_change = any(
+                    isinstance(sub_k, FurnaceSubsong)
+                    and max(1, sub_k.virtual_tempo_num) * base_d != base_n * max(1, sub_k.virtual_tempo_den)
+                    for _, sub_k in resolved_subs[1:]
+                )
+                if has_vtempo_change:
+                    # Normalize header virtual tempo into 1..255 matching FDxx/FExx loop-wrap
+                    # so Furnace's Bresenham tempoAccum never spikes on Frame 0.
+                    sn, sd = _scale_furnace_vtempo(base_n, base_d)
+                    out_sub.virtual_tempo_num = sn
+                    out_sub.virtual_tempo_den = sd
+
         def _advance_fur_speed_count(sec_idx: int, s_start_ord: int, entry_sc: int) -> int:
             if fmt != "fur":
                 return entry_sc

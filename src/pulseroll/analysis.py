@@ -243,7 +243,7 @@ def get_loop_info(
 ) -> LoopInfo:
     """Compute exact intro duration, loop duration, loop target, and termination reason for ``song``.
 
-    :param song: Loaded :class:`~pulseroll.song.Song` instance (any of the 10 supported formats).
+    :param song: Loaded :class:`~pulseroll.song.Song` instance (any of the 14 supported formats).
     :param subsong: 0-based subsong index (defaults to ``song.current_subsong``).
     :param max_steps: Maximum visited rows safety bound before raising :exc:`RuntimeError`.
     :param start_order: Optional 0-based order index overriding ``subsong.start_order``.

@@ -97,5 +97,5 @@ as `.txt`, `.nfo`, `file_id.diz`, and `__MACOSX`, rejecting multi-module `.zip` 
 
 Canonical `detect_format()` / `ProbeResult.detected_format` identifiers are: `"fur"`, `"ftm"`,
 `"ahx"`, `"hvl"`, `"dmf"`, `"vt2"`, `"goattracker"`, `"btm"`, `"rad"`, `"a2m"`, `"lsdj"`,
-`"uge"`, and `"arkos"`.
+`"uge"`, `"arkos"`, and `"sf2"`.
 For `FTMSong`, valid `variant` values are `"ftm"`, `"0cc"`, and `"dn"`.

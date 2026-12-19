@@ -1,8 +1,8 @@
-"""Reproducible micro-benchmark suite across all 13 pulseroll formats.
+"""Reproducible micro-benchmark suite across all 14 pulseroll formats.
 
 Measures median and p95 wall-clock latency (``time.perf_counter``), peak Python
 heap allocation (``tracemalloc``), and a deterministic output digest for every
-core operation across all 13 supported tracker formats using bundled fixtures
+core operation across all 14 supported tracker formats using bundled fixtures
 and deterministic synthetic stress modules (zero external dependencies).
 
 Usage::
@@ -58,6 +58,7 @@ from pulseroll import (  # noqa: E402
     GoatInstrument,
     GoatTrackerSong,
     HVLSong,
+    SF2Song,
     LSDJInstrument,
     LSDJSong,
     PListEntry,
@@ -92,6 +93,7 @@ ALL_FORMATS: tuple[str, ...] = (
     "lsdj",
     "uge",
     "arkos",
+    "sf2",
 )
 
 ALL_OPS: tuple[str, ...] = (
@@ -360,6 +362,20 @@ def _build_stress_arkos() -> bytes:
     return song.to_bytes()
 
 
+def _build_stress_sf2() -> bytes:
+    song = SF2Song(n_rows=32, pal=True, tempo_ticks=6)
+    song.title = "BenchSF2"
+    cmds = song.get_table("Commands")
+    if cmds is not None:
+        cmds.set_row(0, [0x01, 0x03, 0x04])
+        cmds.set_row(1, [0x03, 0x01, 0x00])
+    notes = ("C-3", "D-3", "E-3", "G-3", "A-3", "C-4")
+    for ch in range(3):
+        for r in range(0, 32, 2):
+            song.set_note(0, r, ch, notes[(ch + r) % len(notes)], instrument=0, effect="C00")
+    return song.to_bytes()
+
+
 def _build_large_uncompressed_fur() -> bytes:
     """2 MiB uncompressed Furnace module for bounded-header probe benchmarking."""
     song = FurnaceSong(n_rows=16, title="LargeProbeFur", compressed=False)
@@ -369,7 +385,7 @@ def _build_large_uncompressed_fur() -> bytes:
 
 
 def _build_fixtures() -> dict[str, FormatFixture]:
-    # Pair deterministic stress payloads (and large probe payloads) across all 13 formats.
+    # Pair deterministic stress payloads (and large probe payloads) across all 14 formats.
     builders: list[tuple[str, str, Callable[[], bytes], tuple[str, ...], str, str]] = [
         ("fur", "bench.fur", _build_stress_fur, ("0481", "0906", "0B01", "0D00", "F096"), "F-4", "0442"),
         ("ftm", "bench.ftm", _build_stress_ftm, ("442", "F06", "B01", "D00", "A12"), "F-4", "432"),
@@ -384,6 +400,7 @@ def _build_fixtures() -> dict[str, FormatFixture]:
         ("lsdj", "bench.lsdsng", _build_stress_lsdj, ("C37", "E08", "G00", "H00", "T80", "V42"), "F-4", "V32"),
         ("uge", "bench.uge", _build_stress_uge, ("037", "308", "C0C", "F06", "B01", "D01"), "F-4", "C0A"),
         ("arkos", "bench.aks", _build_stress_arkos, ("V00C", "A037", "P010", "G008", "L000"), "F-4", "V00A"),
+        ("sf2", "bench.sf2", _build_stress_sf2, ("C00", "C01", "L00"), "F-4", "C01"),
     ]
     out: dict[str, FormatFixture] = {}
     for key, fname, fn, sample_fx, edit_note, edit_fx in builders:
@@ -617,7 +634,7 @@ def _parse_csv_arg(values: list[str] | None, allowed: tuple[str, ...], label: st
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reproducible micro-benchmark suite across all 13 pulseroll formats.")
+    parser = argparse.ArgumentParser(description="Reproducible micro-benchmark suite across all 14 pulseroll formats.")
     parser.add_argument("--format", action="append", help=f"Filter formats (comma-separated: {', '.join(ALL_FORMATS)})")
     parser.add_argument("--op", action="append", help=f"Filter operations (comma-separated: {', '.join(ALL_OPS)})")
     parser.add_argument("--repeats", type=int, default=5, help="Timed iterations per case (default: 5)")

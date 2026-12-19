@@ -124,7 +124,14 @@ class Cell:
         )
 
     def __repr__(self) -> str:
-        special = {"": "---", "off": "===", "cut": "^^^", "release": "~~~", "macro_release": "==~"}
+        special = {
+            "": "---",
+            "off": "===",
+            "cut": "^^^",
+            "release": "~~~",
+            "macro_release": "==~",
+            "keyon": "+++",
+        }
         note_s = special.get(self.note, self.note.ljust(3))
         ins_s = "--" if self.instrument is None else f"{self.instrument:02X}"
         vol_s = "--" if self.volume is None else f"{self.volume:02X}"

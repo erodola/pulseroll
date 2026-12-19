@@ -96,7 +96,7 @@ song.remove_unused_instruments()
 
 ## Per-Format Creation & Editing Quick Reference
 
-All 13 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
+All 14 `Song` subclasses can be constructed directly from scratch with format-native defaults. Because `pulseroll` stays faithful to each tracker's wire model, note syntax, effect widths, volume columns, and order rules vary by format:
 
 | Class | Key `__init__` kwargs | Effect Width & Example | Allowed Special Notes | Cell Volume | Key Format Constraints |
 |---|---|---|---|---|---|
@@ -197,6 +197,37 @@ chip2.set_note(0, 0, 0, "G-4", instrument=0, volume=14)
 vt2.second_chip = chip2
 ```
 
+**SID Factory II (`.sf2`)** — author from an official C64 driver binary for real hardware playback:
+
+> **Important:** `SF2Song()` constructs a self-contained structural container with a minimal silent `RTS` 6502 stub (for offline analysis, editing, MIDI/HTML export, and unit tests). To author a `.sf2` file that actually produces sound on a Commodore 64 or emulator, start from an official SID Factory II driver binary (for example `sf2driver11_05.prg` shipped with SID Factory II) so the embedded 6502 playroutine is preserved intact:
+
+```python
+from pulseroll import SF2OrderList, SF2OrderStep, SF2Song, load_song
+
+# For real C64 audio, start from an official driver binary:
+# sf2 = load_song("sf2driver11_05.prg")
+sf2 = SF2Song(n_rows=32, tempo_ticks=6)
+sf2.title = "C64 Arp"
+
+# Configure Tempo table: each byte v != 0x7F lasts (v & 0x7F) + 1 frames per row; 0x7F loops
+tempo = sf2.get_table("Tempo")
+tempo.set_row(0, [5])     # 6 frames/row
+tempo.set_row(1, [0x7F])  # loop to start_idx
+
+# Configure Commands table (Driver 11: [opcode, param1, param2]) and per-channel sequences
+cmds = sf2.get_table("Commands")
+cmds.set_row(0, [0x01, 0x03, 0x04])  # vibrato
+sf2.set_note(0, 0, 0, "C-4", instrument=0, effect="C00")
+sf2.set_note(0, 4, 0, "E-4", effect="L00")  # per-row tie/legato (cannot combine with instrument)
+sf2.set_note(0, 8, 0, "off")                # gate off (---)
+sf2.set_note(0, 12, 0, "keyon")             # gate on (+++)
+
+# Inspect or replace native per-channel order lists (signed transposes -32..+93, loop or stop)
+sf2.set_order_list(0, SF2OrderList(steps=[SF2OrderStep(0, transpose=0), SF2OrderStep(0, transpose=+12)], loop_step=0))
+# Note: speed_multiplier is a runtime playback setting and is not persisted in .sf2 PRG wire headers.
+sf2.save("c64_arp.sf2")
+```
+
 ### Concert A4 (`440 Hz`) & Octave Conventions by Format
 
 Because `pulseroll` preserves each tracker's native note labels on cells while resolving **true acoustic sounding pitch** in `NoteEvent.midi_note` and `to_midi()`, concert `A4 = 440 Hz` (`MIDI 69`) maps to different tracker octaves across formats (see [Hardware Sounding-Pitch & Percussion Parity](timing.md#hardware-sounding-pitch--percussion-parity) for the full chip table):
@@ -204,12 +235,12 @@ Because `pulseroll` preserves each tracker's native note labels on cells while r
 - **FamiTracker (`.ftm`/`.0cc`/`.dnm`) & Furnace (`.fur`) / DefleMask (`.dmf`) NES / VRC6 / MMC5 / HuC6280:** `A-3` = `440 Hz` (`MIDI 69`), `A-4` = `880 Hz` (`MIDI 81`) on 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280. 2A03 Triangle sounds one octave lower (`A-4` = `440 Hz`, `MIDI 69`), FamiTracker FDS sounds two octaves lower (`A-5` = `440 Hz`, `MIDI 69`), and Furnace/DMF FDS follows `A-3` = `440 Hz` (`+12 st`).
 - **Furnace (`.fur`) / DefleMask (`.dmf`) SN76489 (Sega PSG):** `A-2` = `440 Hz` (`MIDI 69`), `A-0` = `110 Hz` on tone channels (`+24` semitones relative to tracker notation; Noise and Neo Geo Pocket `T6W28` use `0` offset).
 - **hUGETracker (`.uge`), Little Sound DJ (`.lsdsng`/`.sav`), Arkos Tracker (`.aks`), and AdLib Tracker II (`.a2m`):** `A-5` = `440 Hz` (`MIDI 69`), `C-5` = Middle C (`MIDI 60`). On Game Boy DMG (`uge`, `lsdj`, `fur`, `dmf`), the Wave channel (`CH3`) additionally sounds 1 octave below the Pulse channels (`-12` semitones relative to tracker notation).
-- **Standard (`A-4 = 440 Hz`, `MIDI 69`):** AHX/HVL, GoatTracker 2, BambooTracker, RAD, and most non-SN76489/non-NES-Pulse Furnace/DMF chips (`YM2612`, `AY-3-8910`, `SID`, etc.). `VT2Song` depends on `note_table` and `chip_freq`.
+- **Standard (`A-4 = 440 Hz`, `MIDI 69`):** AHX/HVL, GoatTracker 2, SID Factory II, BambooTracker, RAD, and most non-SN76489/non-NES-Pulse Furnace/DMF chips (`YM2612`, `AY-3-8910`, `SID`, etc.). `VT2Song` depends on `note_table` and `chip_freq`.
 
 ## Multi-Subsong & Shared Track Pools
 
 - **Per-channel track banks** (Furnace, FamiTracker, DefleMask, BambooTracker): Each channel maintains its own `dict[int, Track]` indexed by `orders[order_idx, channel]` (read via `orders[order_idx, channel]` or `orders.get(order_idx, channel)` and written via `orders[order_idx, channel] = idx` or `orders.set(order_idx, channel, idx)`). Whole-pattern formats (Vortex Tracker II, RAD, AdLib Tracker II) project onto the same `OrderMatrix` interface with uniform per-row pattern indices (`[p] * n_channels`).
-- **Shared track pools** (AHX, HivelyTracker, GoatTracker 2): All channels and subsongs share a global track pool (`song.track_pool` in AHX/HVL with immutable empty track `0`; shared pattern pool in `GoatTrackerSong` paired with native per-channel `GoatOrderList` repeats and sticky transposes). In AHX/HVL, additional subsongs are `start_order` entry points into the shared `OrderMatrix`.
+- **Shared track pools** (AHX, HivelyTracker, GoatTracker 2, SID Factory II, hUGETracker): All channels and subsongs share a global track pool (`song.track_pool` in AHX/HVL with immutable empty track `0`; shared pattern/sequence pools in `GoatTrackerSong` and `SF2Song` paired with native per-channel `GoatOrderList`/`SF2OrderList` transposes and loop points; shared 64-row pattern pool in `UGESong`). In AHX/HVL, additional subsongs are `start_order` entry points into the shared `OrderMatrix`.
 
 ```python
 from pulseroll import HVLSong, Track
@@ -367,7 +398,7 @@ json_text = song.to_json(indent=2, sort_keys=True, include_timing=True)
 
 ## Standard MIDI File (SMF Type 1) Export
 
-Export any song across all 13 formats to Standard MIDI File (Type 1) bytes or directly to a file or
+Export any song across all 14 formats to Standard MIDI File (Type 1) bytes or directly to a file or
 writable binary stream via `Song.to_midi()` / `Song.save_midi()` (or `song_to_midi()` /
 `save_song_midi()`), using pure Python stdlib with zero external dependencies.
 
@@ -416,7 +447,7 @@ if not driver_report.ok:
 
 ## Optimization, Sync-Safe Stems & Song Concatenation
 
-Compact any module across all 13 formats without changing playback duration or note events via
+Compact any module across all 14 formats without changing playback duration or note events via
 `song.compact()` (in-place) or `optimize_song(song)` (returns a compacted copy plus a structured
 `CompactReport`), split multi-channel/multi-chip songs into sample-locked playable stems with
 `split_stems()` / `song.split_stems()`, and join compatible songs sequentially with
@@ -451,7 +482,7 @@ medley.save("medley.fur")
 
 ## Self-Contained Interactive HTML Reports
 
-Export any module across all 13 formats to a single portable, offline, XSS-safe `.html` file via
+Export any module across all 14 formats to a single portable, offline, XSS-safe `.html` file via
 `Song.to_html()` / `Song.save_html()` (or `song_to_html()` / `export_html_report()`). The generated
 report embeds all CSS, inline zoomable SVG piano roll (capped at `max_notes=8000` by default, or
 `--max-notes` on the CLI, including virtual channels such as Arkos Digidrums and VT2 TurboSound

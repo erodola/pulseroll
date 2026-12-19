@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `A2MSong`, and `LSDJSong`) override internal simulation hooks while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
+Most formats translate their native row effects into canonical `TimingEvent` records inside `Song._timing_setup(subsong_idx)` and delegate to `simulate()`, while formats with specialized per-channel or order-jump sequencers (`GoatTrackerSong`, `SF2Song`, `A2MSong`, and `LSDJSong`) override internal simulation hooks while exposing the exact same `PlaybackRowView` and `get_duration()` interface (all accepting keyword-only `start_order: int | None = None` to override `subsong.start_order`):
 
 ```python
 from pulseroll import load_song
@@ -37,7 +37,7 @@ for row in song.iter_playback_rows(subsong=0, include_cells=False, start_order=N
 `Song.iter_note_events(subsong=None, *, max_loops=1, max_seconds=None, max_steps=250_000, start_order=None, legato_mode="merge")` builds directly on the format's playback simulator and yields frozen `NoteEvent` objects in chronological `(start_seconds, channel)` order:
 
 - Captures `start_seconds`, `duration_seconds` (`end_seconds`), `start_tick`, `duration_ticks`, coordinates `(order_idx, row, channel)`, `chip`, transposed `note` and `midi_note`, resolved `instrument`/`volume` memory, triggering `effects`, `subsong`, `loop_iteration`, `is_legato`, and `end_reason` (`"next_note"`, `"legato"`, `"key_off"`, `"note_cut"`, `"release"`, `"song_end"`, or `"max_seconds"`).
-- Handles sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `EDx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `ECx`, `&3x`), delayed releases (`FCxx`, `E7xx`, `Lxx`, `0Sxx`), legato/tone-portamento continuations (`03xx`/`05xx`/`3xx`/`5xx`/`Gxx`/`3xxx`/`EAxx`, including FamiTracker sticky `3xx` and GoatTracker 2 `300`), 4-slot echo-buffer notes (`echo`/`^0..^3`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, and GoatTracker 2 sticky per-channel transposes.
+- Handles sub-row note delays (`EDxx`, `Gxx`, `0Gxx`, `EDx`, `&2x`), note cuts (`ECxx`, `Sxx`, `ESxx`, `ECx`, `&3x`), delayed releases (`FCxx`, `E7xx`, `Lxx`, `0Sxx`), legato/tone-portamento continuations (`03xx`/`05xx`/`3xx`/`5xx`/`Gxx`/`3xxx`/`EAxx`, including FamiTracker sticky `3xx`, GoatTracker 2 `300`, and SID Factory II per-row `L00`), 4-slot echo-buffer notes (`echo`/`^0..^3`), FTM instrument hold (`FTM_INST_HOLD`), AHX/HVL order transposes, GoatTracker 2 sticky per-channel transposes, and SID Factory II per-step orderlist transposes.
 - `subsong=None` defaults to `song.current_subsong`; pass `start_order` to render any hidden subsong discovered by `discover_subsongs()`.
 - `legato_mode="merge"` (default) keeps legato/tone-portamento continuations merged into the sounding note; `legato_mode="split"` closes the preceding note with `end_reason="legato"` and emits each slurred target pitch with `is_legato=True`.
 - On TurboSound dual-chip `VT2Song` modules, `VT2Song.iter_note_events(include_second_chip=True)` merges Chip 1 (channels `0..2`, `"AY-3-8910 #1"`) and Chip 2 (channels `3..5`, `"AY-3-8910 #2"`) chronologically; pass `include_second_chip=False` for Chip 1 alone.
@@ -236,7 +236,7 @@ assert [(d.is_declared, d.start_order) for d in discovered] == [(True, 0), (Fals
 
 ## Hardware Sounding-Pitch & Percussion Parity
 
-`NoteEvent.midi_note` (and `to_midi()`) reports **true acoustic sounding pitch** (ISO concert `A4 = 440 Hz = MIDI 69`) calibrated against hardware divider tables and reference renders across all 13 formats, while keeping `NoteEvent.note` as the unmodified tracker notation:
+`NoteEvent.midi_note` (and `to_midi()`) reports **true acoustic sounding pitch** (ISO concert `A4 = 440 Hz = MIDI 69`) calibrated against hardware divider tables and reference renders across all 14 formats, while keeping `NoteEvent.note` as the unmodified tracker notation:
 
 - **SN76489 / Sega PSG (`fur`, `dmf`)**: Tone channels (`0..2` on SMS, `6..8` on Genesis, `9..11` on Genesis Ext.) apply `+24` semitones (`A-4` -> MIDI `93`); Noise channels and Neo Geo Pocket `T6W28` (`0xBF`) apply `0` semitones.
 - **NES 2A03 & expansions (`ftm`, `fur`, `dmf`)**: 2A03 Pulse 1–2, VRC6 Pulse/Saw, MMC5 Pulse 1–2, and PC Engine HuC6280 apply `+12` semitones (`A-4 = 880 Hz` -> MIDI `81`); 2A03 Triangle stays `0` semitones (`A-4 = 440 Hz` -> MIDI `69`). FDS applies `-12` semitones in FamiTracker (`.ftm`) and `+12` semitones in Furnace (`.fur`) / DefleMask (`.dmf`), matching each tracker's native octave convention. FamiTracker 2A03 Noise (`0-#`..`F-#`) maps to MIDI `36..51`.

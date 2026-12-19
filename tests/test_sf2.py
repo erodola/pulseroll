@@ -256,7 +256,7 @@ def test_sf2_lint_midi_html_json_optimize_stems_concat() -> None:
         assert st.diff(SF2Song.from_bytes(st.to_bytes())) == []
 
     stems_chip = split_stems(dual, by="chip")
-    assert list(stems_chip.keys()) == ["SID #1", "SID #2"]
+    assert list(stems_chip.keys()) == ["MOS 8580 #1", "MOS 8580 #2"]
 
     # Concat: same tempo + different tempo (Driver 11.05 Td switch) + driver mismatch guard
     a = SF2Song(n_rows=16, tempo_ticks=6)
