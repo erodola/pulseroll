@@ -485,6 +485,8 @@ class LSDJSong(Song):
         volume: int | None | Any = UNSET,
         effect: Effect | str | None | Any = UNSET,
         column: int = 0,
+        effect_column: int | None = None,
+        if_occupied: Literal["replace", "overwrite", "free_column", "free_channel", "raise", "error"] = "replace",
         subsong: int | None = None,
     ) -> None:
         idx, _ = self._resolve_subsong(subsong)
@@ -503,6 +505,8 @@ class LSDJSong(Song):
                 volume=volume,
                 effect=effect,
                 column=column,
+                effect_column=effect_column,
+                if_occupied=if_occupied,
                 subsong=idx,
             )
         finally:
@@ -1195,7 +1199,9 @@ class LSDJSong(Song):
             or (len(data) >= 0x8140 and data[0x813E:0x8140] == b"jk")
         )
         if is_sav_candidate:
-            working, archived, active_slot, reserved_30 = parse_sav_bytes(data)
+            working, archived, active_slot, reserved_30 = parse_sav_bytes(
+                data, max_decompressed_bytes=self._max_decompressed_bytes
+            )
             self._container_format = "sav"
             self._active_project = active_slot
             self._sav_reserved_30 = reserved_30
@@ -1211,7 +1217,7 @@ class LSDJSong(Song):
             self.current_subsong = 0
             return
 
-        proj = parse_lsdsng_bytes(data)
+        proj = parse_lsdsng_bytes(data, max_decompressed_bytes=self._max_decompressed_bytes)
         self._container_format = "lsdsng"
         self._active_project = None
         self._sav_reserved_30 = b"\x00" * 30

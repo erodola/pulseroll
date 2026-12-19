@@ -76,6 +76,10 @@ __all__ = [
     "FUR_MACRO_PITCH",
     "FUR_MACRO_VOL",
     "FUR_MACRO_WAVE",
+    "FUR_MACRO_WS_I8",
+    "FUR_MACRO_WS_I16",
+    "FUR_MACRO_WS_I32",
+    "FUR_MACRO_WS_U8",
     "FurnaceInstrument",
     "FurnaceMacro",
     "FurnaceSample",
@@ -150,6 +154,12 @@ FUR_MACRO_EX10 = 21
 FUR_MACRO_FMS2 = 22
 FUR_MACRO_AMS2 = 23
 
+# Furnace INS2 ``MA`` macro word-size flags (bits 6..7 of ``FurnaceMacro.flags``)
+FUR_MACRO_WS_U8 = 0 << 6   # 0x00: unsigned 8-bit (0..255)
+FUR_MACRO_WS_I8 = 1 << 6   # 0x40: signed 8-bit (-128..127)
+FUR_MACRO_WS_I16 = 2 << 6  # 0x80: signed 16-bit (-32768..32767)
+FUR_MACRO_WS_I32 = 3 << 6  # 0xC0: signed 32-bit (-2147483648..2147483647)
+
 
 @dataclass(slots=True)
 class FMOperator:
@@ -210,6 +220,26 @@ class FurnaceMacro:
     speed: int = 1
     data: list[int] = field(default_factory=list)
     header_extra: bytes = b""
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.flags, int)
+            and not isinstance(self.flags, bool)
+            and ((self.flags >> 6) & 0x03) == 0
+            and isinstance(self.data, (list, tuple))
+            and self.data
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in self.data)
+        ):
+            lo = min(self.data)
+            hi = max(self.data)
+            if (lo < 0 or hi > 255) and (-0x80000000 <= lo and hi <= 0x7FFFFFFF):
+                if -128 <= lo and hi <= 127:
+                    ws_flag = FUR_MACRO_WS_I8
+                elif -32768 <= lo and hi <= 32767:
+                    ws_flag = FUR_MACRO_WS_I16
+                else:
+                    ws_flag = FUR_MACRO_WS_I32
+                self.flags = (self.flags & 0x3F) | ws_flag
 
     @property
     def word_size_code(self) -> int:
@@ -836,9 +866,36 @@ def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
             )
         if len(m.data) > 255:
             raise FormatError(f"Furnace macro length {len(m.data)} exceeds maximum (255).")
+        vals = [_req_int(v, "FurnaceMacro.data[]") for v in m.data]
         flags = _req_int(m.flags, "FurnaceMacro.flags")
+        ws_code = (flags >> 6) & 0x03
+        if vals:
+            lo = min(vals)
+            hi = max(vals)
+            if lo < -0x80000000 or hi > 0x7FFFFFFF:
+                raise FormatError(
+                    f"FurnaceMacro.data values ({lo}..{hi}) exceed signed 32-bit range."
+                )
+            if ws_code == 0 and (lo < 0 or hi > 255):
+                if -128 <= lo and hi <= 127:
+                    ws_code = 1
+                elif -32768 <= lo and hi <= 32767:
+                    ws_code = 2
+                else:
+                    ws_code = 3
+                flags = (flags & 0x3F) | (ws_code << 6)
+            elif ws_code == 1 and (lo < -128 or hi > 127):
+                raise FormatError(
+                    f"FurnaceMacro.data values ({lo}..{hi}) do not fit FUR_MACRO_WS_I8 (-128..127); "
+                    f"use FUR_MACRO_WS_I16 or FUR_MACRO_WS_I32."
+                )
+            elif ws_code == 2 and (lo < -32768 or hi > 32767):
+                raise FormatError(
+                    f"FurnaceMacro.data values ({lo}..{hi}) do not fit FUR_MACRO_WS_I16 (-32768..32767); "
+                    f"use FUR_MACRO_WS_I32."
+                )
         w.write_u8(m.code)
-        w.write_u8(len(m.data))
+        w.write_u8(len(vals))
         w.write_u8(_req_int(m.loop, "FurnaceMacro.loop") & 0xFF)
         w.write_u8(_req_int(m.release, "FurnaceMacro.release") & 0xFF)
         w.write_u8(_req_int(m.mode, "FurnaceMacro.mode") & 0xFF)
@@ -849,22 +906,18 @@ def _write_macro_feature(macros: list[FurnaceMacro]) -> bytes:
             w.write_bytes(bytes(m.header_extra))
             if len(m.header_extra) < extra_len:
                 w.write_zeros(extra_len - len(m.header_extra))
-        ws_code = (flags >> 6) & 0x03
         if ws_code == 0:
-            for v in m.data:
-                w.write_u8(_req_int(v, "FurnaceMacro.data[]") & 0xFF)
+            for iv in vals:
+                w.write_u8(iv)
         elif ws_code == 1:
-            for v in m.data:
-                iv = _req_int(v, "FurnaceMacro.data[]")
-                w.write_i8(max(-128, min(127, iv)))
+            for iv in vals:
+                w.write_i8(iv)
         elif ws_code == 2:
-            for v in m.data:
-                iv = _req_int(v, "FurnaceMacro.data[]")
-                w.write_i16le(max(-32768, min(32767, iv)))
+            for iv in vals:
+                w.write_i16le(iv)
         else:
-            for v in m.data:
-                iv = _req_int(v, "FurnaceMacro.data[]")
-                w.write_i32le(max(-0x80000000, min(0x7FFFFFFF, iv)))
+            for iv in vals:
+                w.write_i32le(iv)
     w.write_u8(0xFF)
     return w.to_bytes()
 

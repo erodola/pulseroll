@@ -93,6 +93,7 @@ def register() -> None:
             check_valid=is_valid_a2m,
             check_damaged=is_damaged_a2m,
             probe=probe_a2m,
+            probe_bounded=lambda path, data, cap: probe_a2m(path, data, max_decompressed_bytes=cap),
             factory=A2MSong,
             binary_prefixes=(b"_A2module_",),
         )

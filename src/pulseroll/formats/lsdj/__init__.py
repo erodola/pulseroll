@@ -207,6 +207,7 @@ def register() -> None:
             check_valid=is_valid_lsdj,
             check_damaged=is_damaged_lsdj,
             probe=probe_lsdj,
+            probe_bounded=lambda path, data, cap: probe_lsdj(path, data, max_decompressed_bytes=cap),
             factory=LSDJSong,
             might_match_head=_might_be_lsdj_head,
         )

@@ -162,13 +162,18 @@ def _peek_fur_header(data: bytes) -> tuple[bytes, bool] | None:
     return peek_magic_prefix(data, FURNACE_MAGIC, max_bytes=64)
 
 
-def _stream_zlib_fur_info_tag(data: bytes, info_ptr: int) -> tuple[bytes | None, str | None]:
+def _stream_zlib_fur_info_tag(
+    data: bytes,
+    info_ptr: int,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> tuple[bytes | None, str | None]:
     """Stream-inflate compressed Furnace payload in 64 KiB chunks to validate total size and read ``info_ptr``."""
     if info_ptr < 32:
         return None, f"Invalid Furnace info pointer {info_ptr} (< 32)."
-    if info_ptr + 8 > DEFAULT_MAX_DECOMPRESSED_BYTES:
+    if info_ptr + 8 > max_decompressed_bytes:
         return None, (
-            f"Furnace info pointer {info_ptr} exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES})."
+            f"Furnace info pointer {info_ptr} exceeds maximum allowed size ({max_decompressed_bytes})."
         )
     decompressor = zlib.decompressobj()
     total = 0
@@ -180,9 +185,9 @@ def _stream_zlib_fur_info_tag(data: bytes, info_ptr: int) -> tuple[bytes | None,
         while True:
             if chunk:
                 c_end = total + len(chunk)
-                if c_end > DEFAULT_MAX_DECOMPRESSED_BYTES:
+                if c_end > max_decompressed_bytes:
                     return None, (
-                        f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+                        f"Decompressed zlib payload exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
                     )
                 if len(tag_buf) < 4 and c_end > tag_start and total < tag_end:
                     lo = max(0, tag_start - total)
@@ -197,9 +202,9 @@ def _stream_zlib_fur_info_tag(data: bytes, info_ptr: int) -> tuple[bytes | None,
         return None, f"Invalid zlib stream: {exc}"
     if tail:
         c_end = total + len(tail)
-        if c_end > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        if c_end > max_decompressed_bytes:
             return None, (
-                f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+                f"Decompressed zlib payload exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
             )
         if len(tag_buf) < 4 and c_end > tag_start and total < tag_end:
             lo = max(0, tag_start - total)
@@ -213,21 +218,28 @@ def _stream_zlib_fur_info_tag(data: bytes, info_ptr: int) -> tuple[bytes | None,
     return bytes(tag_buf), None
 
 
-def _peek_fur_info_tag(data: bytes, hdr: bytes, compressed: bool, info_ptr: int) -> tuple[bytes | None, str | None]:
+def _peek_fur_info_tag(
+    data: bytes,
+    hdr: bytes,
+    compressed: bool,
+    info_ptr: int,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> tuple[bytes | None, str | None]:
     """Return ``(block_tag, error_or_None)`` at ``info_ptr``."""
     del hdr
     if info_ptr < 32:
         return None, f"Invalid Furnace info pointer {info_ptr} (< 32)."
     if not compressed:
-        if len(data) > DEFAULT_MAX_DECOMPRESSED_BYTES:
+        if len(data) > max_decompressed_bytes:
             return (
                 None,
-                f"Furnace module size ({len(data)} bytes) exceeds safety limit ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes).",
+                f"Furnace module size ({len(data)} bytes) exceeds safety limit ({max_decompressed_bytes} bytes).",
             )
         if info_ptr + 8 > len(data):
             return None, "Truncated Furnace file before INFO/INF2 block."
         return data[info_ptr : info_ptr + 4], None
-    return _stream_zlib_fur_info_tag(data, info_ptr)
+    return _stream_zlib_fur_info_tag(data, info_ptr, max_decompressed_bytes=max_decompressed_bytes)
 
 
 def is_valid_fur(data: bytes) -> bool:
@@ -248,7 +260,12 @@ def is_damaged_fur(data: bytes) -> bool:
     return peek_magic_prefix(data, FURNACE_MAGIC, max_bytes=32) is not None
 
 
-def probe_fur(path: str, data: bytes) -> ProbeResult:
+def probe_fur(
+    path: str,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> ProbeResult:
     """Lightweight probe for a Furnace ``.fur`` module using bounded streaming verification."""
     warnings: list[str] = []
     errors: list[str] = []
@@ -273,7 +290,9 @@ def probe_fur(path: str, data: bytes) -> ProbeResult:
         errors.append(f"Invalid Furnace info pointer {info_ptr} (< 32).")
         return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
 
-    block_tag, err = _peek_fur_info_tag(data, hdr, compressed, info_ptr)
+    block_tag, err = _peek_fur_info_tag(
+        data, hdr, compressed, info_ptr, max_decompressed_bytes=max_decompressed_bytes
+    )
     if err is not None or block_tag is None:
         errors.append(err or "Truncated Furnace file before INFO/INF2 block.")
         return ProbeResult(path, "fur", False, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
@@ -285,11 +304,15 @@ def probe_fur(path: str, data: bytes) -> ProbeResult:
     return ProbeResult(path, "fur", True, "FurnaceSong", tuple(warnings), tuple(errors), metadata)
 
 
-def _decompress_container(data: bytes) -> _ParsedContainer:
-    raw, compressed = decompress_if_zlib(data, magic=FURNACE_MAGIC)
-    if len(raw) > DEFAULT_MAX_DECOMPRESSED_BYTES:
+def _decompress_container(
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> _ParsedContainer:
+    raw, compressed = decompress_if_zlib(data, magic=FURNACE_MAGIC, max_output_bytes=max_decompressed_bytes)
+    if len(raw) > max_decompressed_bytes:
         raise FormatError(
-            f"Furnace module size ({len(raw)} bytes) exceeds safety limit ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+            f"Furnace module size ({len(raw)} bytes) exceeds safety limit ({max_decompressed_bytes} bytes)."
         )
     r = BinaryReader(raw)
     magic = r.read_bytes(16)
@@ -1094,9 +1117,14 @@ def _write_sng2(sub: FurnaceSubsong) -> bytes:
     return w.to_bytes()
 
 
-def load_furnace_into(song: FurnaceSong, data: bytes) -> None:
+def load_furnace_into(
+    song: FurnaceSong,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> None:
     """Parse a compressed or uncompressed Furnace ``.fur`` buffer into ``song``."""
-    container = _decompress_container(data)
+    container = _decompress_container(data, max_decompressed_bytes=max_decompressed_bytes)
     raw = container.raw
     version = container.version
     song.format_version = version
@@ -1106,9 +1134,9 @@ def load_furnace_into(song: FurnaceSong, data: bytes) -> None:
     info_tag, r = _block_at(raw, container.info_ptr, (b"INFO", b"INF2"), version=version)
 
     if info_tag == b"INF2":
-        _load_inf2(song, raw, r, version)
+        _load_inf2(song, raw, r, version, max_decompressed_bytes=max_decompressed_bytes)
     else:
-        _load_info(song, raw, r, version)
+        _load_info(song, raw, r, version, max_decompressed_bytes=max_decompressed_bytes)
 
 
 _COMPAT1_SPEC: tuple[tuple[int, int, str, bool], ...] = (
@@ -1414,7 +1442,14 @@ def _cflg_to_legacy_compat(
     return bytes(compat1), bytes(ext_compat), bytes(more_compat), has_unknown
 
 
-def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> None:
+def _load_inf2(
+    song: FurnaceSong,
+    raw: bytes,
+    r: BinaryReader,
+    version: int,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> None:
     song.title = r.read_cstr()
     song.author = r.read_cstr()
     song.system = r.read_cstr()
@@ -1458,7 +1493,7 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         check_alloc_bound(el_count, 4, max_bytes=4 * 1024 * 1024, what=f"INF2 element {el_type}")
         elements[el_type] = [r.read_u32le() for _ in range(el_count)]
 
-    budget = [DEFAULT_MAX_DECOMPRESSED_BYTES]
+    budget = [max_decompressed_bytes]
     tracker = _BlockRangeTracker()
 
     # 0x02: FLAG (strictly bounded to chip count and decode budget)
@@ -1578,7 +1613,14 @@ def _load_inf2(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
         song.unknown_elements.append((el_type, blocks))
 
 
-def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> None:
+def _load_info(
+    song: FurnaceSong,
+    raw: bytes,
+    r: BinaryReader,
+    version: int,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> None:
     time_base = r.read_u8()
     speed1 = r.read_u8()
     speed2 = r.read_u8()
@@ -1620,7 +1662,7 @@ def _load_info(song: FurnaceSong, raw: bytes, r: BinaryReader, version: int) -> 
     if not active_raw:
         raise FormatError("Furnace INFO header lists zero sound chips.")
 
-    budget = [DEFAULT_MAX_DECOMPRESSED_BYTES]
+    budget = [max_decompressed_bytes]
     tracker = _BlockRangeTracker()
     chips: list[FurnaceChip] = []
     raw_chip_to_modern_range: list[tuple[int, int]] = []

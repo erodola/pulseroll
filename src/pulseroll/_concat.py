@@ -1647,7 +1647,12 @@ def _merge_sf2_assets(
             return start_idx
 
         if table_name not in dst_free_end:
-            dst_free_end[table_name] = _table_used_end(dst_tbl)
+            end = _table_used_end(dst_tbl)
+            if kind == "jump_last" and 0 < end < n_dst:
+                prev_row = dst_tbl.rows[end - 1]
+                if prev_row and any(prev_row) and prev_row[0] != 0x7F:
+                    end += 1
+            dst_free_end[table_name] = end
         used_end = dst_free_end[table_name]
 
         if kind == "single_row":
@@ -1709,6 +1714,11 @@ def _merge_sf2_assets(
                     tgt = row[jump_col]
                     if 0 <= tgt < n_src and tgt not in visited:
                         stack.append(tgt)
+            elif not row or not any(row):
+                # All-zero halting row (e.g. Filter/Pulse program end): include this
+                # single halting row in the relocated slice and stop DFS so the
+                # program neither scans to row 255 nor falls through in dst.
+                continue
             elif cur + 1 < n_src:
                 stack.append(cur + 1)
 
@@ -1783,7 +1793,12 @@ def _merge_sf2_assets(
                     if 0 <= di < len(dst.instruments) and len(dst.instruments[di].raw_bytes) >= 3:
                         if dst.instruments[di].raw_bytes[2] & 0x80:
                             min_end = max(min_end, (dst.instruments[di].raw_bytes[2] & 0x0F) + 1)
-            dst_free_end[tname] = _table_used_end(dt, extra_min_end=min_end)
+            end = _table_used_end(dt, extra_min_end=min_end)
+            if tname in ("Wave", "Pulse", "Filter") and 0 < end < len(dt.rows):
+                prev_row = dt.rows[end - 1]
+                if prev_row and any(prev_row) and prev_row[0] != 0x7F:
+                    end += 1
+            dst_free_end[tname] = end
 
     # 1. Merge Commands table rows referenced by Cxx effects in src's active subsong
     cmd_remap: dict[int, int] = {}

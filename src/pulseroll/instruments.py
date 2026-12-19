@@ -116,12 +116,12 @@ def _read_instrument_source_bytes(
     *,
     filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-    max_raw_bytes: int | None = DEFAULT_MAX_INPUT_BYTES,
+    max_raw_bytes: int = DEFAULT_MAX_INPUT_BYTES,
     detected_container: list[str] | None = None,
 ) -> tuple[bytes, _containers.UnwrappedContainer | None, str]:
     """Read an instrument path/stream once, streaming compressed containers within ``max_decompressed_bytes``."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    raw_limit = None if max_raw_bytes is None else _containers.validate_max_input_bytes(max_raw_bytes)
+    raw_limit = _containers.validate_max_input_bytes(max_raw_bytes)
     _ensure_builtins_registered()
     name = _io.detection_name(source, filename)
     payload, unwrapped = _containers.read_unwrapped_source(

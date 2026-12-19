@@ -346,7 +346,7 @@ def test_106_2_probe_and_detect_bounded_read_on_huge_files(tmp_path: Path) -> No
 
     assert pr2.supported is False
     assert any("exceeds maximum allowed size" in e for e in pr2.errors)
-    assert fmt2 == "vt2"
+    assert fmt2 is None
     assert peak2 < 2 * 1024 * 1024
 
     # Non-seekable stream > 64 MiB stops cleanly at max_total_bytes without OOM

@@ -1104,7 +1104,7 @@ class A2MSong(Song):
         filename: str | os.PathLike[str] | None = None,
     ) -> None:
         data = self._read_source_bytes(source, filename=filename)
-        load_a2m_into(self, data)
+        load_a2m_into(self, data, max_decompressed_bytes=self._max_decompressed_bytes)
 
     def to_bytes(self) -> bytes:
         return serialize_a2m(self)

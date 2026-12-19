@@ -64,7 +64,9 @@ class FurnaceSong(Song):
         "asset_dirs_raw",
         "unknown_elements",
     })
+    _FLOAT32_DIFF_FIELDS = frozenset({"tuning", "master_volume"})
     _SUBSONG_DIFF_SKIP = frozenset()
+    _SUBSONG_FLOAT32_DIFF_FIELDS = frozenset({"tick_hz"})
 
     def __init__(
         self,
@@ -601,7 +603,7 @@ class FurnaceSong(Song):
         filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
-        load_furnace_into(self, raw)
+        load_furnace_into(self, raw, max_decompressed_bytes=self._max_decompressed_bytes)
 
     def to_bytes(self, *, format_version: int | None = None) -> bytes:
         return serialize_furnace(self, format_version=format_version)

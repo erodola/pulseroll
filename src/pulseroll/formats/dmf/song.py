@@ -491,7 +491,7 @@ class DMFSong(Song):
         filename: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = self._read_source_bytes(source, filename=filename)
-        load_dmf_into(self, raw)
+        load_dmf_into(self, raw, max_decompressed_bytes=self._max_decompressed_bytes)
 
     def to_bytes(self) -> bytes:
         return serialize_dmf(self)

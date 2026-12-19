@@ -6,7 +6,7 @@ import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from . import _containers, _io
 from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
@@ -59,6 +59,7 @@ class _FormatSpec:
 _INITIAL_PEEK_BYTES = 4096
 _EXTENDED_PEEK_BYTES = 65536
 _MAX_PROBE_READ_BYTES = DEFAULT_MAX_DECOMPRESSED_BYTES
+_UNSET_INPUT_LIMIT: Any = object()
 _REGISTRY: list[_FormatSpec] = []
 _BY_NAME: dict[str, _FormatSpec] = {}
 _BUILTINS_LOADED: bool = False
@@ -347,9 +348,9 @@ def _detect_format_stream(
     )
     if matched_bounded:
         return matched_bounded[0].name
-    if insp.error is not None:
+    if insp.error is not None or insp.exceeded:
         return None
-    if insp.exceeded or not insp.is_complete:
+    if not insp.is_complete:
         _ensure_builtins_registered()
         for spec in _REGISTRY:
             if spec.check_damaged(insp.data):
@@ -368,7 +369,7 @@ def detect_format(
     *,
     filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-    max_input_bytes: int | None = None,
+    max_input_bytes: int = _UNSET_INPUT_LIMIT,
 ) -> str | None:
     """Detect chip-tracker module format from a path or readable binary stream.
 
@@ -379,7 +380,11 @@ def detect_format(
     precedence over ``stream.name``.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    raw_limit = _MAX_PROBE_READ_BYTES if max_input_bytes is None else _containers.validate_max_input_bytes(max_input_bytes)
+    raw_limit = (
+        _MAX_PROBE_READ_BYTES
+        if max_input_bytes is _UNSET_INPUT_LIMIT
+        else _containers.validate_max_input_bytes(max_input_bytes)
+    )
     name = _io.detection_name(source, filename)
 
     if not _io.is_reader(source):
@@ -493,7 +498,7 @@ def probe_file(
     *,
     filename: str | os.PathLike[str] | None = None,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-    max_input_bytes: int | None = None,
+    max_input_bytes: int = _UNSET_INPUT_LIMIT,
 ) -> ProbeResult:
     """Inspect a module file or binary stream without performing a full load.
 
@@ -503,7 +508,11 @@ def probe_file(
     seekable streams.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
-    raw_limit = _MAX_PROBE_READ_BYTES if max_input_bytes is None else _containers.validate_max_input_bytes(max_input_bytes)
+    raw_limit = (
+        _MAX_PROBE_READ_BYTES
+        if max_input_bytes is _UNSET_INPUT_LIMIT
+        else _containers.validate_max_input_bytes(max_input_bytes)
+    )
     name = _io.detection_name(source, filename)
     if _io.is_reader(source):
         display = _io.stream_name(source, filename)

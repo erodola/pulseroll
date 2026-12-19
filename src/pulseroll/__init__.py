@@ -5,10 +5,11 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.8.3"
+__version__ = "1.8.4"
 
 if TYPE_CHECKING:
     from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
+    from ._containers import DEFAULT_MAX_ZIP_CD_BYTES, DEFAULT_MAX_ZIP_ENTRIES
     from .analysis import (
         DiscoveredSubsong,
         LoopInfo,
@@ -270,6 +271,10 @@ if TYPE_CHECKING:
         FUR_MACRO_PITCH,
         FUR_MACRO_VOL,
         FUR_MACRO_WAVE,
+        FUR_MACRO_WS_I8,
+        FUR_MACRO_WS_I16,
+        FUR_MACRO_WS_I32,
+        FUR_MACRO_WS_U8,
         FurnaceChip,
         FurnaceInstrument,
         FurnaceMacro,
@@ -434,6 +439,7 @@ if TYPE_CHECKING:
 
 _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "._binary": ("DEFAULT_MAX_DECOMPRESSED_BYTES", "DEFAULT_MAX_INPUT_BYTES"),
+    "._containers": ("DEFAULT_MAX_ZIP_CD_BYTES", "DEFAULT_MAX_ZIP_ENTRIES"),
     ".analysis": (
         "DiscoveredSubsong",
         "LoopInfo",
@@ -692,6 +698,10 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "FUR_MACRO_PITCH",
         "FUR_MACRO_VOL",
         "FUR_MACRO_WAVE",
+        "FUR_MACRO_WS_I8",
+        "FUR_MACRO_WS_I16",
+        "FUR_MACRO_WS_I32",
+        "FUR_MACRO_WS_U8",
         "FurnaceChip",
         "FurnaceInstrument",
         "FurnaceMacro",
@@ -878,6 +888,8 @@ __all__ = [
     "DEFAULT_LSDJ_TEMPO",
     "DEFAULT_MAX_DECOMPRESSED_BYTES",
     "DEFAULT_MAX_INPUT_BYTES",
+    "DEFAULT_MAX_ZIP_CD_BYTES",
+    "DEFAULT_MAX_ZIP_ENTRIES",
     "DEFAULT_SF2_NTSC_HZ",
     "DEFAULT_SF2_PAL_HZ",
     "DEFAULT_SF2_SEQUENCE_ROWS",
@@ -989,6 +1001,10 @@ __all__ = [
     "FUR_MACRO_PITCH",
     "FUR_MACRO_VOL",
     "FUR_MACRO_WAVE",
+    "FUR_MACRO_WS_I8",
+    "FUR_MACRO_WS_I16",
+    "FUR_MACRO_WS_I32",
+    "FUR_MACRO_WS_U8",
     "INST_2A03",
     "INST_FDS",
     "INST_N163",

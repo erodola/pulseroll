@@ -475,15 +475,35 @@ class Song(ABC):
         volume: int | None | Any = UNSET,
         effect: Effect | str | None | Any = UNSET,
         column: int = 0,
+        effect_column: int | None = None,
+        if_occupied: Literal["replace", "overwrite", "free_column", "free_channel", "raise", "error"] = "replace",
         subsong: int | None = None,
     ) -> None:
         """Write a note (and optionally instrument, volume, and one effect column) at ``(order_idx, row, channel)``."""
+        _policy_map: dict[str, Literal["replace", "free_column", "free_channel", "raise"]] = {
+            "replace": "replace",
+            "overwrite": "replace",
+            "free_column": "free_column",
+            "free_channel": "free_channel",
+            "raise": "raise",
+            "error": "raise",
+        }
+        if if_occupied not in _policy_map:
+            raise ValueError(
+                f"Invalid if_occupied policy {if_occupied!r}; expected 'replace'/'overwrite', "
+                "'free_column', 'free_channel', or 'raise'/'error'."
+            )
+        policy = _policy_map[if_occupied]
+        if effect_column is not None and column != 0:
+            raise ValueError("Pass either 'column' or 'effect_column', not both.")
+        eff_col = column if effect_column is None else effect_column
+
         if effect is not UNSET:
-            # Pre-validate effect/column/global-effect/cell rules before committing note/instrument/volume.
+            # Pre-validate effect/column/collision-policy/cell rules before committing note/instrument/volume.
             _, sub = self._resolve_subsong(subsong)
             o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
             self._guard_mutable_track(sub, track_idx)
-            col = validate_int(column, min_value=0, max_value=sub.effect_columns[ch] - 1, name="column")
+            col = validate_int(eff_col, min_value=0, max_value=sub.effect_columns[ch] - 1, name="effect_column")
             coerced = self._coerce_effect(effect)
             tr = sub.get_track(ch, track_idx)
             preview = (
@@ -491,23 +511,74 @@ class Song(ABC):
                 if (tr is not None and r < tr.n_rows)
                 else Cell()
             )
+            target_ch, target_col = ch, col
             if coerced is not None:
                 existing = preview.get_effect(col)
-                if (
-                    existing is not None
-                    and self._is_global_effect(existing)
-                    and not self._same_global_effect_family(existing, coerced)
-                ):
-                    raise ValueError(
-                        f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
-                        "clear it explicitly or use if_occupied='free_column'/'free_channel'."
-                    )
+                if existing is not None:
+                    if policy == "raise":
+                        raise ValueError(
+                            f"Effect slot (order={o}, row={r}, channel={ch}, column={col}) is already occupied by {self._format_effect(existing)!r}."
+                        )
+                    if policy == "replace":
+                        if (
+                            self._is_global_effect(existing)
+                            and not self._same_global_effect_family(existing, coerced)
+                        ):
+                            raise ValueError(
+                                f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
+                                "clear it explicitly or use if_occupied='free_column'/'free_channel'."
+                            )
+                    elif policy == "free_column":
+                        found_col: int | None = None
+                        for cand_col in range(sub.effect_columns[ch]):
+                            if preview.get_effect(cand_col) is None:
+                                found_col = cand_col
+                                break
+                        if found_col is None:
+                            raise ValueError(f"No free effect column at (order={o}, row={r}, channel={ch}).")
+                        target_col = found_col
+                    elif policy == "free_channel":
+                        found_pair: tuple[int, int] | None = None
+                        for offset in range(sub.n_channels):
+                            cand_ch = (ch + offset) % sub.n_channels
+                            t_idx = self._channel_order_track(sub, o, cand_ch)
+                            if t_idx is None or self._is_immutable_track(sub, t_idx):
+                                continue
+                            cand_rows = self._track_n_rows(sub, cand_ch, t_idx)
+                            if r >= cand_rows:
+                                continue
+                            cand_tr = sub.get_track(cand_ch, t_idx)
+                            cand_cell = (
+                                cand_tr.peek_cell(r)
+                                if (cand_tr is not None and r < cand_tr.n_rows)
+                                else Cell()
+                            )
+                            for cand_col in range(sub.effect_columns[cand_ch]):
+                                if cand_cell.get_effect(cand_col) is None:
+                                    found_pair = (cand_ch, cand_col)
+                                    break
+                            if found_pair is not None:
+                                break
+                        if found_pair is None:
+                            raise ValueError(f"No free effect slot across any channel at (order={o}, row={r}).")
+                        target_ch, target_col = found_pair
             preview.note = self._validate_note_for_channel(note, sub, ch)
             if instrument is not UNSET:
                 preview.instrument = self._validate_instrument_value(instrument)
             if volume is not UNSET:
                 preview.volume = self._validate_volume_value(volume)
-            preview.set_effect(col, coerced)
+            if target_ch == ch:
+                preview.set_effect(target_col, coerced)
+            else:
+                alt_tid = self._channel_order_track(sub, o, target_ch)
+                alt_tr = sub.get_track(target_ch, alt_tid) if alt_tid is not None else None
+                alt_preview = (
+                    alt_tr.peek_cell(r).copy()
+                    if (alt_tr is not None and r < alt_tr.n_rows)
+                    else Cell()
+                )
+                alt_preview.set_effect(target_col, coerced)
+                self._validate_cell_before_store(alt_preview)
             self._validate_cell_before_store(preview)
         self.set_cell(
             order_idx,
@@ -519,7 +590,7 @@ class Song(ABC):
             subsong=subsong,
         )
         if effect is not UNSET:
-            self.set_effect(order_idx, row, channel, effect, column=column, if_occupied="replace", subsong=subsong)
+            self.set_effect(order_idx, row, channel, effect, column=eff_col, if_occupied=policy, subsong=subsong)
 
     def set_volume(
         self,

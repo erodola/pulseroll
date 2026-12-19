@@ -36,22 +36,25 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-def _md_channel_roles(song: Song) -> tuple[set[int], set[int], set[int]]:
-    """Return ``(ym2612_all_channels, fm6_channels, sn76489_tone_channels)`` for a Mega Drive song."""
+def _md_channel_roles(song: Song) -> tuple[set[int], set[int], set[int], set[int]]:
+    """Return ``(ym2612_all_channels, fm6_channels, sn76489_all_channels, sn76489_tone_channels)``."""
     ym_all: set[int] = set()
     fm6: set[int] = set()
+    psg_all: set[int] = set()
     psg_tone: set[int] = set()
     if song.FORMAT_NAME == "dmf":
         sid = int(getattr(song, "system_id", 0))
         if sid == DMF_SYSTEM_GENESIS:
             ym_all.update(range(6))
             fm6.add(5)
+            psg_all.update((6, 7, 8, 9))
             psg_tone.update((6, 7, 8))
         elif sid == DMF_SYSTEM_GENESIS_EXT:
             ym_all.update(range(9))
             fm6.add(8)
+            psg_all.update((9, 10, 11, 12))
             psg_tone.update((9, 10, 11))
-        return ym_all, fm6, psg_tone
+        return ym_all, fm6, psg_all, psg_tone
 
     if song.FORMAT_NAME == "fur":
         offset = 0
@@ -66,9 +69,10 @@ def _md_channel_roles(song: Song) -> tuple[set[int], set[int], set[int]]:
                     fm6.add(offset + 8)
                 # XGM variants dedicate separate PCM channels instead of sharing FM6
             elif cid == FUR_CHIP_SN76489:
+                psg_all.update(range(offset, offset + ch_count))
                 psg_tone.update((offset, offset + 1, offset + 2))
             offset += ch_count
-    return ym_all, fm6, psg_tone
+    return ym_all, fm6, psg_all, psg_tone
 
 
 def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
@@ -142,7 +146,8 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
             )
         )
 
-    ym_all_channels, fm6_channels, psg_tone_channels = _md_channel_roles(song)
+    ym_all_channels, fm6_channels, psg_all_channels, psg_tone_channels = _md_channel_roles(song)
+    _VALID_YM2612_HARD_PANS = frozenset({0x00, 0x01, 0x10, 0x11, 0x0F, 0xF0, 0xFF})
 
     def _inst_is_fm(inst_idx: int) -> bool:
         if not (0 <= inst_idx < len(song.instruments)):
@@ -161,6 +166,8 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
         dac_toggled = False
         csm_warned = False
         psg_low_count = 0
+        vol_warn_count = 0
+        pan_warn_count = 0
         fm6_last_inst: dict[int, int | None] = {}
         for o, r, row_cells in _iter_order_rows(song, sub_idx):
             # Pass 1 on row: apply YM2612 17xx (DAC toggle) and 18xx (Ch3 ext) effects ONLY on YM2612 channels
@@ -186,8 +193,45 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                                 location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
                             )
                         )
-            # Pass 2 on row: check FM6/DAC conflict (including continuation notes) and SN76489 tone floor
+            # Pass 2 on row: check FM6/DAC conflict, per-chip volume ceilings, 08xy panning, and SN76489 tone floor
             for ch, cell in row_cells:
+                if ch in ym_all_channels:
+                    if cell.volume is not None and cell.volume > 127 and vol_warn_count < 16:
+                        vol_warn_count += 1
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="MD006",
+                                target="ym2612_psg",
+                                message=(
+                                    f"FM volume {cell.volume} (0x{cell.volume:02X}) exceeds "
+                                    "YM2612 hardware range 0..127 (0x00..0x7F)."
+                                ),
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                suggestion="Keep YM2612 cell volume within 0..127 (0x00..0x7F).",
+                            )
+                        )
+                    for fx in cell.effects:
+                        if fx is None:
+                            continue
+                        if fx.code.upper() == "08" and pan_warn_count < 16:
+                            p = fx.param or 0
+                            if p not in _VALID_YM2612_HARD_PANS:
+                                pan_warn_count += 1
+                                diags.append(
+                                    LintDiagnostic(
+                                        severity="warning",
+                                        code="MD007",
+                                        target="ym2612_psg",
+                                        message=(
+                                            f"Effect 08{p:02X} uses intermediate panning on YM2612, "
+                                            "which only supports binary L/R hard panning "
+                                            "(08F0 left, 080F right, 08FF center, 0800 mute)."
+                                        ),
+                                        location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                        suggestion="Use hard-pan values (08F0, 080F, 08FF, or 0800) on YM2612 channels.",
+                                    )
+                                )
                 if ch in fm6_channels:
                     if cell.instrument is not None:
                         fm6_last_inst[ch] = cell.instrument
@@ -208,6 +252,41 @@ def _check_ym2612_psg(song: Song, subsongs: Sequence[int]) -> list[LintDiagnosti
                                     message="FM instrument triggered on Channel 6 while DAC mode (17xx) is enabled.",
                                     location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch, instrument=eff_inst),
                                     suggestion="Disable DAC mode with 1700 before playing FM notes on Channel 6.",
+                                )
+                            )
+                if ch in psg_all_channels:
+                    if cell.volume is not None and cell.volume > 15 and vol_warn_count < 16:
+                        vol_warn_count += 1
+                        diags.append(
+                            LintDiagnostic(
+                                severity="warning",
+                                code="MD006",
+                                target="ym2612_psg",
+                                message=(
+                                    f"PSG volume {cell.volume} (0x{cell.volume:02X}) exceeds "
+                                    "SN76489 hardware range 0..15 (0x00..0x0F)."
+                                ),
+                                location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                suggestion="Keep SN76489 cell volume within 0..15 (0x00..0x0F).",
+                            )
+                        )
+                    for fx in cell.effects:
+                        if fx is None:
+                            continue
+                        if fx.code.upper() == "08" and pan_warn_count < 16:
+                            p = fx.param or 0
+                            pan_warn_count += 1
+                            diags.append(
+                                LintDiagnostic(
+                                    severity="warning",
+                                    code="MD007",
+                                    target="ym2612_psg",
+                                    message=(
+                                        f"Effect 08{p:02X} on SN76489 PSG channel has no stereo "
+                                        "effect on mono Mega Drive PSG hardware."
+                                    ),
+                                    location=LintLocation(subsong=sub_idx, order_idx=o, row=r, channel=ch),
+                                    suggestion="Remove 08xy panning from mono SN76489 channels (only YM2612 supports L/R hard panning).",
                                 )
                             )
                 if ch in psg_tone_channels:

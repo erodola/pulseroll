@@ -4,6 +4,43 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.4] - 2026-12-19
+
+Security audit seals for untrusted containers & HTML reports (`#273`, `#274`), SF2 concatenation table-halting fix (`#275`), Furnace authoring & diff ergonomics (`#276`, `#277`, `#279`), linter accuracy improvements (`#278`, `#280`, `#281`), and expanded Furnace/timing guides (`#282`, `#283`).
+
+### Added
+- **Furnace macro word-size flag constants (`#276`)**:
+  - Exported `FUR_MACRO_WS_U8` (`0x00`), `FUR_MACRO_WS_I8` (`0x40`), `FUR_MACRO_WS_I16` (`0x80`), and `FUR_MACRO_WS_I32` (`0xC0`) from `pulseroll` and `pulseroll.formats.furnace`.
+- **ZIP validation limit exports (`#273`)**:
+  - Re-exported `DEFAULT_MAX_ZIP_CD_BYTES` and `DEFAULT_MAX_ZIP_ENTRIES` from top-level `pulseroll`.
+- **`Song.set_note()` effect column & collision policies (`#279`)**:
+  - Added backwards-compatible `effect_column` and `if_occupied` (`"replace"`/`"overwrite"`, `"free_column"`, `"free_channel"`, `"raise"`/`"error"`) keyword parameters to `Song.set_note()` with atomic pre-validation matching `Song.set_effect()`.
+- **Mega Drive (`ym2612_psg`) volume ceiling & panning diagnostics (`#281`)**:
+  - Added `MD006` warnings when cell volumes exceed hardware ceilings (`0..15` on SN76489 PSG, `0..127` on YM2612 FM) and `MD007` warnings for intermediate `08xy` panning on binary-pan YM2612 channels or any `08xy` panning on mono Mega Drive SN76489 channels.
+- **Furnace authoring & sticky-effect timing guides (`#282`, `#283`)**:
+  - Added an executable from-scratch multi-chip `FurnaceSong` authoring guide (`YM2612 + SN76489`, `FMFeature`, `FurnaceMacro`, `FurnaceSample`, `SampleMapFeature`, per-chip volumes & SN76489 octave rules) in `docs/usage.md`, and documented sticky vs. row-local channel effects using `iter_playback_rows(include_cells=True)` + `iter_note_events()` in `docs/timing.md`.
+
+### Fixed
+- **Container & raw-input security seals (`#273`)**:
+  - Hardened `_validate_zip_central_directory()` to inspect only the exact final `PK\x05\x06` EOCD (eliminating comment-decoy parser differentials), validate `cd_start = cd_anchor - cd_size` unconditionally, remove the `PK\x05\x05` early-break differential, support SFX-prepended ZIP64 locators, and tighten multi-disk checks (`entries_disk != entries_total`).
+  - Rejected `max_input_bytes=None` unconditionally across all 8 standalone instrument loaders (`_read_instrument_source_bytes()`), `detect_format()`, and `probe_file()`, and aligned `detect_format()` to return `None` when `max_input_bytes` is exceeded.
+  - Propagated `max_decompressed_bytes` into format-internal decompression in `FurnaceSong`, `DMFSong`, `A2MSong`, and `LSDJSong` (both loading and `probe_bytes`/`probe_file`).
+  - Bounded seekable compressed streams without `SEEK_END` via `_BoundedRawInputStream` and enforced `max_input_bytes` directly on non-seekable ZIP streams; clarified Expat encoding coverage in `docs/security.md`.
+- **HTML report budget & UI seals (`#274`)**:
+  - Decremented `budget.remaining_notes` in the empty-event fallback piano-roll branch so aggregate `max_total_notes` cannot be bypassed.
+  - Charged UTF-8 byte budgets incrementally up front (`title`/`author`/`chips`) and per instrument card, wavetable card, sample card, lint item, and static Order 0 row; truncated oversized card/lint strings and downsampled wavetable sparklines to `<= 256` points to prevent pre-budget RAM amplification.
+  - Removed multi-subsong `remaining_steps` starvation (eliminating `RuntimeError: Playback exceeded max_steps=1` on 5+ subsong modules), accounted for JSON escaping overhead (`1.65x`) on embedded SVGs, avoided duplicating subsong 0's SVG in multi-subsong JSON by cloning the SSR `<svg>` in JS, and collapsed empty static Order 0 rows cleanly beyond `max_pattern_cells`.
+  - Fixed phantom transpose headers on absent (`tid=None`) channels in both static HTML and interactive JS.
+- **SF2 `concatenate_songs()` unterminated Filter/Pulse programs (`#275`)**:
+  - Stopped `_relocate_table_slice()` DFS on empty all-zero rows and preserved a single halting `[0, 0, 0]` row after unterminated Filter/Pulse/Wave slices in both destination and relocated source tables so programs neither overflow the 256-row table nor fall through.
+- **`FurnaceMacro` signed auto-promotion & validation (`#276`)**:
+  - Auto-promoted default `flags=0` (`FUR_MACRO_WS_U8`) macros to `FUR_MACRO_WS_I8`, `FUR_MACRO_WS_I16`, or `FUR_MACRO_WS_I32` when values are negative or exceed `255` (preserving 100% byte-exact round-trips for loaded macros) and rejected out-of-range values for explicit word sizes with `FormatError`.
+- **`FurnaceSong.diff(reloaded)` IEEE 754 `float32` precision (`#277`)**:
+  - Added float32-aware comparison in `_diff.py` for Furnace's wire-`float32` fields (`tick_hz`, `tuning`, `master_volume`, and `FurnaceChip` `volume`/`panning`/`front_rear`) so non-dyadic tick rates such as `62.4`, `51.2`, and `52.8` round-trip with zero false-positive diffs.
+- **General linter fixes (`#278`, `#280`)**:
+  - Fixed `GEN005` to warn when cells reference instrument slots on dynamic-bank formats with an empty `song.instruments` list.
+  - Fixed `GEN004` to stop treating `FUR_MACRO_FMS` (macro code `10`) as a sample-slot reference.
+
 ## [1.8.3] - 2026-12-19
 
 Defensive security & availability hardening across untrusted binary inputs (`#268`) and offline HTML report generation (`#269`).
