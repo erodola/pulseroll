@@ -455,6 +455,7 @@ class _Serializer:
         return {"index": index, "value": serialized}
 
     def serialize_song(self, song: Song, *, subsong: int | None) -> dict[str, Any]:
+        song._sync_derived_views()
         prev_sub = song.current_subsong
         if subsong is None:
             sub_indices = list(range(len(song.subsongs)))

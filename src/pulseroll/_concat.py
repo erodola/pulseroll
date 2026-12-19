@@ -1694,7 +1694,7 @@ def _merge_sf2_assets(
             slice_cache[key] = used_end
             return used_end
 
-        # kind == "jump_col1" (Wave, Pulse, Filter): trace reachable indices via linear advance + 0x7F col1 jumps
+        # kind == "jump_last" (Wave col 1, Pulse/Filter col 2): trace reachable indices via linear advance + 0x7F jumps
         visited: set[int] = set()
         stack: list[int] = [start_idx]
         while stack:
@@ -1705,7 +1705,8 @@ def _merge_sf2_assets(
             row = src_tbl.rows[cur]
             if row and row[0] == 0x7F:
                 if len(row) >= 2:
-                    tgt = row[1]
+                    jump_col = len(row) - 1
+                    tgt = row[jump_col]
                     if 0 <= tgt < n_src and tgt not in visited:
                         stack.append(tgt)
             elif cur + 1 < n_src:
@@ -1722,12 +1723,13 @@ def _merge_sf2_assets(
             for src_i in range(min_idx, max_idx + 1):
                 rvals = list(src_tbl.rows[src_i])
                 if src_i in visited and rvals and rvals[0] == 0x7F and len(rvals) >= 2:
-                    tgt_new = rvals[1] + delta
+                    jump_col = len(rvals) - 1
+                    tgt_new = rvals[jump_col] + delta
                     if not (0 <= tgt_new < n_dst):
                         raise ValueError(
                             f"SF2 {table_name} jump target 0x{tgt_new:02X} exceeds table size ({n_dst})."
                         )
-                    rvals[1] = tgt_new
+                    rvals[jump_col] = tgt_new
                 out_rows.append(rvals)
             return out_rows
 
@@ -1819,22 +1821,22 @@ def _merge_sf2_assets(
             for i in range(len(dst_cmd_tbl.rows))
             if i not in used_dst_cmds and not any(dst_cmd_tbl.rows[i])
         ]
-        is_drv11 = dst.driver_version[0] == 11 and dst_cmd_tbl.definition.column_count >= 3
-        can_td = is_drv11 and dst.driver_version[1] >= 2
+        is_drv11_or_14 = dst.driver_version[0] in (11, 14) and dst_cmd_tbl.definition.column_count >= 3
+        can_td = dst.driver_version[0] == 11 and dst.driver_version[1] >= 2 and dst_cmd_tbl.definition.column_count >= 3
         for old_c in sorted(used_src_cmds):
             if not (0 <= old_c < len(src_cmd_tbl.rows)):
                 continue
             s_row = list(src_cmd_tbl.rows[old_c])
-            if is_drv11:
+            if is_drv11_or_14:
                 op = s_row[0] & 0x0F
                 if op == 0x03:
                     s_row[2] = _relocate_table_slice("Arp", s_row[2], "arp")
                 elif op == 0x0A:
-                    s_row[2] = _relocate_table_slice("Filter", s_row[2], "jump_col1")
+                    s_row[2] = _relocate_table_slice("Filter", s_row[2], "jump_last")
                 elif op == 0x0B:
-                    s_row[2] = _relocate_table_slice("Wave", s_row[2], "jump_col1")
+                    s_row[2] = _relocate_table_slice("Wave", s_row[2], "jump_last")
                 elif op == 0x0C:
-                    s_row[2] = _relocate_table_slice("Pulse", s_row[2], "jump_col1")
+                    s_row[2] = _relocate_table_slice("Pulse", s_row[2], "jump_last")
                 elif op == 0x0D and can_td:
                     s_row[2] = _relocate_table_slice("Tempo", s_row[2], "tempo")
             match_c = next(
@@ -1869,25 +1871,25 @@ def _merge_sf2_assets(
             continue
         ic = src.instruments[old_i].copy()
         rb = ic.raw_bytes
-        if drv_major == 11 and len(rb) >= 6:
+        if drv_major in (11, 14) and len(rb) >= 6:
             # Wave pointer (byte 5)
-            rb[5] = _relocate_table_slice("Wave", rb[5], "jump_col1")
+            rb[5] = _relocate_table_slice("Wave", rb[5], "jump_last")
             # Pulse pointer (byte 4) when pulse flag (bit 4) or non-zero ptr or non-empty Pulse[0]
             if src_pulse_tbl is not None and (
                 (rb[2] & 0x10) or rb[4] != 0 or (rb[4] < len(src_pulse_tbl.rows) and any(src_pulse_tbl.rows[rb[4]]))
             ):
-                rb[4] = _relocate_table_slice("Pulse", rb[4], "jump_col1")
+                rb[4] = _relocate_table_slice("Pulse", rb[4], "jump_last")
             # Filter pointer (byte 3) when filter flag (bit 5) or non-zero ptr or non-empty Filter[0]
             if src_filter_tbl is not None and (
                 (rb[2] & 0x20) or rb[3] != 0 or (rb[3] < len(src_filter_tbl.rows) and any(src_filter_tbl.rows[rb[3]]))
             ):
-                rb[3] = _relocate_table_slice("Filter", rb[3], "jump_col1")
+                rb[3] = _relocate_table_slice("Filter", rb[3], "jump_last")
             # Hard Restart table index (low nibble of byte 2) when HR bit (0x80) is set
             if (rb[2] & 0x80) and src.get_table("HR") is not None and dst.get_table("HR") is not None:
                 hr_new = _relocate_table_slice("HR", rb[2] & 0x0F, "single_row")
                 rb[2] = (rb[2] & 0xF0) | (hr_new & 0x0F)
         elif drv_major in (15, 16) and len(rb) >= 5 and src.get_table("Wave") is not None:
-            rb[4] = _relocate_table_slice("Wave", rb[4], "jump_col1")
+            rb[4] = _relocate_table_slice("Wave", rb[4], "jump_last")
 
         if deduplicate:
             match_i = next(

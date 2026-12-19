@@ -628,7 +628,8 @@ def _serialize_aux_hw(aux: SF2AuxiliaryData) -> tuple[int, bytes]:
 def _serialize_aux_songs(aux: SF2AuxiliaryData) -> tuple[int, bytes]:
     names = list(aux.song_names) if aux.song_names else [""]
     count = min(255, len(names))
-    out = bytearray([count, min(aux.selected_song, count - 1) & 0xFF])
+    sel = max(0, min(aux.selected_song, count - 1)) & 0xFF
+    out = bytearray([count, sel])
     if aux.songs_version == 1 and not any(names[:count]):
         return 1, bytes(out)
     for name in names[:count]:
@@ -1149,7 +1150,7 @@ def serialize_sf2(song: SF2Song) -> bytes:
     else:
         song_names = [song.title]
     aux.song_names = song_names
-    aux.selected_song = min(song.current_subsong, max(0, n_subsongs - 1))
+    aux.selected_song = max(0, min(song.current_subsong, max(0, n_subsongs - 1)))
     if n_subsongs > 1 or any(aux.song_names) or aux.selected_song != 0:
         aux.has_songs_block = True
 
@@ -1157,18 +1158,13 @@ def serialize_sf2(song: SF2Song) -> bytes:
     ol_total_bytes = n_subsongs * n_ch * md.order_list_size
     min_seq00 = md.order_list_track1_address + ol_total_bytes
     seq00_addr = md.sequence00_address
+    seq00_moved = False
     if min_seq00 > seq00_addr:
         seq00_addr = min_seq00
+        seq00_moved = True
         if md.addr_of_seq00 and top_addr <= md.addr_of_seq00 + 1 < 0x10000:
             mem[md.addr_of_seq00] = seq00_addr & 0xFF
             mem[md.addr_of_seq00 + 1] = (seq00_addr >> 8) & 0xFF
-        # Refresh driver sequence pointer tables (low/high bytes)
-        for sq_i in range(md.sequence_count):
-            sq_a = seq00_addr + sq_i * md.sequence_size
-            if md.sequence_ptrs_lo and md.sequence_ptrs_lo + sq_i < 0x10000:
-                mem[md.sequence_ptrs_lo + sq_i] = sq_a & 0xFF
-            if md.sequence_ptrs_hi and md.sequence_ptrs_hi + sq_i < 0x10000:
-                mem[md.sequence_ptrs_hi + sq_i] = (sq_a >> 8) & 0xFF
 
     # Write order lists
     highest_seq = 0
@@ -1197,6 +1193,17 @@ def serialize_sf2(song: SF2Song) -> bytes:
 
     if highest_seq >= md.sequence_count:
         raise FormatError(f"SF2 sequence index {highest_seq} exceeds driver limit ({md.sequence_count}).")
+
+    # Always populate sequence_ptrs_lo/hi for every allocated sequence slot (0..highest_seq) — and
+    # all slots when sequence00_address moved — because upstream .prg driver templates ship with
+    # sequence_ptrs[1..127] == 0x0000 (which causes real 6510 drivers to read zero page $0000).
+    ptr_count = md.sequence_count if seq00_moved else (highest_seq + 1)
+    for sq_i in range(ptr_count):
+        sq_a = seq00_addr + sq_i * md.sequence_size
+        if md.sequence_ptrs_lo and md.sequence_ptrs_lo + sq_i < 0x10000:
+            mem[md.sequence_ptrs_lo + sq_i] = sq_a & 0xFF
+        if md.sequence_ptrs_hi and md.sequence_ptrs_hi + sq_i < 0x10000:
+            mem[md.sequence_ptrs_hi + sq_i] = (sq_a >> 8) & 0xFF
 
     # Write sequences
     any_seq_changed = seq00_addr != md.sequence00_address

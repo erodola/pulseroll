@@ -17,7 +17,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 - **One uniform coordinate order** `(order_idx, row, channel)` across every reader, editor, view, and ASCII dump.
 - **Variable multi-effect columns** (1–8 per cell) and **multi-subsong containers** from day one.
 - **Frame/tick/groove playback timing & analysis** (NTSC/PAL/custom clocks, groove tables, virtual tempo, per-channel polyrhythmic tempos, jumps, breaks, halts, pattern loops, full-simulation `iter_note_events()` timeline, `get_loop_info()`, `find_unreachable_orders()`, and `discover_subsongs()`).
-- **12-profile Hardware & Sound-Driver Linter**: Catch real-world homebrew compiler and hardware bugs before building (`famitone2`, `ggsound`, `famistudio`, `nes_hardware`, `hugedriver`, `lsdj_sram`, `dmg_hardware`, `ym2612_psg`, `gt2_standard`, `sid_hardware`, `arkos_psg`, and `general`), plus runtime-extensible custom targets via `register_lint_target()`.
+- **13-profile Hardware & Sound-Driver Linter**: Catch real-world homebrew compiler and hardware bugs before building (`famitone2`, `ggsound`, `famistudio`, `nes_hardware`, `hugedriver`, `lsdj_sram`, `dmg_hardware`, `ym2612_psg`, `gt2_standard`, `sf2_standard`, `sid_hardware`, `arkos_psg`, and `general`), plus runtime-extensible custom targets via `register_lint_target()`.
 - **Self-Contained Offline Interactive HTML Reports**: Export any song to a single portable, zero-network `.html` dossier with zoomable inline SVG piano roll, channel pills, wavetable sparklines, clickable `decode_effect()` pattern inspector, instrument cards, and embedded lint diagnostics.
 - **Structured Export & Zero-Dependency CLI**: Schema-versioned `to_dict()` / `to_json()`, pure-Python SMF Type 1 `to_midi()` / `save_midi()` (with concert-pitch parity and `gm_percussion=True`), and the `pulseroll` / `python -m pulseroll` inspection, linting & reporting CLI.
 - **Honest format-native synthesis structs** for every format, paired with lossless raw-block pass-through, standalone patch I/O (`.fui`, `.fti`, `.dmp`, `.bti`, `.ins`, `.a2i`, `.sbi`, `.ibk`), transparent compressed-container loading (`.gz`, `.bz2`, `.xz`, `.lzma`, single-module `.zip`), and 100% byte-for-byte save stability.
@@ -143,7 +143,7 @@ from pulseroll import load_song
 
 song = load_song("track.fur")
 
-# Hardware & sound-driver constraint linting (12 built-in profiles + custom targets)
+# Hardware & sound-driver constraint linting (13 built-in profiles + custom targets)
 report = song.lint("famitone2")
 if not report.ok:
     print(report.format_text())

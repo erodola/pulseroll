@@ -608,7 +608,7 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
             if c is None:
                 parts.append('<td class="cell-empty">··· ·· ··</td>')
                 continue
-            note_s = c["n"] or "···"
+            note_s = "+++" if c["n"] == "keyon" else (c["n"] or "···")
             inst_s = f"{c['i']:02X}" if isinstance(c["i"], int) else "··"
             vol_s = f"{c['v']:02X}" if isinstance(c["v"], int) else "··"
             fx_html_parts: list[str] = []
@@ -1240,7 +1240,7 @@ _EMBEDDED_JS = """
           continue;
         }
         const nSpan = document.createElement("span");
-        const noteTxt = c.n || "···";
+        const noteTxt = c.n === "keyon" ? "+++" : (c.n || "···");
         nSpan.className = offNotes.has(noteTxt) ? "c-note-off" : "c-note";
         nSpan.textContent = noteTxt;
         td.appendChild(nSpan);
@@ -1438,6 +1438,8 @@ def song_to_html(
     validate_bool(include_instruments, name="include_instruments")
     if theme not in ("dark", "light", "auto"):
         raise ValueError(f"theme must be 'dark', 'light', or 'auto', got {theme!r}.")
+
+    song._sync_derived_views()
 
     if subsong is not None:
         sub_idx, _ = song._resolve_subsong(subsong)
