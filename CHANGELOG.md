@@ -4,6 +4,25 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-19
+
+Post-v1.8.1 live-6510 & SID Factory II (`.sf2`) audit fixes (`#270`).
+
+### Fixed
+- **Live-6510 `.prg` template sequence pointers (`#270`)**:
+  - `serialize_sf2()` now unconditionally populates `sequence_ptrs_lo/hi` for every allocated sequence slot (`0..highest_seq`), fixing silent channels 1..N when authoring from upstream `.prg` driver templates (where slots `1..127` start zeroed) while preserving 100% byte-for-byte identity on untouched `.sf2`/`.prg` files.
+- **`concatenate_songs()` SF2 Pulse/Filter jumps & Driver 14 support (`#270`)**:
+  - Fixed `_relocate_table_slice()` to relocate `$7F` jump targets at column `len(row) - 1` (column `1` for 2-column `Wave`, column `2` for 3-column `Pulse`/`Filter`), preventing corrupted pulse-width/filter-cutoff modulation on concatenated songs.
+  - Extended `_merge_sf2_assets()` (and `sf2_standard` / `sid_hardware` linting) to support Driver 14 (`The Experiment`) alongside Driver 11 for 6-column `Instruments` and `Commands` pointer relocation.
+- **Live derived-view synchronization & compact `table_texts` (`#270`)**:
+  - Added table-mutation hooks and `Song._sync_derived_views()` so direct `Tempo`, `Init`, and `Instruments` table edits immediately reflect in `subsong.speeds`, `view()`, `to_ascii()`, `to_dict()`, and `to_html()` without requiring a save/reload round-trip.
+  - Trimmed trailing empty strings from `auxiliary.table_texts` in `SF2Song.remove_unused_instruments()` to avoid unnecessary `.sf2` size bloat.
+- **`SID003` linting, HTML `"keyon"`, aux clamping, `__all__` & docs (`#270`)**:
+  - Stopped `SID003` from walking past blank `[0, 0]` `Wave` rows in empty `.prg` driver templates, and extended `SID003` to inspect Driver 12/13 inline `instrument.raw_bytes[2]` waveforms.
+  - Clamped negative `aux.selected_song` to `0` in `_serialize_aux_songs()` and `serialize_sf2()`.
+  - Rendered `"keyon"` as `+++` in both static HTML and interactive JS pattern tables in `song_to_html()`.
+  - Sorted `pulseroll.__all__` cleanly under Ruff `RUF022` and updated stale `12` -> `13` lint profile counts (`sf2_standard`) plus `.prg` template `orders.set` note in `README.md`, `docs/usage.md`, and `docs/formats.md`.
+
 ## [1.8.1] - 2026-12-19
 
 Post-v1.8.0 SID Factory II (`.sf2`) live-6510 & 4-persona audit fixes covering core `SF2Song` editing/hardware parity (`#263`), `concatenate_songs()` table/tempo/Furnace/GT2 fixes (`#264`), fuzz/crash & CLI `--json` security hardening (`#265`), and cross-format parity, `sf2_standard` linting, and 14-format documentation polish (`#266`).

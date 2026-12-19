@@ -1751,7 +1751,11 @@ class Song(ABC):
         for played in self.iter_playback_rows(subsong=subsong, include_cells=True):
             yield RowView(played.order_idx, played.row, played.cells)
 
+    def _sync_derived_views(self) -> None:
+        """Format hook to refresh derived subsong/instrument views before read/export."""
+
     def subsong_view(self, subsong: int | None = None) -> SubsongView:
+        self._sync_derived_views()
         idx, sub = self._resolve_subsong(subsong)
         return SubsongView(
             index=idx,
@@ -2266,6 +2270,7 @@ class Song(ABC):
         """
         order_only_flag = validate_bool(order_only, name="order_only")
         include_headers_flag = validate_bool(include_headers, name="include_headers")
+        self._sync_derived_views()
         idx, sub = self._resolve_subsong(subsong)
         if order_only_flag:
             return self._render_ascii_orders(

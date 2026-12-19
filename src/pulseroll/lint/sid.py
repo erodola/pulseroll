@@ -610,7 +610,7 @@ def _check_sf2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
             )
             continue
         rb = song.instruments[idx].raw_bytes
-        if drv_major == 11 and len(rb) >= 6:
+        if drv_major in (11, 14) and len(rb) >= 6:
             if wave_tbl is not None and rb[5] >= len(wave_tbl.rows):
                 diags.append(
                     LintDiagnostic(
@@ -683,10 +683,10 @@ def _check_sf2_standard(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                             )
                         )
                     continue
-                if drv_major == 11 and len(cmd_tbl.rows[c_idx]) >= 3:
+                if drv_major in (11, 14) and len(cmd_tbl.rows[c_idx]) >= 3:
                     crow = cmd_tbl.rows[c_idx]
                     op = crow[0] & 0x0F
-                    if op in (0x0D, 0x0E) and drv_minor < 2 and (c_idx, "ver") not in seen_cmd_issues:
+                    if drv_major == 11 and op in (0x0D, 0x0E) and drv_minor < 2 and (c_idx, "ver") not in seen_cmd_issues:
                         seen_cmd_issues.add((c_idx, "ver"))
                         diags.append(
                             LintDiagnostic(
@@ -809,6 +809,7 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
 
     combined_found = False
     noise_lockup_found = False
+    sid003_section = "wave_table" if song.FORMAT_NAME in ("goattracker", "sf2") else "instruments"
 
     if song.FORMAT_NAME == "goattracker":
         # Per gcommon.h:58-61: $10..$DF are real SID waveforms; $E0..$EF are WAVESILENT; $F0..$FE are WAVECMD
@@ -822,25 +823,25 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
     elif song.FORMAT_NAME == "sf2":
         get_tbl = getattr(song, "get_table", None)
         wave_tbl = get_tbl("Wave") if callable(get_tbl) else None
+        used_insts: set[int] = set()
+        if song.instruments:
+            used_insts.add(0)
+        for s_idx in subsongs:
+            used_insts.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+        drv_ver = getattr(song, "driver_version", (11, 0, 0))
         if wave_tbl is not None:
             w_rows: Sequence[Sequence[int]] = getattr(wave_tbl, "rows", ()) or ()
             n_w = len(w_rows)
             # Trace ONLY Wave table rows reachable from used instruments (including implicit slot 0)
-            # and referenced Driver 11 wave-program (0x0B) commands.
-            used_insts: set[int] = set()
-            if song.instruments:
-                used_insts.add(0)
-            for s_idx in subsongs:
-                used_insts.update(song.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
+            # and referenced Driver 11/14 wave-program (0x0B) commands.
             start_indices: set[int] = set()
             for inst_i in used_insts:
                 if 0 <= inst_i < len(song.instruments):
-                    rb: Sequence[int] = getattr(song.instruments[inst_i], "raw_bytes", ())
-                    if len(rb) >= 5:
-                        start_indices.add(int(rb[-1]))
+                    rb_w: Sequence[int] = getattr(song.instruments[inst_i], "raw_bytes", ())
+                    if len(rb_w) >= 5:
+                        start_indices.add(int(rb_w[-1]))
             cmd_tbl = song._get_commands_table() if hasattr(song, "_get_commands_table") else None
-            drv_ver = getattr(song, "driver_version", (11, 0, 0))
-            if cmd_tbl is not None and drv_ver[0] == 11 and cmd_tbl.definition.column_count >= 3:
+            if cmd_tbl is not None and drv_ver[0] in (11, 14) and cmd_tbl.definition.column_count >= 3:
                 for s_idx in subsongs:
                     for _o, _r, _ch, _tid, cell in _iter_order_cells(song, s_idx):
                         for fx in cell.effects:
@@ -857,7 +858,8 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     continue
                 visited_w.add(cur_w)
                 row = w_rows[cur_w]
-                if not row:
+                if not row or not any(row):
+                    # Blank [0, 0] rows in empty driver templates do not fall through to the rest of the table.
                     continue
                 wave = int(row[0])
                 if wave == 0x7F:
@@ -873,6 +875,19 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                         combined_found = True
                 if cur_w + 1 < n_w and (cur_w + 1) not in visited_w:
                     stack_w.append(cur_w + 1)
+        elif drv_ver[0] in (12, 13):
+            # Drivers 12/13 (The Small / The Smaller) embed the SID waveform control byte inline at raw_bytes[2].
+            sid003_section = "instruments"
+            for inst_i in used_insts:
+                if 0 <= inst_i < len(song.instruments):
+                    rb_i: Sequence[int] = getattr(song.instruments[inst_i], "raw_bytes", ())
+                    if len(rb_i) >= 3:
+                        wave = int(rb_i[2])
+                        if 0x10 <= wave <= 0xFF:
+                            if (wave & 0x80) and (wave & 0x70):
+                                noise_lockup_found = True
+                            elif bin((wave >> 4) & 0x07).count("1") >= 2:
+                                combined_found = True
     elif song.FORMAT_NAME == "fur":
         for inst in song.instruments:
             c64 = getattr(inst, "c64", None)
@@ -918,9 +933,7 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                     "Instrument/wavetable combines Noise ($80) with Tri/Saw/Pulse, which "
                     "locks up the MOS 6581/8580 SID LFSR until reset via the test bit."
                 ),
-                location=LintLocation(
-                    section="wave_table" if song.FORMAT_NAME in ("goattracker", "sf2") else "instruments"
-                ),
+                location=LintLocation(section=sid003_section),
                 suggestion="Avoid combining Noise with other waveforms, or reset via the SID test bit.",
             )
         )
@@ -931,9 +944,7 @@ def _check_sid_hardware(song: Song, subsongs: Sequence[int]) -> list[LintDiagnos
                 code="SID003",
                 target="sid_hardware",
                 message="Combined SID waveforms (e.g. pulse+saw/tri) differ markedly in timbre and volume between 6581 and 8580.",
-                location=LintLocation(
-                    section="wave_table" if song.FORMAT_NAME in ("goattracker", "sf2") else "instruments"
-                ),
+                location=LintLocation(section=sid003_section),
             )
         )
     return diags

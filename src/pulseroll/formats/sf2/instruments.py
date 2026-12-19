@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -247,6 +248,7 @@ class SF2Table:
     definition: SF2TableDefinition
     rows: list[list[int]] = field(default_factory=list)
     row_texts: list[str] = field(default_factory=list)
+    _on_change: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     @property
     def name(self) -> str:
@@ -276,7 +278,13 @@ class SF2Table:
             raise ValueError(
                 f"Table {self.definition.name!r} expects {self.definition.column_count} columns, got {len(values)}."
             )
-        self.rows[idx] = [validate_int(v, min_value=0, max_value=255, name="value") for v in values]
+        validated = [validate_int(v, min_value=0, max_value=255, name="value") for v in values]
+        if len(self.rows[idx]) == len(validated):
+            self.rows[idx][:] = validated
+        else:
+            self.rows[idx] = validated
+        if self._on_change is not None:
+            self._on_change()
 
     def get_text(self, index: int) -> str:
         """Return the optional editor description string for row ``index``."""
@@ -292,6 +300,8 @@ class SF2Table:
         if idx >= len(self.row_texts):
             self.row_texts.extend([""] * (idx - len(self.row_texts) + 1))
         self.row_texts[idx] = text
+        if self._on_change is not None:
+            self._on_change()
 
     def copy(self) -> SF2Table:
         return SF2Table(
@@ -299,6 +309,20 @@ class SF2Table:
             rows=[row[:] for row in self.rows],
             row_texts=self.row_texts[:],
         )
+
+    def __deepcopy__(self, memo: dict[int, object]) -> SF2Table:
+        clone = self.copy()
+        memo[id(self)] = clone
+        return clone
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(self.__dict__)
+        state["_on_change"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._on_change = None
 
 
 @dataclass

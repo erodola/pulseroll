@@ -206,6 +206,8 @@ from pulseroll import SF2OrderList, SF2OrderStep, SF2Song, load_song
 
 # For real C64 audio, start from an official driver binary:
 # sf2 = load_song("sf2driver11_05.prg")
+# Driver .prg templates initially map all 3 channels to sequence 0; assign distinct sequences
+# per channel (e.g. sf2.orders.set(0, ch, ch)) before authoring independent channel tracks.
 sf2 = SF2Song(n_rows=32, tempo_ticks=6)
 sf2.title = "C64 Arp"
 
@@ -430,7 +432,7 @@ Built-in targets (discoverable via `list_lint_targets()`):
 - **NES:** `famitone2`, `ggsound`, `famistudio`, `nes_hardware`
 - **Game Boy:** `hugedriver`, `lsdj_sram`, `dmg_hardware`
 - **Mega Drive / Genesis:** `ym2612_psg`
-- **C64 SID:** `gt2_standard`, `sid_hardware`
+- **C64 SID:** `gt2_standard`, `sf2_standard`, `sid_hardware`
 - **Multi-PSG:** `arkos_psg`
 
 Custom driver profiles can be registered at runtime with `register_lint_target()`.

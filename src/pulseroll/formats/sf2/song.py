@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import struct
+import weakref
 from collections.abc import Iterator, Sequence
 from typing import BinaryIO
 
@@ -395,6 +396,26 @@ class SF2Song(Song):
 
         self.subsongs = subs
         self.current_subsong = min(parsed.auxiliary.selected_song, max(0, len(subs) - 1))
+        self._bind_table_hooks()
+
+    def _bind_table_hooks(self) -> None:
+        song_ref = weakref.ref(self)
+
+        def _on_table_mutated() -> None:
+            owner = song_ref()
+            if owner is not None:
+                owner._sync_derived_views()
+
+        for tbl in self.table_list:
+            low = tbl.definition.name.lower()
+            if tbl.definition.is_instruments or low in ("tempo", "init"):
+                tbl._on_change = _on_table_mutated
+
+    @property
+    def subsong(self) -> Subsong:
+        """Currently active subsong (with derived ``speeds`` synced from driver tables)."""
+        self._sync_subsong_timing()
+        return super().subsong
 
     @property
     def title(self) -> str:
@@ -644,9 +665,8 @@ class SF2Song(Song):
         s_idx = next((i for i, s in enumerate(self.subsongs) if s is sub), self.current_subsong)
         return max((len(ol.steps) for ol in self.order_lists[s_idx]), default=0)
 
-    def _sync_for_diff(self) -> None:
-        for i in range(len(self.subsongs)):
-            self.sync_orders_from_order_lists(subsong=i)
+    def _sync_derived_views(self) -> None:
+        """Synchronize derived ``subsong.speeds`` and ``instruments`` <-> ``Instruments`` table views."""
         self._sync_subsong_timing()
         inst_tbl = self._get_instrument_table()
         if inst_tbl is not None:
@@ -660,6 +680,11 @@ class SF2Song(Song):
                 inst.name = res_texts[i] if i < len(res_texts) else ""
             self._orig_inst_rows = [r[:] for r in res_rows]
             self._orig_inst_names = [inst.name for inst in self.instruments]
+
+    def _sync_for_diff(self) -> None:
+        for i in range(len(self.subsongs)):
+            self.sync_orders_from_order_lists(subsong=i)
+        self._sync_derived_views()
 
     def diff(
         self,
@@ -1297,13 +1322,14 @@ class SF2Song(Song):
                 inst_tbl.rows[i] = list(row_vals)
                 self.instruments[i].raw_bytes = inst_tbl.rows[i]
             new_texts = [inst.name for inst in self.instruments]
-            eff_texts = new_texts if any(new_texts) else []
-            inst_tbl.row_texts = list(eff_texts)
+            while new_texts and not new_texts[-1]:
+                new_texts.pop()
+            inst_tbl.row_texts = list(new_texts)
             tid = inst_tbl.definition.table_id
             if tid in self.auxiliary.table_texts and self.auxiliary.table_texts[tid]:
-                self.auxiliary.table_texts[tid][0] = list(eff_texts)
-            elif eff_texts:
-                self.auxiliary.table_texts[tid] = [list(eff_texts)]
+                self.auxiliary.table_texts[tid][0] = list(new_texts)
+            elif new_texts:
+                self.auxiliary.table_texts[tid] = [list(new_texts)]
             self._orig_inst_rows = [r[:] for r in inst_tbl.rows]
             self._orig_inst_names = [inst.name for inst in self.instruments]
 
@@ -1362,7 +1388,12 @@ class SF2Song(Song):
                 sub_copy.orders, _ = _build_sf2_order_matrix(clone.order_lists[s_idx], sub_copy.n_channels)
             clone.subsongs.append(sub_copy)
         clone.current_subsong = self.current_subsong
+        clone._bind_table_hooks()
         return clone
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._bind_table_hooks()
 
     def load(
         self,
