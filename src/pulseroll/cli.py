@@ -831,6 +831,9 @@ def _cmd_html(args: argparse.Namespace) -> int:
             max_seconds=args.max_seconds,
             max_steps=args.max_steps,
             max_notes=args.max_notes,
+            max_total_notes=args.max_total_notes,
+            max_pattern_cells=args.max_pattern_cells,
+            max_html_bytes=args.max_html_bytes,
             include_piano_roll=not args.no_piano_roll,
             include_patterns=not args.no_patterns,
             include_instruments=not args.no_instruments,
@@ -846,6 +849,9 @@ def _cmd_html(args: argparse.Namespace) -> int:
             max_seconds=args.max_seconds,
             max_steps=args.max_steps,
             max_notes=args.max_notes,
+            max_total_notes=args.max_total_notes,
+            max_pattern_cells=args.max_pattern_cells,
+            max_html_bytes=args.max_html_bytes,
             include_piano_roll=not args.no_piano_roll,
             include_patterns=not args.no_patterns,
             include_instruments=not args.no_instruments,
@@ -1000,7 +1006,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_html.add_argument("--max-loops", type=int, default=1, help="Loop count rendered in piano roll (default: 1).")
     p_html.add_argument("--max-seconds", type=float, default=None, help="Maximum piano-roll timeline duration in seconds.")
     p_html.add_argument("--max-steps", type=int, default=250_000, help="Maximum simulated rows safety bound.")
-    p_html.add_argument("--max-notes", type=int, default=8000, help="Maximum SVG piano-roll note rectangles (default: 8000).")
+    p_html.add_argument("--max-notes", type=int, default=8000, help="Maximum SVG piano-roll note rectangles per subsong (default: 8000).")
+    p_html.add_argument("--max-total-notes", type=int, default=32_000, help="Aggregate note-event budget across subsongs (default: 32000).")
+    p_html.add_argument("--max-pattern-cells", type=int, default=50_000, help="Aggregate unique pattern-cell budget across subsongs (default: 50000).")
+    p_html.add_argument("--max-html-bytes", type=int, default=16 * 1024 * 1024, help="Maximum UTF-8 size of generated HTML in bytes (default: 16 MiB).")
     p_html.add_argument(
         "--theme",
         choices=("dark", "light", "auto"),

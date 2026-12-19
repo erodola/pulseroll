@@ -25,7 +25,7 @@ Built in the same direct, format-faithful spirit as [nodmod](https://github.com/
 
 Compiled CPU-emulated music rips (`.nsf`, `.sid`, `.spc`, `.gbs`, `.sap`, `.hes`, `.kss`) and raw timestamped register-write logs (`.vgm`, `.ym`, `.dro`, `.imf`) are explicitly out of scope.
 
-**Documentation:** <https://erodola.github.io/pulseroll/> · **Changelog:** <https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md>
+**Documentation:** <https://erodola.github.io/pulseroll/> · **Security:** <https://erodola.github.io/pulseroll/security.html> · **Changelog:** <https://github.com/erodola/pulseroll/blob/main/CHANGELOG.md>
 
 ## 14-Format Capability Matrix
 

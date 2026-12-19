@@ -205,13 +205,21 @@ def _peek_progressive_stream(
     max_total_bytes: int | None,
 ) -> tuple[bytes, bool, bool]:
     """Single-path progressive reader shared across paths, seekable streams, and non-seekable streams."""
+    if max_total_bytes is not None and known_size > max_total_bytes:
+        head_cap = min(initial_bytes, max_total_bytes)
+        head, _ = _read_exact(stream, head_cap) if head_cap > 0 else (b"", False)
+        return head, False, True
+
     if 0 <= known_size <= initial_bytes and check_concurrent_growth:
         if known_size == 0:
             return b"", True, False
         data, _ = _read_exact(stream, known_size)
         return data, True, False
 
-    head, eof = _read_exact(stream, initial_bytes)
+    first_want = initial_bytes if max_total_bytes is None else min(initial_bytes, max_total_bytes + 1)
+    head, eof = _read_exact(stream, first_want)
+    if max_total_bytes is not None and len(head) > max_total_bytes:
+        return head[:max_total_bytes], False, True
     if eof:
         return head, True, False
     if max_total_bytes is not None and known_size > max_total_bytes:

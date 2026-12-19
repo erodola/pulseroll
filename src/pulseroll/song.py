@@ -12,7 +12,7 @@ from dataclasses import replace as _dc_replace
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, TextIO, TypeVar
 
 from . import _diff, _io
-from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
+from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
 from ._validation import (
     SPECIAL_NOTES,
     note_to_semitone,
@@ -135,6 +135,7 @@ class Song(ABC):
         self.load_warnings: list[str] = []
         self._preloaded: tuple[object, bytes] | None = None
         self._max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES
+        self._max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES
 
     # ------------------------------------------------------------------
     # Subsong management and convenience properties
@@ -2545,6 +2546,9 @@ class Song(ABC):
         max_seconds: float | None = None,
         max_steps: int = 250_000,
         max_notes: int = 8000,
+        max_total_notes: int = 32_000,
+        max_pattern_cells: int = 50_000,
+        max_html_bytes: int = 16 * 1024 * 1024,
         include_piano_roll: bool = True,
         include_patterns: bool = True,
         include_instruments: bool = True,
@@ -2565,6 +2569,9 @@ class Song(ABC):
             max_seconds=max_seconds,
             max_steps=max_steps,
             max_notes=max_notes,
+            max_total_notes=max_total_notes,
+            max_pattern_cells=max_pattern_cells,
+            max_html_bytes=max_html_bytes,
             include_piano_roll=include_piano_roll,
             include_patterns=include_patterns,
             include_instruments=include_instruments,
@@ -2582,6 +2589,9 @@ class Song(ABC):
         max_seconds: float | None = None,
         max_steps: int = 250_000,
         max_notes: int = 8000,
+        max_total_notes: int = 32_000,
+        max_pattern_cells: int = 50_000,
+        max_html_bytes: int = 16 * 1024 * 1024,
         include_piano_roll: bool = True,
         include_patterns: bool = True,
         include_instruments: bool = True,
@@ -2603,6 +2613,9 @@ class Song(ABC):
             max_seconds=max_seconds,
             max_steps=max_steps,
             max_notes=max_notes,
+            max_total_notes=max_total_notes,
+            max_pattern_cells=max_pattern_cells,
+            max_html_bytes=max_html_bytes,
             include_piano_roll=include_piano_roll,
             include_patterns=include_patterns,
             include_instruments=include_instruments,
@@ -2634,6 +2647,7 @@ class Song(ABC):
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int | None = None,
+        max_input_bytes: int | None = None,
     ) -> bytes:
         if self._preloaded is not None and self._preloaded[0] is source:
             return self._preloaded[1]
@@ -2642,11 +2656,15 @@ class Song(ABC):
         limit = _containers.validate_max_decompressed_bytes(
             self._max_decompressed_bytes if max_decompressed_bytes is None else max_decompressed_bytes
         )
+        raw_limit = _containers.validate_max_input_bytes(
+            self._max_input_bytes if max_input_bytes is None else max_input_bytes
+        )
         eff_name = _io.detection_name(source, filename)
         payload, _ = _containers.read_unwrapped_source(
             source,
             filename=eff_name,
             max_decompressed_bytes=limit,
+            max_raw_bytes=raw_limit,
             classifier=_probe._is_probable_module_prefix,
             known_extensions=_probe._known_module_extensions(),
         )
@@ -2678,18 +2696,22 @@ class Song(ABC):
         source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
         *,
         filename: str | os.PathLike[str] | None = None,
-        max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
     ) -> TSong:
         """Instantiate and load a song from a path or readable binary stream."""
         from . import _containers
 
         limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+        raw_limit = _containers.validate_max_input_bytes(max_input_bytes)
         song = cls()
         song._max_decompressed_bytes = limit
+        song._max_input_bytes = raw_limit
         try:
             song.load(source, filename=filename)
         finally:
             song._max_decompressed_bytes = DEFAULT_MAX_DECOMPRESSED_BYTES
+            song._max_input_bytes = DEFAULT_MAX_INPUT_BYTES
         return song
 
     @classmethod
@@ -2698,16 +2720,21 @@ class Song(ABC):
         data: bytes | bytearray | memoryview,
         *,
         filename: str | os.PathLike[str] | None = None,
-        max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
     ) -> TSong:
         """Instantiate and load a song from in-memory bytes."""
         from . import _containers
 
         limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+        raw_limit = _containers.validate_max_input_bytes(max_input_bytes)
+        _containers.check_raw_bytes_limit(data, raw_limit, "module")
         song = cls()
         song._max_decompressed_bytes = limit
+        song._max_input_bytes = raw_limit
         try:
             song.load(io.BytesIO(_io.as_payload(data)), filename=filename)
         finally:
             song._max_decompressed_bytes = DEFAULT_MAX_DECOMPRESSED_BYTES
+            song._max_input_bytes = DEFAULT_MAX_INPUT_BYTES
         return song

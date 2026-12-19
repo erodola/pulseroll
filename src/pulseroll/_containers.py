@@ -16,6 +16,7 @@ import io
 import lzma
 import os
 import posixpath
+import stat
 import struct
 import zipfile
 import zlib
@@ -24,7 +25,7 @@ from dataclasses import dataclass, replace as _dc_replace
 from typing import IO, Any, BinaryIO, Protocol, TypeVar
 
 from . import _io
-from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
+from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
 from ._validation import validate_int
 from .errors import FormatError, UnsupportedFormatError
 
@@ -81,7 +82,10 @@ _ZIP_EMPTY_MAGIC = b"PK\x05\x06"
 _ZIP_SPANNED_MAGIC = b"PK\x07\x08"
 
 _CHUNK_SIZE = 65_536
-_MAX_ZIP_ENTRIES = 1024
+DEFAULT_MAX_ZIP_ENTRIES = 1024
+DEFAULT_MAX_ZIP_CD_BYTES = 2 * 1024 * 1024  # 2 MiB cap on raw ZIP central-directory metadata
+_MAX_ZIP_ENTRIES = DEFAULT_MAX_ZIP_ENTRIES
+_MAX_ZIP_CD_BYTES = DEFAULT_MAX_ZIP_CD_BYTES
 _ZIP_PROBE_PREFIX_BYTES = 4096
 _GZIP_FNAME_PEEK_BYTES = 1024
 
@@ -172,6 +176,243 @@ class UnwrappedContainer:
 def validate_max_decompressed_bytes(max_decompressed_bytes: int) -> int:
     """Validate the configurable maximum uncompressed byte cap."""
     return validate_int(max_decompressed_bytes, min_value=1, name="max_decompressed_bytes")
+
+
+def validate_max_input_bytes(max_input_bytes: int) -> int:
+    """Validate the configurable maximum raw input byte cap."""
+    return validate_int(max_input_bytes, min_value=1, name="max_input_bytes")
+
+
+def check_raw_bytes_limit(
+    data: bytes | bytearray | memoryview,
+    max_input_bytes: int,
+    item_label: str = "module",
+) -> None:
+    """Reject oversized in-memory buffers before copying or parsing."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}.")
+    raw_len = data.nbytes if isinstance(data, memoryview) else len(data)
+    if raw_len > max_input_bytes:
+        raise FormatError(
+            f"{item_label.capitalize()} file exceeds maximum allowed size ({max_input_bytes} bytes)."
+        )
+
+
+class _BoundedRawInputStream(io.RawIOBase):
+    """Non-seekable stream wrapper that aborts if total raw input bytes exceed ``max_bytes``."""
+
+    def __init__(
+        self,
+        inner: BinaryIO,
+        max_bytes: int,
+        *,
+        already_read: int = 0,
+        item_label: str = "module",
+        head: bytes = b"",
+    ) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._consumed = already_read
+        self._item_label = item_label
+        self._head = head
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        remaining = self._max_bytes - self._consumed
+        if remaining < 0:
+            raise _RawSizeExceededError(
+                f"{self._item_label.capitalize()} file exceeds maximum allowed size ({self._max_bytes} bytes).",
+                self._head,
+            )
+        want = remaining + 1 if size < 0 else min(size, remaining + 1)
+        chunk = _io._coerce_stream_bytes(self._inner.read(want), self._inner)
+        if not chunk:
+            return b""
+        self._consumed += len(chunk)
+        if self._consumed > self._max_bytes:
+            raise _RawSizeExceededError(
+                f"{self._item_label.capitalize()} file exceeds maximum allowed size ({self._max_bytes} bytes).",
+                self._head,
+            )
+        return chunk
+
+    def readinto(self, b: bytearray | memoryview) -> int:  # type: ignore[override]
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def _seekable_remaining_bytes(stream: BinaryIO, start_pos: int) -> int | None:
+    """Determine remaining bytes in a seekable stream without reading payload."""
+    fileno_fn = getattr(stream, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            st = os.fstat(fileno_fn())
+            if stat.S_ISREG(st.st_mode):
+                return max(0, st.st_size - start_pos)
+        except (OSError, ValueError, io.UnsupportedOperation):
+            pass
+    try:
+        stream.seek(0, os.SEEK_END)
+        end_pos = stream.tell()
+        stream.seek(start_pos)
+        return max(0, end_pos - start_pos)
+    except (OSError, ValueError, io.UnsupportedOperation):
+        try:
+            stream.seek(start_pos)
+        except (OSError, ValueError, io.UnsupportedOperation):
+            pass
+        return None
+
+
+def _validate_zip_central_directory(
+    stream: BinaryIO,
+    *,
+    max_entries: int | None = None,
+    max_cd_bytes: int | None = None,
+) -> None:
+    """Validate ZIP/ZIP64 central-directory metadata bounds BEFORE ``zipfile.ZipFile`` indexes it.
+
+    Checks declared EOCD/ZIP64 entry counts and byte sizes in O(1), then walks the
+    actual central-directory ``PK\\x01\\x02`` records so crafted archives with forged
+    ``entries_total`` fields cannot bypass the limit.
+    """
+    eff_max_entries = _MAX_ZIP_ENTRIES if max_entries is None else validate_int(
+        max_entries, min_value=0, name="max_entries"
+    )
+    eff_max_cd_bytes = _MAX_ZIP_CD_BYTES if max_cd_bytes is None else validate_int(
+        max_cd_bytes, min_value=0, name="max_cd_bytes"
+    )
+
+    orig_pos = stream.tell()
+    try:
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
+        if file_size < 22:
+            raise FormatError("Corrupt ZIP archive: truncated End of Central Directory.")
+
+        tail_len = min(file_size, 22 + 65535)
+        tail_start = file_size - tail_len
+        stream.seek(tail_start)
+        tail = _io._coerce_stream_bytes(stream.read(tail_len), stream)
+
+        eocd_rel = -1
+        search_end = len(tail)
+        while True:
+            idx = tail.rfind(b"PK\x05\x06", 0, search_end)
+            if idx < 0:
+                break
+            if idx + 22 <= len(tail):
+                cmt_len = struct.unpack_from("<H", tail, idx + 20)[0]
+                if idx + 22 + cmt_len == len(tail):
+                    eocd_rel = idx
+                    break
+            search_end = idx
+        if eocd_rel < 0:
+            raise FormatError("Corrupt ZIP archive: End of Central Directory record not found.")
+
+        eocd_offset = tail_start + eocd_rel
+        disk_no, cd_disk, entries_disk, entries_total, cd_size, cd_offset, _cmt_len = struct.unpack_from(
+            "<HHHHIIH", tail, eocd_rel + 4
+        )
+        cd_anchor = eocd_offset
+
+        # Check optional ZIP64 EOCD Locator immediately preceding EOCD
+        if eocd_offset >= 20:
+            stream.seek(eocd_offset - 20)
+            loc = _io._coerce_stream_bytes(stream.read(20), stream)
+            if len(loc) == 20 and loc[:4] == b"PK\x06\x07":
+                _z64_disk, z64_eocd_off, _total_disks = struct.unpack_from("<IQI", loc, 4)
+                if z64_eocd_off + 56 > file_size or z64_eocd_off > eocd_offset - 20:
+                    raise FormatError("Corrupt ZIP64 archive: invalid ZIP64 EOCD offset.")
+                stream.seek(z64_eocd_off)
+                z64_hdr = _io._coerce_stream_bytes(stream.read(56), stream)
+                if len(z64_hdr) < 56 or z64_hdr[:4] != b"PK\x06\x06":
+                    raise FormatError("Corrupt ZIP64 archive: invalid ZIP64 EOCD signature.")
+                (
+                    rec_size,
+                    _ver_made,
+                    _ver_need,
+                    z_disk,
+                    z_cd_disk,
+                    z_ent_disk,
+                    z_ent_total,
+                    z_cd_size,
+                    z_cd_offset,
+                ) = struct.unpack_from("<QHHIIQQQQ", z64_hdr, 4)
+                if rec_size < 44 or z64_eocd_off + 12 + rec_size > file_size:
+                    raise FormatError("Corrupt ZIP64 archive: invalid ZIP64 EOCD record size.")
+                disk_no = z_disk
+                cd_disk = z_cd_disk
+                entries_disk = z_ent_disk
+                entries_total = z_ent_total
+                cd_size = z_cd_size
+                cd_offset = z_cd_offset
+                cd_anchor = z64_eocd_off
+
+        if disk_no != cd_disk:
+            raise FormatError("Unsupported multi-disk ZIP archive.")
+
+        if cd_size > eff_max_cd_bytes:
+            raise FormatError(
+                f"ZIP archive central directory exceeds maximum allowed metadata size ({cd_size} > {eff_max_cd_bytes} bytes)."
+            )
+        if entries_total > eff_max_entries or entries_disk > eff_max_entries:
+            raise FormatError(
+                f"ZIP archive contains too many entries ({max(entries_total, entries_disk)} > {eff_max_entries})."
+            )
+
+        if cd_size > cd_anchor:
+            raise FormatError("Corrupt ZIP archive: central directory size exceeds archive size.")
+
+        # Support both standard offsets and SFX-prepended archives (concat = cd_anchor - cd_size - cd_offset >= 0)
+        concat = cd_anchor - cd_size - cd_offset
+        if concat < 0:
+            raise FormatError("Corrupt ZIP archive: central directory lies outside archive bounds.")
+
+        if cd_size == 0:
+            if entries_total != 0 or entries_disk != 0:
+                raise FormatError("Corrupt ZIP archive: non-zero entry count with empty central directory.")
+            return
+
+        cd_start = cd_offset + concat
+        if cd_offset + cd_size <= cd_anchor and concat > 0:
+            stream.seek(cd_offset)
+            probe_sig = _io._coerce_stream_bytes(stream.read(4), stream)
+            if probe_sig == b"PK\x01\x02":
+                cd_start = cd_offset
+
+        stream.seek(cd_start)
+        cd_buf = _io._coerce_stream_bytes(stream.read(cd_size), stream)
+        if len(cd_buf) != cd_size:
+            raise FormatError("Corrupt ZIP archive: truncated central directory.")
+
+        # Walk actual central directory records so forged entries_total cannot hide excess entries
+        off = 0
+        actual_entries = 0
+        while off < cd_size:
+            if off + 4 <= cd_size and cd_buf[off : off + 4] == b"PK\x05\x05":
+                break
+            if off + 46 > cd_size or cd_buf[off : off + 4] != b"PK\x01\x02":
+                raise FormatError("Corrupt ZIP archive: invalid central directory entry header.")
+            actual_entries += 1
+            if actual_entries > eff_max_entries:
+                raise FormatError(f"ZIP archive contains too many entries (>{eff_max_entries}).")
+            fname_len, extra_len, cmt_len = struct.unpack_from("<HHH", cd_buf, off + 28)
+            rec_len = 46 + fname_len + extra_len + cmt_len
+            if off + rec_len > cd_size:
+                raise FormatError("Corrupt ZIP archive: truncated central directory entry.")
+            off += rec_len
+    finally:
+        stream.seek(orig_pos)
 
 
 def _looks_like_raw_lzma(head: bytes) -> bool:
@@ -693,7 +934,9 @@ def unwrap_bytes(
 
     if kind == "zip":
         try:
-            with zipfile.ZipFile(io.BytesIO(data), mode="r") as zf:
+            bio = io.BytesIO(data)
+            _validate_zip_central_directory(bio)
+            with zipfile.ZipFile(bio, mode="r") as zf:
                 return _extract_single_zip_member(
                     zf,
                     limit,
@@ -716,6 +959,7 @@ def _unwrap_open_stream(
     limit: int,
     *,
     header_peek: bytes = b"",
+    max_raw_bytes: int | None = None,
     classifier: Callable[[str, bytes], bool] | None = None,
     known_extensions: tuple[str, ...] = (),
     item_label: str = "module",
@@ -762,13 +1006,21 @@ def _unwrap_open_stream(
         if not _io._is_seekable(stream):
             # ZipFile requires seeking the central directory; bound buffered input tightly.
             zip_read_cap = max(limit + 1_048_576, min(DEFAULT_MAX_DECOMPRESSED_BYTES, limit * 4))
+            if max_raw_bytes is not None:
+                zip_read_cap = min(zip_read_cap, max_raw_bytes)
             raw_zip, eof = _io._read_exact(stream, zip_read_cap + 1)
             if not eof and len(raw_zip) > zip_read_cap:
+                if max_raw_bytes is not None and zip_read_cap == max_raw_bytes:
+                    raise _RawSizeExceededError(
+                        f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+                        header_peek,
+                    )
                 raise FormatError(
                     f"Compressed container (zip) exceeds maximum allowed stream size ({zip_read_cap} bytes)."
                 )
             stream = io.BytesIO(raw_zip)
         try:
+            _validate_zip_central_directory(stream)
             with zipfile.ZipFile(stream, mode="r") as zf:
                 return _extract_single_zip_member(
                     zf,
@@ -908,9 +1160,17 @@ def _read_unwrapped_stream_obj(
 ) -> tuple[bytes, UnwrappedContainer | None]:
     if _io._is_seekable(source):
         pos = source.tell()
-        head = _io._coerce_stream_bytes(source.read(16), source)
+        peek_len = 16 if max_raw_bytes is None else min(16, max_raw_bytes + 1)
+        head = _io._coerce_stream_bytes(source.read(peek_len), source)
         kind = detect_container_kind(head, eff_name)
         source.seek(pos)
+        if max_raw_bytes is not None:
+            rem_size = _seekable_remaining_bytes(source, pos)
+            if rem_size is not None and rem_size > max_raw_bytes:
+                raise _RawSizeExceededError(
+                    f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+                    head,
+                )
         if kind is not None:
             if detected_container is not None:
                 detected_container.append(kind)
@@ -919,6 +1179,7 @@ def _read_unwrapped_stream_obj(
                 kind,
                 eff_name,
                 limit,
+                max_raw_bytes=max_raw_bytes,
                 classifier=classifier,
                 known_extensions=known_extensions,
                 item_label=item_label,
@@ -935,7 +1196,13 @@ def _read_unwrapped_stream_obj(
         return _io._coerce_stream_bytes(source.read(), source), None
 
     # Non-seekable stream (pipes, POSIX FIFOs, /dev/stdin): single-pass prefix peek + incremental streaming
-    head, eof = _io._read_exact(source, _GZIP_FNAME_PEEK_BYTES)
+    peek_budget = _GZIP_FNAME_PEEK_BYTES if max_raw_bytes is None else min(_GZIP_FNAME_PEEK_BYTES, max_raw_bytes + 1)
+    head, eof = _io._read_exact(source, peek_budget)
+    if max_raw_bytes is not None and len(head) > max_raw_bytes:
+        raise _RawSizeExceededError(
+            f"{item_label.capitalize()} file exceeds maximum allowed size ({max_raw_bytes} bytes).",
+            head[: min(len(head), max_raw_bytes)],
+        )
     kind = detect_container_kind(head, eff_name)
     if kind is not None:
         if detected_container is not None:
@@ -951,13 +1218,23 @@ def _read_unwrapped_stream_obj(
             )
             assert unwrapped_opt is not None
             return unwrapped_opt.data, unwrapped_opt
-        wrapped = io.BufferedReader(_PrependStream(head, source))
+        rest_stream: BinaryIO = source
+        if max_raw_bytes is not None:
+            rest_stream = _BoundedRawInputStream(  # type: ignore[assignment]
+                source,
+                max_raw_bytes,
+                already_read=len(head),
+                item_label=item_label,
+                head=head,
+            )
+        wrapped = io.BufferedReader(_PrependStream(head, rest_stream))
         unwrapped = _unwrap_open_stream(
             wrapped,
             kind,
             eff_name,
             limit,
             header_peek=head,
+            max_raw_bytes=max_raw_bytes,
             classifier=classifier,
             known_extensions=known_extensions,
             item_label=item_label,
@@ -990,7 +1267,7 @@ def read_unwrapped_source(
     *,
     filename: str = "",
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
-    max_raw_bytes: int | None = None,
+    max_raw_bytes: int | None = DEFAULT_MAX_INPUT_BYTES,
     classifier: Callable[[str, bytes], bool] | None = None,
     known_extensions: tuple[str, ...] = (),
     item_label: str = "module",
@@ -998,13 +1275,14 @@ def read_unwrapped_source(
 ) -> tuple[bytes, UnwrappedContainer | None]:
     """Read ``source`` once, streaming compressed containers directly within ``max_decompressed_bytes``.
 
-    When ``max_raw_bytes`` is set and ``source`` is NOT a compressed container,
-    raises :exc:`FormatError` if the raw uncompressed payload exceeds ``max_raw_bytes``.
+    When ``max_raw_bytes`` is set, rejects any input (raw or compressed) whose raw size
+    exceeds ``max_raw_bytes`` with :exc:`FormatError` before unbounded reads.
     If ``detected_container`` is provided, the detected container kind is appended to it
     before decompression so callers can preserve container metadata on decompression failure.
     Returns ``(payload_bytes, unwrapped_or_none)``.
     """
     limit = validate_max_decompressed_bytes(max_decompressed_bytes)
+    raw_limit = None if max_raw_bytes is None else validate_max_input_bytes(max_raw_bytes)
 
     if not _io.is_reader(source):
         path = _io._validate_path_source(source)
@@ -1014,7 +1292,7 @@ def read_unwrapped_source(
                 handle,
                 eff_name=eff_name,
                 limit=limit,
-                max_raw_bytes=max_raw_bytes,
+                max_raw_bytes=raw_limit,
                 classifier=classifier,
                 known_extensions=known_extensions,
                 item_label=item_label,
@@ -1026,7 +1304,7 @@ def read_unwrapped_source(
         source,
         eff_name=eff_name,
         limit=limit,
-        max_raw_bytes=max_raw_bytes,
+        max_raw_bytes=raw_limit,
         classifier=classifier,
         known_extensions=known_extensions,
         item_label=item_label,
@@ -1138,8 +1416,12 @@ def inspect_stream(
         should_read_full=_default_should_read_full,
         max_total_bytes=read_cap,
     )
+    # If exceeded raw read_cap, do not unwrap compressed containers — report size overflow immediately.
+    if exceeded:
+        return StreamInspection(data=data, name=name, is_complete=False, exceeded=True)
+
     # If accept_prefix matched early, return immediately without container unwrapping.
-    if not is_complete and not exceeded and accept_prefix is not None and detect_container_kind(data, name) is None:
+    if not is_complete and accept_prefix is not None and detect_container_kind(data, name) is None:
         return StreamInspection(data=data, name=name, is_complete=False, exceeded=False)
 
     container_kind = detect_container_kind(data, name)

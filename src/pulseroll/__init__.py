@@ -5,9 +5,10 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.8.2"
+__version__ = "1.8.3"
 
 if TYPE_CHECKING:
+    from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
     from .analysis import (
         DiscoveredSubsong,
         LoopInfo,
@@ -24,7 +25,13 @@ if TYPE_CHECKING:
         UnsupportedFormatError,
     )
     from .export import DICT_SCHEMA_VERSION, song_to_dict, song_to_json
-    from .html_report import export_html_report, song_to_html
+    from .html_report import (
+        DEFAULT_HTML_MAX_HTML_BYTES,
+        DEFAULT_HTML_MAX_PATTERN_CELLS,
+        DEFAULT_HTML_MAX_TOTAL_NOTES,
+        export_html_report,
+        song_to_html,
+    )
     from .lint import (
         LintDiagnostic,
         LintLocation,
@@ -426,6 +433,7 @@ if TYPE_CHECKING:
     )
 
 _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    "._binary": ("DEFAULT_MAX_DECOMPRESSED_BYTES", "DEFAULT_MAX_INPUT_BYTES"),
     ".analysis": (
         "DiscoveredSubsong",
         "LoopInfo",
@@ -437,7 +445,13 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     ".effects": ("Effect", "EffectInfo", "merge_xy", "parse_effect_text", "split_xy"),
     ".errors": ("FormatError", "PulserollError", "TruncatedDataError", "UnsupportedFormatError"),
     ".export": ("DICT_SCHEMA_VERSION", "song_to_dict", "song_to_json"),
-    ".html_report": ("export_html_report", "song_to_html"),
+    ".html_report": (
+        "DEFAULT_HTML_MAX_HTML_BYTES",
+        "DEFAULT_HTML_MAX_PATTERN_CELLS",
+        "DEFAULT_HTML_MAX_TOTAL_NOTES",
+        "export_html_report",
+        "song_to_html",
+    ),
     ".lint": (
         "LintDiagnostic",
         "LintLocation",
@@ -857,8 +871,13 @@ __all__ = [
     "BTM_SONG_STANDARD",
     "DEFAULT_GT_NTSC_HZ",
     "DEFAULT_GT_PAL_HZ",
+    "DEFAULT_HTML_MAX_HTML_BYTES",
+    "DEFAULT_HTML_MAX_PATTERN_CELLS",
+    "DEFAULT_HTML_MAX_TOTAL_NOTES",
     "DEFAULT_LSDJ_FORMAT_VERSION",
     "DEFAULT_LSDJ_TEMPO",
+    "DEFAULT_MAX_DECOMPRESSED_BYTES",
+    "DEFAULT_MAX_INPUT_BYTES",
     "DEFAULT_SF2_NTSC_HZ",
     "DEFAULT_SF2_PAL_HZ",
     "DEFAULT_SF2_SEQUENCE_ROWS",

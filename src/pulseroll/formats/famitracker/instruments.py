@@ -216,12 +216,20 @@ class FTMInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> FTMInstrument:
         """Parse an :class:`FTMInstrument` from in-memory ``.fti`` bytes (including compressed containers)."""
         from ...instruments import _unwrap_instrument_bytes
         from .patch import parse_fti
 
-        return parse_fti(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+        return parse_fti(
+            _unwrap_instrument_bytes(
+                data,
+                filename=filename,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_input_bytes=max_input_bytes,
+            )
+        )
 
     @classmethod
     def from_file(
@@ -230,12 +238,18 @@ class FTMInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> FTMInstrument:
         """Load an :class:`FTMInstrument` from a standalone ``.fti`` path or stream (including compressed containers)."""
         from ...instruments import _read_instrument_source_bytes
         from .patch import parse_fti
 
-        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        raw, _, _ = _read_instrument_source_bytes(
+            source,
+            filename=filename,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_raw_bytes=max_input_bytes,
+        )
         return parse_fti(raw)
 
 

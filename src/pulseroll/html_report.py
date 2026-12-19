@@ -14,10 +14,12 @@ import math
 import os
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, Literal, TextIO
 
 from ._validation import validate_bool, validate_float, validate_int
 from .analysis import find_unreachable_orders, get_loop_info
+from .errors import FormatError
 from .export import song_to_dict
 from .lint import LintReport, lint_song
 from .timeline import NoteEvent
@@ -26,13 +28,43 @@ if TYPE_CHECKING:
     from .song import Song
 
 __all__ = [
+    "DEFAULT_HTML_MAX_HTML_BYTES",
+    "DEFAULT_HTML_MAX_PATTERN_CELLS",
+    "DEFAULT_HTML_MAX_TOTAL_NOTES",
     "export_html_report",
     "song_to_html",
 ]
 
 HTMLTheme = Literal["dark", "light", "auto"]
 
+DEFAULT_HTML_MAX_TOTAL_NOTES = 32_000
+DEFAULT_HTML_MAX_PATTERN_CELLS = 50_000
+DEFAULT_HTML_MAX_HTML_BYTES = 16 * 1024 * 1024  # 16 MiB serialized UTF-8 cap
+_MAX_INSTRUMENT_CARDS = 512
+
 _SVG_NS = "http://www.w3.org/2000/svg"
+_OFFLINE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'"
+)
+
+
+@dataclass(slots=True)
+class _ReportBudget:
+    """Aggregate resource budget shared across all subsongs in a single HTML report."""
+
+    remaining_notes: int
+    remaining_cells: int
+    remaining_steps: int
+    max_html_bytes: int
+    estimated_bytes: int = 0
+
+    def consume_bytes(self, n: int) -> None:
+        self.estimated_bytes += n
+        if self.estimated_bytes > self.max_html_bytes:
+            raise FormatError(
+                f"HTML report exceeds max_html_bytes limit ({self.max_html_bytes} bytes)."
+            )
 
 _CHANNEL_PALETTE: tuple[str, ...] = (
     "#58a6ff",
@@ -50,8 +82,9 @@ _CHANNEL_PALETTE: tuple[str, ...] = (
 )
 
 
-_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffe\uffff]")
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
 _JSON_CTRL_ESCAPE_RE = re.compile(r"[\x7f-\x9f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def _esc(val: Any) -> str:
@@ -62,6 +95,7 @@ def _esc(val: Any) -> str:
 def _safe_json_for_script(obj: Any) -> str:
     """Serialize ``obj`` to JSON safe for embedding inside an HTML ``<script>`` tag."""
     raw = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    raw = _SURROGATE_RE.sub("\ufffd", raw)
     escaped = (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -161,6 +195,7 @@ def _build_piano_roll_svg(
     loop_intro_seconds: float | None,
     labels: Sequence[str],
     max_notes: int = 8000,
+    max_end_seconds: float | None = None,
 ) -> tuple[str, bool, int, int]:
     """Render an inline SVG piano roll (or row-grid fallback).
 
@@ -170,7 +205,8 @@ def _build_piano_roll_svg(
     all_pitched = [ev for ev in events if ev.midi_note is not None]
     pitched = all_pitched[:max_notes]
 
-    base_dur = max(total_seconds, max((ev.end_seconds for ev in events), default=0.0))
+    ev_end = max_end_seconds if max_end_seconds is not None else max((ev.end_seconds for ev in events), default=0.0)
+    base_dur = max(total_seconds, ev_end)
     if max_seconds is not None:
         if max_seconds > 0.0:
             duration = min(base_dur, max_seconds) if base_dur > 0.0 else max_seconds
@@ -311,8 +347,13 @@ def _build_piano_roll_svg(
         n_ord = song._effective_n_orders(sub)
         if n_ord > 0:
             total_slots = max(1, n_ord * max(1, sub.n_rows))
+            stop_scan = False
             for o in range(n_ord):
+                if stop_scan:
+                    break
                 for ch in range(sub.n_channels):
+                    if stop_scan:
+                        break
                     tid = song._channel_order_track(sub, o, ch)
                     if tid is None:
                         continue
@@ -322,7 +363,8 @@ def _build_piano_roll_svg(
                     for r, cell in tr.iter_nonempty():
                         total_count += 1
                         if rendered >= max_notes:
-                            continue
+                            stop_scan = True
+                            break
                         rendered += 1
                         pos = o * max(1, sub.n_rows) + r
                         x = left_pad + (pos / total_slots) * plot_w
@@ -414,10 +456,14 @@ def _extract_subsong_payload(
     max_notes: int,
     include_piano_roll: bool,
     include_patterns: bool,
+    budget: _ReportBudget,
+    effect_cache: dict[tuple[str, int | None], dict[str, Any]],
 ) -> dict[str, Any]:
     sub = song.subsongs[sub_idx]
-    loop_info = get_loop_info(song, subsong=sub_idx, max_steps=max_steps)
-    unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=max_steps)
+    eff_steps = max(1, min(max_steps, budget.remaining_steps))
+    loop_info = get_loop_info(song, subsong=sub_idx, max_steps=eff_steps)
+    budget.remaining_steps = max(1, budget.remaining_steps - max(1, loop_info.visited_rows))
+    unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=eff_steps)
     unreachable_set: set[int] = set()
     for sp in unreachable_spans:
         unreachable_set.update(sp.orders)
@@ -426,23 +472,59 @@ def _extract_subsong_payload(
     pr_fallback = False
     n_note_events = 0
     rendered_notes = 0
-    total_notes = 0
+    total_notes: int | None = 0
+    notes_truncated = False
     extra_chips: dict[int, str | None] = {}
-    events: list[NoteEvent] = []
+    sampled_events: list[NoteEvent] = []
+    max_end_sec = 0.0
+
     if include_piano_roll:
-        events = list(
-            song.iter_note_events(
+        note_cap = min(max_notes, budget.remaining_notes)
+        if note_cap <= 0:
+            # Aggregate note budget exhausted by earlier subsongs: skip event simulation.
+            notes_truncated = song._effective_n_orders(sub) > 0
+            total_notes = None if notes_truncated else 0
+        else:
+            pitched_sample: list[NoteEvent] = []
+            fallback_sample: list[NoteEvent] = []
+            unpitched_seen = 0
+            unpitched_scan_cap = max(note_cap * 4, 256)
+            for ev in song.iter_note_events(
                 subsong=sub_idx,
                 max_loops=max_loops,
                 max_seconds=max_seconds,
-                max_steps=max_steps,
+                max_steps=eff_steps,
                 legato_mode="split",
-            )
-        )
-        n_note_events = len(events)
-        for ev in events:
-            if ev.channel >= sub.n_channels and ev.channel not in extra_chips:
-                extra_chips[ev.channel] = ev.chip
+            ):
+                if ev.channel >= sub.n_channels and ev.channel not in extra_chips:
+                    extra_chips[ev.channel] = ev.chip
+                if ev.end_seconds > max_end_sec:
+                    max_end_sec = ev.end_seconds
+                if ev.midi_note is not None:
+                    if fallback_sample:
+                        fallback_sample.clear()
+                    if len(pitched_sample) < note_cap:
+                        pitched_sample.append(ev)
+                    else:
+                        notes_truncated = True
+                        break
+                else:
+                    unpitched_seen += 1
+                    if not pitched_sample:
+                        if len(fallback_sample) < note_cap:
+                            fallback_sample.append(ev)
+                        elif unpitched_seen > unpitched_scan_cap:
+                            notes_truncated = True
+                            break
+            if pitched_sample:
+                sampled_events = pitched_sample
+            else:
+                sampled_events = fallback_sample
+                if unpitched_seen > len(fallback_sample):
+                    notes_truncated = True
+            n_note_events = len(sampled_events)
+            budget.remaining_notes = max(0, budget.remaining_notes - len(sampled_events))
+
     aux = song._auxiliary_song()
     if aux is not None and aux.subsongs:
         aux_n = aux.subsongs[0].n_channels
@@ -454,87 +536,147 @@ def _extract_subsong_payload(
             )
     labels = _channel_labels(song, sub_idx, extra_chips=extra_chips or None)
     if include_piano_roll:
-        pr_svg, pr_fallback, rendered_notes, total_notes = _build_piano_roll_svg(
-            song,
-            sub_idx,
-            events,
-            total_seconds=loop_info.total_seconds,
-            max_seconds=max_seconds,
-            loop_intro_seconds=loop_info.intro_seconds if loop_info.loops else None,
-            labels=labels,
-            max_notes=max_notes,
-        )
+        svg_note_cap = min(max_notes, len(sampled_events)) if sampled_events else min(max_notes, max(0, budget.remaining_notes))
+        if sampled_events:
+            pr_svg, pr_fallback, rendered_notes, svg_total = _build_piano_roll_svg(
+                song,
+                sub_idx,
+                sampled_events,
+                total_seconds=loop_info.total_seconds,
+                max_seconds=max_seconds,
+                loop_intro_seconds=loop_info.intro_seconds if loop_info.loops else None,
+                labels=labels,
+                max_notes=max(1, svg_note_cap),
+                max_end_seconds=max_end_sec,
+            )
+            if notes_truncated or svg_total > rendered_notes:
+                notes_truncated = True
+                total_notes = None
+            else:
+                total_notes = svg_total
+        else:
+            pr_svg, pr_fallback, rendered_notes, svg_total = _build_piano_roll_svg(
+                song,
+                sub_idx,
+                (),
+                total_seconds=loop_info.total_seconds,
+                max_seconds=max_seconds,
+                loop_intro_seconds=loop_info.intro_seconds if loop_info.loops else None,
+                labels=labels,
+                max_notes=svg_note_cap,
+            )
+            if notes_truncated or svg_total > rendered_notes:
+                notes_truncated = True
+                total_notes = None
+            else:
+                total_notes = svg_total
+        budget.consume_bytes(len(pr_svg))
 
     orders_data: list[dict[str, Any]] = []
+    tracks_data: dict[str, dict[str, Any]] = {}
+    effects_catalog: list[dict[str, Any]] = []
+    effect_id_map: dict[tuple[str, int | None], int] = {}
+    patterns_truncated = False
+    extracted_cells = 0
+
     if include_patterns:
         n_ord = song._effective_n_orders(sub)
-        supports_tr = bool(getattr(sub.orders, "supports_transposes", False))
+        supports_tr = getattr(sub.orders, "_transposes", None) is not None
+        shared_pool = bool(sub.shared_track_pool)
         for o in range(n_ord):
             tids: list[int | None] = []
+            tkeys: list[str | None] = []
             transposes: list[int] = []
             row_count = sub.n_rows
-            sparse_rows: dict[int, list[dict[str, Any] | None]] = {}
             for ch in range(sub.n_channels):
                 tid = song._channel_order_track(sub, o, ch)
                 tids.append(tid)
                 if supports_tr and o < len(sub.orders):
                     transposes.append(sub.orders.get_transpose(o, ch))
                 if tid is None:
+                    tkeys.append(None)
                     continue
                 tr = sub.get_track(ch, tid)
                 if tr is None:
+                    tkeys.append(None)
                     continue
                 if tr.n_rows > row_count:
                     row_count = tr.n_rows
+                tkey = f"t:{tid}" if shared_pool else f"{ch}:{tid}"
+                tkeys.append(tkey)
+                if tkey in tracks_data:
+                    continue
+                if budget.remaining_cells <= 0:
+                    patterns_truncated = True
+                    continue
+                cells_out: list[list[Any]] = []
                 for r, cell in tr.iter_nonempty():
-                    row_arr = sparse_rows.get(r)
-                    if row_arr is None:
-                        row_arr = [None] * sub.n_channels
-                        sparse_rows[r] = row_arr
-                    fx_list: list[dict[str, Any]] = []
+                    if budget.remaining_cells <= 0:
+                        patterns_truncated = True
+                        break
+                    budget.remaining_cells -= 1
+                    extracted_cells += 1
+                    fx_ids: list[int] = []
                     for fx in cell.effects:
                         if fx is None:
                             continue
-                        raw_fx = fx.raw()
-                        info = song.decode_effect(fx)
-                        eff_name = info.name or f"effect_{info.code}"
-                        eff_cat = "global" if info.code in song.GLOBAL_EFFECT_CODES else "channel"
-                        desc_bits: list[str] = []
-                        if info.value is not None:
-                            desc_bits.append(f"value={info.value}")
-                        if info.param is not None:
-                            desc_bits.append(f"param=0x{info.param:02X}")
-                            if info.x is not None and info.y is not None:
-                                desc_bits.append(f"x={info.x}, y={info.y}")
-                        eff_desc = f"{eff_name} ({', '.join(desc_bits)})" if desc_bits else eff_name
-                        fx_list.append(
+                        fx_key = (fx.code, fx.param)
+                        fx_id = effect_id_map.get(fx_key)
+                        if fx_id is None:
+                            fx_dict = effect_cache.get(fx_key)
+                            if fx_dict is None:
+                                raw_fx = fx.raw()
+                                info = song.decode_effect(fx)
+                                eff_name = info.name or f"effect_{info.code}"
+                                eff_cat = "global" if info.code in song.GLOBAL_EFFECT_CODES else "channel"
+                                desc_bits: list[str] = []
+                                if info.value is not None:
+                                    desc_bits.append(f"value={info.value}")
+                                if info.param is not None:
+                                    desc_bits.append(f"param=0x{info.param:02X}")
+                                    if info.x is not None and info.y is not None:
+                                        desc_bits.append(f"x={info.x}, y={info.y}")
+                                eff_desc = f"{eff_name} ({', '.join(desc_bits)})" if desc_bits else eff_name
+                                fx_dict = {
+                                    "raw": raw_fx,
+                                    "name": eff_name,
+                                    "category": eff_cat,
+                                    "description": eff_desc,
+                                    "value": info.value,
+                                }
+                                effect_cache[fx_key] = fx_dict
+                            fx_id = len(effects_catalog)
+                            effect_id_map[fx_key] = fx_id
+                            effects_catalog.append(fx_dict)
+                            budget.consume_bytes(len(fx_dict["description"]) + 48)
+                        fx_ids.append(fx_id)
+                    cells_out.append(
+                        [
+                            r,
                             {
-                                "raw": raw_fx,
-                                "name": eff_name,
-                                "category": eff_cat,
-                                "description": eff_desc,
-                                "value": info.value,
-                            }
-                        )
-                    row_arr[ch] = {
-                        "n": cell.note,
-                        "i": cell.instrument,
-                        "v": cell.volume,
-                        "e": fx_list,
-                    }
+                                "n": cell.note,
+                                "i": cell.instrument,
+                                "v": cell.volume,
+                                "e": fx_ids,
+                            },
+                        ]
+                    )
+                    budget.consume_bytes(28 + len(fx_ids) * 4)
+                tracks_data[tkey] = {"n_rows": tr.n_rows, "cells": cells_out}
             orders_data.append(
                 {
                     "order": o,
                     "n_rows": row_count,
                     "tracks": tids,
+                    "track_keys": tkeys,
                     "transposes": transposes if supports_tr else [],
                     "unreachable": o in unreachable_set,
                     "is_loop_target": (
                         loop_info.loop_target is not None and loop_info.loop_target[0] == o
                     ),
-                    "rows": [[r, sparse_rows[r]] for r in sorted(sparse_rows)],
                 }
             )
+            budget.consume_bytes(48 + sub.n_channels * 8)
 
     return {
         "index": sub_idx,
@@ -566,11 +708,17 @@ def _extract_subsong_payload(
             "visited_rows": loop_info.visited_rows,
             "unreachable_orders": len(unreachable_set),
             "note_events": n_note_events,
+            "note_events_truncated": notes_truncated,
         },
         "piano_roll_svg": pr_svg,
         "piano_roll_fallback": pr_fallback,
         "piano_roll_rendered": rendered_notes,
         "piano_roll_total": total_notes,
+        "piano_roll_truncated": notes_truncated,
+        "patterns_truncated": patterns_truncated,
+        "pattern_cells_included": extracted_cells,
+        "effects": effects_catalog,
+        "tracks": tracks_data,
         "orders": orders_data,
     }
 
@@ -582,7 +730,23 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
         return '<p class="muted">No playable orders in this subsong.</p>'
     ord0 = orders[0]
     channels = sub_payload["channels"]
-    rows_map: dict[int, list[dict[str, Any] | None]] = {r: cols for r, cols in ord0["rows"]}
+    tracks_map: dict[str, dict[str, Any]] = sub_payload.get("tracks", {})
+    effects_catalog: Sequence[dict[str, Any]] = sub_payload.get("effects", ())
+    tkeys: Sequence[str | None] = ord0.get("track_keys", ())
+    rows_map: dict[int, list[dict[str, Any] | None]] = {}
+    for ch_i in range(len(channels)):
+        tkey = tkeys[ch_i] if ch_i < len(tkeys) else None
+        if not tkey:
+            continue
+        tdata = tracks_map.get(tkey)
+        if tdata is None:
+            continue
+        for r, cell_obj in tdata.get("cells", ()):
+            row_arr = rows_map.get(r)
+            if row_arr is None:
+                row_arr = [None] * len(channels)
+                rows_map[r] = row_arr
+            row_arr[ch_i] = cell_obj
     n_rows: int = ord0["n_rows"]
 
     parts: list[str] = ['<table class="pat-table"><thead><tr><th class="row-col">ROW</th>']
@@ -612,7 +776,8 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
             inst_s = f"{c['i']:02X}" if isinstance(c["i"], int) else "··"
             vol_s = f"{c['v']:02X}" if isinstance(c["v"], int) else "··"
             fx_html_parts: list[str] = []
-            for fx in c["e"]:
+            for fx_ref in c["e"]:
+                fx = effects_catalog[fx_ref] if isinstance(fx_ref, int) else fx_ref
                 tip = f"{fx['raw']} — {fx['name']} ({fx['category']}): {fx['description']}"
                 fx_html_parts.append(
                     f'<span class="fx-chip" tabindex="0" '
@@ -647,8 +812,13 @@ def _render_asset_block(
 ) -> str:
     parts: list[str] = []
     if inst_dicts:
+        if len(inst_dicts) > _MAX_INSTRUMENT_CARDS:
+            parts.append(
+                f'<div class="notice-banner">Showing first {_MAX_INSTRUMENT_CARDS} of '
+                f'{len(inst_dicts)} instruments.</div>'
+            )
         parts.append('<div class="card-grid inst-grid">')
-        for idx, idict in enumerate(inst_dicts):
+        for idx, idict in enumerate(inst_dicts[:_MAX_INSTRUMENT_CARDS]):
             if "_slot" in idict:
                 slot = int(idict["_slot"])
             elif inst_objs is not None and idx < len(inst_objs):
@@ -1014,12 +1184,18 @@ _EMBEDDED_JS = """
   const themeBtn = document.getElementById("theme-toggle");
   const prTip = document.getElementById("pr-tip");
   const prWarn = document.getElementById("pr-warn");
+  const patWarn = document.getElementById("pat-warn");
   const prHost = document.getElementById("pr-host");
   const chToggles = document.getElementById("ch-toggles");
   const ordStrip = document.getElementById("order-strip");
   const patHost = document.getElementById("pat-host");
   const fxBar = document.getElementById("fx-bar");
   const statsHost = document.getElementById("stats-grid");
+  const safeHexRe = /^#[0-9a-fA-F]{6}$/;
+
+  function safeColor(c) {
+    return (typeof c === "string" && safeHexRe.test(c)) ? c : "#58a6ff";
+  }
 
   function effectiveTheme() {
     const cur = document.documentElement.getAttribute("data-theme") || "dark";
@@ -1107,7 +1283,7 @@ _EMBEDDED_JS = """
       ["Intro / Loop", t.intro_text + " / " + t.loop_text],
       ["Tick Rate", (sub.tick_hz !== null ? sub.tick_hz + " Hz" : "—") + " | spd " + (sub.speeds || []).join(",")],
       ["Layout", sub.n_channels + " ch | " + sub.n_orders + " ord | " + sub.n_rows + " rows"],
-      ["Note Events", String(t.note_events)],
+      ["Note Events", String(t.note_events) + (t.note_events_truncated ? "+" : "")],
       ["Termination", t.termination_reason + (t.unreachable_orders > 0 ? " (" + t.unreachable_orders + " unreach)" : "")]
     ];
     items.forEach(function (pair) {
@@ -1133,7 +1309,7 @@ _EMBEDDED_JS = """
       pill.className = "ch-pill" + (hiddenCh.has(ch.index) ? " off" : "");
       const dot = document.createElement("span");
       dot.className = "ch-dot";
-      dot.style.background = ch.color;
+      dot.style.background = safeColor(ch.color);
       pill.appendChild(dot);
       pill.appendChild(document.createTextNode(ch.label));
       pill.addEventListener("click", function () {
@@ -1182,8 +1358,29 @@ _EMBEDDED_JS = """
       return;
     }
     const ord = orders[ordIdx];
+    const tracksMap = sub.tracks || {};
+    const fxCatalog = sub.effects || [];
+    const tkeys = ord.track_keys || [];
     const rowMap = new Map();
-    (ord.rows || []).forEach(function (entry) { rowMap.set(entry[0], entry[1]); });
+    if (Array.isArray(ord.rows)) {
+      ord.rows.forEach(function (entry) { rowMap.set(entry[0], entry[1]); });
+    } else {
+      for (let ch = 0; ch < sub.channels.length; ch++) {
+        const tkey = tkeys[ch];
+        if (!tkey || !Object.prototype.hasOwnProperty.call(tracksMap, tkey)) continue;
+        const tdata = tracksMap[tkey];
+        if (!tdata || !Array.isArray(tdata.cells)) continue;
+        tdata.cells.forEach(function (pair) {
+          const r = pair[0];
+          let cols = rowMap.get(r);
+          if (!cols) {
+            cols = new Array(sub.channels.length).fill(null);
+            rowMap.set(r, cols);
+          }
+          cols[ch] = pair[1];
+        });
+      }
+    }
 
     const table = document.createElement("table");
     table.className = "pat-table";
@@ -1198,7 +1395,7 @@ _EMBEDDED_JS = """
       const th = document.createElement("th");
       const dot = document.createElement("span");
       dot.className = "ch-dot";
-      dot.style.background = ch.color;
+      dot.style.background = safeColor(ch.color);
       th.appendChild(dot);
       th.appendChild(document.createTextNode(ch.label));
       const tid = ord.tracks[ch.index];
@@ -1257,7 +1454,9 @@ _EMBEDDED_JS = """
         vSpan.textContent = typeof c.v === "number" ? c.v.toString(16).toUpperCase().padStart(2, "0") : "··";
         td.appendChild(vSpan);
 
-        (c.e || []).forEach(function (fx) {
+        (c.e || []).forEach(function (fxRef) {
+          const fx = (typeof fxRef === "number") ? fxCatalog[fxRef] : fxRef;
+          if (!fx) return;
           td.appendChild(document.createTextNode(" "));
           const chip = document.createElement("span");
           chip.className = "fx-chip";
@@ -1294,14 +1493,26 @@ _EMBEDDED_JS = """
         : "Hover or click notes to inspect; click channel pills to toggle";
     }
     if (prWarn) {
-      if (sub.piano_roll_total > sub.piano_roll_rendered) {
+      if (sub.piano_roll_truncated || (typeof sub.piano_roll_total === "number" && sub.piano_roll_total > sub.piano_roll_rendered)) {
+        const totalLabel = (typeof sub.piano_roll_total === "number")
+          ? sub.piano_roll_total.toLocaleString()
+          : (sub.piano_roll_rendered.toLocaleString() + "+");
         prWarn.textContent = "Showing first " + sub.piano_roll_rendered.toLocaleString()
-          + " of " + sub.piano_roll_total.toLocaleString()
-          + " note events (increase max_notes to show all).";
+          + " of " + totalLabel
+          + " note events (increase max_notes / max_total_notes to show all).";
         prWarn.classList.remove("hidden");
       } else {
         prWarn.textContent = "";
         prWarn.classList.add("hidden");
+      }
+    }
+    if (patWarn) {
+      if (sub.patterns_truncated) {
+        patWarn.textContent = "Pattern cells capped by max_pattern_cells (additional cells omitted).";
+        patWarn.classList.remove("hidden");
+      } else {
+        patWarn.textContent = "";
+        patWarn.classList.add("hidden");
       }
     }
     if (fxBar) {
@@ -1311,7 +1522,13 @@ _EMBEDDED_JS = """
       const parser = new DOMParser();
       const doc = parser.parseFromString(sub.piano_roll_svg, "image/svg+xml");
       clearNode(prHost);
-      if (doc.documentElement && doc.documentElement.tagName.toLowerCase() === "svg") {
+      if (doc.documentElement && !doc.querySelector("parsererror") && doc.documentElement.tagName.toLowerCase() === "svg") {
+        doc.querySelectorAll("script,foreignObject").forEach(function (el) { el.remove(); });
+        doc.querySelectorAll("*").forEach(function (el) {
+          Array.from(el.attributes).forEach(function (attr) {
+            if (attr.name.toLowerCase().startsWith("on")) el.removeAttribute(attr.name);
+          });
+        });
         const imported = document.importNode(doc.documentElement, true);
         prHost.appendChild(imported);
         applyZoom(imported, activeZoom);
@@ -1384,6 +1601,9 @@ def song_to_html(
     max_seconds: float | None = None,
     max_steps: int = 250_000,
     max_notes: int = 8000,
+    max_total_notes: int = DEFAULT_HTML_MAX_TOTAL_NOTES,
+    max_pattern_cells: int = DEFAULT_HTML_MAX_PATTERN_CELLS,
+    max_html_bytes: int = DEFAULT_HTML_MAX_HTML_BYTES,
     include_piano_roll: bool = True,
     include_patterns: bool = True,
     include_instruments: bool = True,
@@ -1406,10 +1626,18 @@ def song_to_html(
     max_seconds:
         Optional maximum timeline length in seconds for the piano roll.
     max_steps:
-        Maximum simulated playback rows safety bound (default ``250_000``).
+        Maximum simulated playback rows safety bound per subsong (default ``250_000``).
     max_notes:
-        Maximum note rectangles rendered in the SVG piano roll (default ``8000``).
-        When exceeded, a visible truncation notice is shown.
+        Maximum note rectangles rendered per subsong in the SVG piano roll (default ``8000``).
+        When exceeded, event collection stops early and a visible truncation notice is shown.
+    max_total_notes:
+        Aggregate note-event budget retained across all selected subsongs (default ``32_000``).
+    max_pattern_cells:
+        Aggregate unique non-empty pattern cell budget across all selected subsongs
+        (default ``50_000``). Shared tracks are stored once and referenced by ID.
+    max_html_bytes:
+        Maximum UTF-8 byte size of the generated HTML document (default ``16 MiB``).
+        Raises :class:`~pulseroll.errors.FormatError` if exceeded.
     include_piano_roll:
         Include the interactive inline SVG piano roll section.
     include_patterns:
@@ -1433,6 +1661,9 @@ def song_to_html(
         validate_float(max_seconds, min_value=0.0, name="max_seconds")
     validate_int(max_steps, min_value=1, name="max_steps")
     validate_int(max_notes, min_value=1, name="max_notes")
+    validate_int(max_total_notes, min_value=1, name="max_total_notes")
+    validate_int(max_pattern_cells, min_value=1, name="max_pattern_cells")
+    validate_int(max_html_bytes, min_value=1, name="max_html_bytes")
     validate_bool(include_piano_roll, name="include_piano_roll")
     validate_bool(include_patterns, name="include_patterns")
     validate_bool(include_instruments, name="include_instruments")
@@ -1447,6 +1678,17 @@ def song_to_html(
     else:
         sub_indices = tuple(range(len(song.subsongs)))
 
+    budget = _ReportBudget(
+        remaining_notes=max_total_notes,
+        remaining_cells=max_pattern_cells,
+        remaining_steps=max(max_steps, min(max_steps * max(1, len(sub_indices)), max_steps * 4)),
+        max_html_bytes=max_html_bytes,
+        estimated_bytes=len(_EMBEDDED_CSS) + len(_EMBEDDED_JS) + 1024,
+    )
+    if budget.estimated_bytes > max_html_bytes:
+        raise FormatError(f"HTML report exceeds max_html_bytes limit ({max_html_bytes} bytes).")
+
+    effect_cache: dict[tuple[str, int | None], dict[str, Any]] = {}
     sub_payloads = [
         _extract_subsong_payload(
             song,
@@ -1457,6 +1699,8 @@ def song_to_html(
             max_notes=max_notes,
             include_piano_roll=include_piano_roll,
             include_patterns=include_patterns,
+            budget=budget,
+            effect_cache=effect_cache,
         )
         for idx in sub_indices
     ]
@@ -1465,6 +1709,7 @@ def song_to_html(
     if include_lint is not None:
         lreport = lint_song(song, target=include_lint, subsong=subsong)
         lint_html = _render_lint_panel(lreport)
+        budget.consume_bytes(len(lint_html))
 
     doc_title = title if title is not None else (song.title or f"Untitled ({song.FORMAT_NAME})")
     author = song.author or ""
@@ -1485,6 +1730,7 @@ def song_to_html(
     stats_html = ""
     if first_sub is not None:
         t = first_sub["timing"]
+        ne_txt = f"{t['note_events']}+" if t.get("note_events_truncated") else str(t["note_events"])
         stat_pairs = (
             ("Duration", f"{t['total_text']} ({'loops' if t['loops'] else 'one-shot'})"),
             ("Intro / Loop", f"{t['intro_text']} / {t['loop_text']}"),
@@ -1495,7 +1741,7 @@ def song_to_html(
                 else "—",
             ),
             ("Layout", f"{first_sub['n_channels']} ch | {first_sub['n_orders']} ord | {first_sub['n_rows']} rows"),
-            ("Note Events", str(t["note_events"])),
+            ("Note Events", ne_txt),
             (
                 "Termination",
                 f"{t['termination_reason']}"
@@ -1515,11 +1761,13 @@ def song_to_html(
             if first_sub["piano_roll_fallback"]
             else '<span class="muted">Hover or click notes to inspect; click channel pills to toggle</span>'
         )
-        trunc_html = ""
-        if first_sub["piano_roll_total"] > first_sub["piano_roll_rendered"]:
+        pr_tot = first_sub["piano_roll_total"]
+        pr_ren = first_sub["piano_roll_rendered"]
+        if first_sub.get("piano_roll_truncated") or (isinstance(pr_tot, int) and pr_tot > pr_ren):
+            tot_lbl = f"{pr_tot:,}" if isinstance(pr_tot, int) else f"{pr_ren:,}+"
             trunc_msg = (
-                f"Showing first {first_sub['piano_roll_rendered']:,} of "
-                f"{first_sub['piano_roll_total']:,} note events (increase max_notes to show all)."
+                f"Showing first {pr_ren:,} of {tot_lbl} note events "
+                f"(increase max_notes / max_total_notes to show all)."
             )
             trunc_html = f'<div class="notice-banner" id="pr-warn">{_esc(trunc_msg)}</div>'
         else:
@@ -1543,10 +1791,19 @@ def song_to_html(
     pat_panel_html = ""
     if include_patterns and first_sub is not None:
         static_grid = _render_static_order_table(first_sub)
+        budget.consume_bytes(len(static_grid))
+        if first_sub.get("patterns_truncated"):
+            pat_warn_html = (
+                '<div class="notice-banner" id="pat-warn">'
+                "Pattern cells capped by max_pattern_cells (additional cells omitted).</div>"
+            )
+        else:
+            pat_warn_html = '<div class="notice-banner hidden" id="pat-warn"></div>'
         pat_panel_html = (
             '<section class="panel" id="pattern-panel">'
             '<div class="panel-head"><h2>Annotated Pattern &amp; Order Inspector</h2>'
             '<span class="muted">Hover or click any hex effect for decoded semantics</span></div>'
+            f"{pat_warn_html}"
             '<div class="order-strip" id="order-strip"></div>'
             '<div class="fx-bar" id="fx-bar">Hover or click a highlighted effect badge in the grid below to inspect it.</div>'
             f'<div class="pat-scroll" id="pat-host">{static_grid}</div>'
@@ -1560,6 +1817,7 @@ def song_to_html(
             sub_indices,
             single_subsong=sub_indices[0] if subsong is not None else None,
         )
+        budget.consume_bytes(len(cards_html))
         inst_panel_html = (
             '<section class="panel" id="instruments-panel">'
             '<div class="panel-head"><h2>Instruments, Wavetables &amp; Samples</h2>'
@@ -1594,11 +1852,12 @@ def song_to_html(
     toggle_label = "Dark theme" if theme == "light" else ("Toggle theme" if theme == "auto" else "Light theme")
     author_line = f'<div class="muted">by {_esc(author)}</div>' if author else ""
 
-    return (
+    doc = (
         f'<!DOCTYPE html>\n'
         f'<html lang="en" data-theme="{_esc(theme)}">\n'
         f"<head>\n"
         f'<meta charset="utf-8"/>\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{_OFFLINE_CSP}"/>\n'
         f'<meta name="viewport" content="width=device-width, initial-scale=1"/>\n'
         f"<title>{_esc(doc_title)} — pulseroll report</title>\n"
         f"<style>{_EMBEDDED_CSS}</style>\n"
@@ -1626,6 +1885,12 @@ def song_to_html(
         f"</body>\n"
         f"</html>\n"
     )
+    doc_byte_len = len(doc.encode("utf-8"))
+    if doc_byte_len > max_html_bytes:
+        raise FormatError(
+            f"HTML report exceeds max_html_bytes limit ({doc_byte_len} > {max_html_bytes} bytes)."
+        )
+    return doc
 
 
 def export_html_report(
@@ -1638,6 +1903,9 @@ def export_html_report(
     max_seconds: float | None = None,
     max_steps: int = 250_000,
     max_notes: int = 8000,
+    max_total_notes: int = DEFAULT_HTML_MAX_TOTAL_NOTES,
+    max_pattern_cells: int = DEFAULT_HTML_MAX_PATTERN_CELLS,
+    max_html_bytes: int = DEFAULT_HTML_MAX_HTML_BYTES,
     include_piano_roll: bool = True,
     include_patterns: bool = True,
     include_instruments: bool = True,
@@ -1657,6 +1925,9 @@ def export_html_report(
         max_seconds=max_seconds,
         max_steps=max_steps,
         max_notes=max_notes,
+        max_total_notes=max_total_notes,
+        max_pattern_cells=max_pattern_cells,
+        max_html_bytes=max_html_bytes,
         include_piano_roll=include_piano_roll,
         include_patterns=include_patterns,
         include_instruments=include_instruments,
