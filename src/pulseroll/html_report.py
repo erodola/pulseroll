@@ -3,7 +3,7 @@
 Generates a single portable ``.html`` file with embedded CSS, inline SVG piano
 roll & wavetable previews, annotated pattern/order inspector with human-readable
 :meth:`~pulseroll.song.Song.decode_effect` popovers, and instrument/patch cards
-across all 13 chip-tracker formats — with zero external network requests.
+across all 14 chip-tracker formats — with zero external network requests.
 """
 
 from __future__ import annotations
@@ -800,6 +800,20 @@ def _render_instrument_cards(
                     inst_dicts.append(copy_item)
                 slot += 1
 
+    inst_objs_eff: Sequence[Any] = song.instruments
+    if song.FORMAT_NAME == "sf2" and inst_dicts and song.instruments:
+        trim_len = min(len(inst_dicts), len(song.instruments))
+        while trim_len > 0:
+            last_inst = song.instruments[trim_len - 1]
+            last_slot = song._instrument_slot(trim_len - 1, last_inst)
+            is_empty_fn = getattr(last_inst, "is_empty", None)
+            if callable(is_empty_fn) and is_empty_fn() and last_slot not in used_set:
+                trim_len -= 1
+            else:
+                break
+        inst_dicts = inst_dicts[:trim_len]
+        inst_objs_eff = list(song.instruments[:trim_len])
+
     return _render_asset_block(
         song,
         inst_dicts,
@@ -807,7 +821,7 @@ def _render_instrument_cards(
         song.wavetables,
         sample_dicts,
         used_set,
-        inst_objs=song.instruments,
+        inst_objs=inst_objs_eff,
     )
 
 

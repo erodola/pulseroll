@@ -4,6 +4,41 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-19
+
+Post-v1.8.0 SID Factory II (`.sf2`) live-6510 & 4-persona audit fixes covering core `SF2Song` editing/hardware parity (`#263`), `concatenate_songs()` table/tempo/Furnace/GT2 fixes (`#264`), fuzz/crash & CLI `--json` security hardening (`#265`), and cross-format parity, `sf2_standard` linting, and 14-format documentation polish (`#266`).
+
+### Added
+- **`sf2_standard` hardware/driver lint profile (`#266`)**:
+  - Added and registered `sf2_standard` in `pulseroll.lint` checking SID Factory II hard driver limits (256-byte packed sequences & order lists, 128 sequences, 32 instruments, 64 commands, Init subsong capacity, table bounds, and Driver 11.02+ `Td`/`Te` version guards).
+- **SF2 order-list helpers, command decoding, top-level exports & authoring guide (`#263`, `#266`)**:
+  - Added `SF2Song.get_order_list()` and `SF2Song.set_order_list()` (matching `GoatTrackerSong`).
+  - Extended `decode_sf2_effect()` and `SF2Song.decode_effect()` to resolve Driver 11 command opcodes (`slide`, `vibrato`, `portamento`, `arpeggio`, `tempo_program`, etc.) and `Commands` table row descriptions.
+  - Re-exported `DEFAULT_SF2_SEQUENCE_ROWS`, `MAX_SF2_*`, `SF2_LAYOUT_*`, `SF2_TABLE_*`, and `decode_sf2_effect` at top-level `pulseroll` and sorted `DEFAULT_SF2_*` alphabetically in `__all__`.
+  - Added an SF2 From-Scratch Authoring Guide (starting from an official `.prg` driver binary) to `docs/usage.md` and added `"sf2"` to `benchmarks/micro.py`.
+
+### Fixed
+- **`SF2Song` core editing, live-6510 parity & round-trip `diff` (`#263`)**:
+  - Set format-native class bounds on `SF2Song` (`MIN_SEMITONE=1`, `MAX_SEMITONE=0x6F`, `MIN_VOLUME=None`, `MAX_VOLUME=None`, `MAX_INSTRUMENTS=32`, `ALLOWED_SPECIAL_NOTES={"off", "keyon"}`) so `set_volume()` raises `NotImplementedError` and `transpose()` respects `C#0..D#9`.
+  - Added bidirectional `_SF2OrderMatrix` synchronization (`orders.set`, `orders.set_transpose`, `append_order`, `insert_order`, `remove_order`), CoW shared-sequence cloning in `SF2Song._clone_shared_track()` and `Song.clear_channel_notes()`, and preserved unequal-length `order_lists` in `sync_order_lists_from_orders()`.
+  - Pinned implicit Instrument `0` in `SF2Song.remove_unused_instruments()` (preventing live-6510 default-voice corruption), synced `inst_tbl.rows`, and kept `inst_tbl.row_texts` and `auxiliary.table_texts` aligned on blank names.
+  - Initialized `Init` table rows (including master volume `0x0F`) in `add_subsong()` and shifted `Init` rows / refreshed `title` & `selected_song` in `remove_subsong()`.
+  - Synchronized `title`, `pal`, `sid_model`, `select_subsong()`, `Tempo` table speeds, and `instruments` <-> `Instruments` table edits without mutating `SF2Song` in place on `to_bytes()`; rejected `instrument + L00` and duplicate `Cxx` at edit and save time (normalizing `C` before `L`); canonicalized redundant row-0 `"off"` / gate-on `"keyon"` in `diff()`; preserved `_orig_seq_snapshots` on identity `remove_unused_tracks()`; and gated Driver 11 `Td`/`Te` global checks strictly on `version_major == 11 and version_minor >= 2`.
+- **`concatenate_songs()` SF2, Furnace & GoatTracker 2 fixes (`#264`)**:
+  - Merged and relocated `Wave`, `Pulse`, `Filter`, `Arp`, `HR`, and `Tempo` table slices in `_merge_sf2_assets()` (remapping instrument and Driver 11 `Commands` pointers before deduplication, and rejecting mismatched driver minor versions or table column widths).
+  - Simulated actual ending SF2 tempo state (including mid-song `Td` changes and funktempo phase) in `_concat_sf2()` and raised `ValueError` instead of silently ignoring unsupported/blocked tempo switches when `preserve_tempo=True`.
+  - Scaled Furnace header `virtual_tempo_num/den > 255` into `1..255` (`_scale_furnace_vtempo()`) when boundary `FDxx`/`FExx` is injected, eliminating live `Furnace 0.6.8.3` Frame-0 Bresenham `tempoAccum` spikes.
+  - Prevented GoatTracker 2 global `F03..F7F` fallback injection to the right of a channel with per-channel `F80..FFF`, fixing `gt2_gts5_mono.sng` self-concat timing (`1.92s`).
+- **Fuzz/crash hardening & CLI `--json` security (`#265`)**:
+  - Rejected 0-column non-empty SF2 tables with `FormatError` and guarded empty `Tempo` rows in `_simulate_playback_rows()`.
+  - Escaped raw DEL (`\x7f`) and C1 terminal control characters (`\x80-\x9f`) as `\u00xx` across all 6 CLI `--json` subcommands in `_dump_json()`.
+  - Made 0-order SF2 modules (`0xFE` / `0xFF 0x00`) consistent across `probe_bytes()`, `load_song()`, `to_bytes()`, and `sync_orders_from_order_lists()`.
+  - Raised `FormatError` (never raw `struct.error`) when SF2 auxiliary blocks exceed 65,535 bytes or 255 tables, and fixed `_serialize_aux_songs()` on empty `song_names`.
+- **Cross-format parity, `sid_hardware` & 14-format sweep (`#266`)**:
+  - Excluded duplicate `tables` and `sequences` attributes from `SF2Song._DIFF_SKIP` and `_EXPORT_SKIP`.
+  - Made `sid_hardware` `SID002` apply SF2 orderlist transpositions and `C#0` lower bound, and made `SID003` scan only reachable SF2 `Wave` table rows (handling Driver 12 cleanly).
+  - Rendered `Cell(note="keyon")` as 3-char `+++` in `repr()` / `to_ascii()`; reused/pruned muted-channel sequences in `_mute_sf2_stem()` (and wrote unpadded final edited sequences) so SF2 stems are smaller than the full song; aligned `probe_sf2()` and `SF2Song` `system`/`chips` labels; trimmed blank trailing SF2 instrument slots in CLI `pulseroll instruments` and HTML reports; and updated all stale `"13 formats"` / `"10 formats"` / missing `"sf2"` references across code, docs, benchmarks, and tests.
+
 ## [1.8.0] - 2026-12-18
 
 Native **SID Factory II (`.sf2`)** Commodore 64 SID module support (`#121`) with day-1 parity across probing, timing, MIDI, HTML, linting, optimization, stem splitting, concatenation, and CLI, plus post-v1.7.4 deep-edge fixes (`#261`).

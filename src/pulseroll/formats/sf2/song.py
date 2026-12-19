@@ -8,14 +8,19 @@ from collections.abc import Iterator, Sequence
 from typing import BinaryIO
 
 from ..._validation import note_to_semitone, validate_bool, validate_int
-from ...effects import Effect
+from ...effects import Effect, EffectInfo
 from ...song import Song
 from ...timeline import NoteEvent, _CellNoteControls, _SimulatedStep
 from ...timing import TimingSetup, _check_step_limit, _LoopTracker
 from ...types import _EMPTY_CELL, Cell, OrderMatrix, Subsong, Track
-from ...views import CellView, PlaybackRowView
+from ...views import CellView, PlaybackRowView, SongDifference
 from .codec import (
     _ParsedSF2,
+    _resolve_sf2_instruments,
+    _sf2_chips,
+    _sf2_sid_label,
+    _sf2_system_name,
+    _validate_sf2_cell,
     build_minimal_sf2_image,
     parse_sf2_bytes,
     serialize_sf2,
@@ -29,8 +34,8 @@ from .instruments import (
     MAX_SF2_INSTRUMENTS,
     MAX_SF2_SEQUENCE_EVENTS,
     MAX_SF2_SEQUENCES,
+    SF2_REGION_NTSC,
     SF2_REGION_PAL,
-    SF2_SID_6581,
     SF2_SID_8580,
     SF2AuxiliaryData,
     SF2DriverCommon,
@@ -57,24 +62,126 @@ def _default_channel_names(n_channels: int) -> list[str]:
     return [f"SID {i + 1}" for i in range(n_channels)]
 
 
-def _system_name(n_channels: int, sid_model: int) -> str:
-    chip_str = "6581" if sid_model == SF2_SID_6581 else "8580"
-    if n_channels <= 3:
-        return f"Commodore 64 SID ({chip_str})"
-    n_sids = (n_channels + 2) // 3
-    if n_sids == 2:
-        return f"Commodore 64 Dual SID ({chip_str})"
-    return f"Commodore 64 {n_sids}xSID ({chip_str})"
+class _SF2OrderMatrix(OrderMatrix):
+    """OrderMatrix view synchronized bidirectionally with a subsong's native :class:`SF2OrderList`s."""
+
+    __slots__ = ("_channel_orders",)
+
+    def __init__(
+        self,
+        channel_orders: list[SF2OrderList],
+        n_channels: int,
+        rows: Sequence[Sequence[int]],
+        *,
+        transposes: Sequence[Sequence[int]] | None = None,
+        max_track_idx: int = MAX_SF2_SEQUENCES - 1,
+    ) -> None:
+        self._channel_orders: list[SF2OrderList] | None = None
+        super().__init__(
+            n_channels,
+            rows,
+            transposes=transposes,
+            supports_transposes=True,
+            max_track_idx=max_track_idx,
+        )
+        self._channel_orders = channel_orders
+
+    def _ensure_step(self, ch: int, target_idx: int) -> None:
+        assert self._channel_orders is not None
+        ol = self._channel_orders[ch]
+        if target_idx >= len(ol.steps):
+            for k in range(len(ol.steps), target_idx + 1):
+                tr_v = 0 if self._transposes is None else self._transposes[k][ch]
+                ol.steps.append(SF2OrderStep(sequence=self._rows[k][ch], transpose=tr_v))
+
+    def set(self, order_idx: int, channel: int, track_idx: int) -> None:
+        super().set(order_idx, channel, track_idx)
+        if self._channel_orders is not None:
+            o, ch = self._validate_coords(order_idx, channel)
+            self._ensure_step(ch, o)
+            self._channel_orders[ch].steps[o].sequence = self._rows[o][ch]
+
+    def set_transpose(self, order_idx: int, channel: int, semitones: int) -> None:
+        if self._channel_orders is not None:
+            validate_int(semitones, min_value=-32, max_value=93, name="semitones")
+        super().set_transpose(order_idx, channel, semitones)
+        if self._channel_orders is not None:
+            o, ch = self._validate_coords(order_idx, channel)
+            self._ensure_step(ch, o)
+            self._channel_orders[ch].steps[o].transpose = int(semitones)
+
+    def append_order(
+        self,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> int:
+        if self._channel_orders is not None and transposes is not None:
+            if len(transposes) != self._n_channels:
+                raise ValueError(f"Expected {self._n_channels} transpose values, got {len(transposes)}.")
+            for v in transposes:
+                validate_int(v, min_value=-32, max_value=93, name="semitones")
+        prev_len = len(self._rows)
+        new_idx = super().append_order(row, transposes=transposes)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                for k in range(len(ol.steps), prev_len):
+                    tr_prev = 0 if self._transposes is None else self._transposes[k][ch]
+                    ol.steps.append(SF2OrderStep(sequence=self._rows[k][ch], transpose=tr_prev))
+                tr_val = 0 if transposes is None else int(transposes[ch])
+                ol.steps.append(SF2OrderStep(sequence=self._rows[new_idx][ch], transpose=tr_val))
+        return new_idx
+
+    def insert_order(
+        self,
+        order_idx: int,
+        row: Sequence[int],
+        *,
+        transposes: Sequence[int] | None = None,
+    ) -> None:
+        if self._channel_orders is not None and transposes is not None:
+            if len(transposes) != self._n_channels:
+                raise ValueError(f"Expected {self._n_channels} transpose values, got {len(transposes)}.")
+            for v in transposes:
+                validate_int(v, min_value=-32, max_value=93, name="semitones")
+        prev_len = len(self._rows)
+        super().insert_order(order_idx, row, transposes=transposes)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                for k in range(len(ol.steps), prev_len):
+                    row_src = k if k < order_idx else k + 1
+                    tr_prev = 0 if self._transposes is None else self._transposes[row_src][ch]
+                    ol.steps.append(SF2OrderStep(sequence=self._rows[row_src][ch], transpose=tr_prev))
+                tr_val = 0 if transposes is None else int(transposes[ch])
+                ol.steps.insert(order_idx, SF2OrderStep(sequence=self._rows[order_idx][ch], transpose=tr_val))
+                if ol.loop_step is not None and ol.loop_step >= order_idx:
+                    ol.loop_step += 1
+
+    def remove_order(self, order_idx: int) -> None:
+        super().remove_order(order_idx)
+        if self._channel_orders is not None:
+            for ch in range(self._n_channels):
+                ol = self._channel_orders[ch]
+                if order_idx < len(ol.steps):
+                    ol.steps.pop(order_idx)
+                    if ol.loop_step is not None:
+                        if ol.loop_step > order_idx:
+                            ol.loop_step -= 1
+                        elif ol.loop_step >= len(ol.steps):
+                            ol.loop_step = max(0, len(ol.steps) - 1)
 
 
 def _build_sf2_order_matrix(
-    ch_orders: Sequence[SF2OrderList],
+    ch_orders: list[SF2OrderList],
     n_channels: int,
 ) -> tuple[OrderMatrix, int]:
     max_len = max((len(ol.steps) for ol in ch_orders), default=0)
+    n_orders = max(1, max_len)
     rows: list[list[int]] = []
     transposes: list[list[int]] = []
-    for o in range(max_len):
+    for o in range(n_orders):
         r_seq: list[int] = []
         r_tr: list[int] = []
         for ch in range(n_channels):
@@ -92,14 +199,49 @@ def _build_sf2_order_matrix(
         transposes.append(r_tr)
     restart = 0
     if ch_orders and ch_orders[0].loop_step is not None and ch_orders[0].steps:
-        restart = min(ch_orders[0].loop_step, max(0, max_len - 1))
-    matrix = OrderMatrix(
+        restart = min(ch_orders[0].loop_step, max(0, n_orders - 1))
+    matrix = _SF2OrderMatrix(
+        ch_orders,
         n_channels,
         rows,
         transposes=transposes,
         max_track_idx=MAX_SF2_SEQUENCES - 1,
     )
     return matrix, restart
+
+
+def _canonicalize_sf2_track_gates(track: Track) -> Track:
+    """Return a copy of ``track`` with redundant wire-invisible gate-state notes cleared (for diff parity)."""
+    gate_on = False
+    changed = False
+    cells: dict[int, Cell] = {}
+    for r, cell in track.iter_nonempty():
+        note = cell.note
+        low = note.lower() if note else ""
+        if low == "off":
+            if gate_on:
+                gate_on = False
+                cells[r] = cell
+            else:
+                changed = True
+                if cell.instrument is not None or cell.effects:
+                    cells[r] = Cell("", cell.instrument, None, cell.effects)
+        elif low == "keyon":
+            if not gate_on:
+                gate_on = True
+                cells[r] = cell
+            else:
+                changed = True
+                if cell.instrument is not None or cell.effects:
+                    cells[r] = Cell("", cell.instrument, None, cell.effects)
+        elif note:
+            gate_on = True
+            cells[r] = cell
+        else:
+            cells[r] = cell
+    if not changed:
+        return track
+    return Track._from_cells(track.n_rows, cells, name=track.name)
 
 
 class SF2Song(Song):
@@ -114,12 +256,20 @@ class SF2Song(Song):
 
     FORMAT_NAME = "sf2"
     FILE_EXTENSIONS = (".sf2",)
+    MIN_SEMITONE = 1
+    MAX_SEMITONE = 0x6F
+    MIN_VOLUME = None
+    MAX_VOLUME = None
+    MAX_INSTRUMENTS = MAX_SF2_INSTRUMENTS
+    ALLOWED_SPECIAL_NOTES = frozenset({"off", "keyon"})
     ALLOW_MISSING_EFFECT_PARAM = False
     GLOBAL_EFFECT_CODES = frozenset()
     _EFFECT_DECODER = staticmethod(decode_sf2_effect)
     IMMUTABLE_SHARED_TRACK_ZERO = False
     MAX_EFFECT_COLUMNS = 2
-    _DIFF_PROPERTIES = ("pal", "sid_model", "speed_multiplier", "driver_name", "driver_version")
+    _DIFF_PROPERTIES = ("title", "pal", "sid_model", "speed_multiplier", "driver_name", "driver_version")
+    _DIFF_SKIP = frozenset({"tables", "sequences"})
+    _EXPORT_SKIP = frozenset({"tables", "sequences"})
 
     def __init__(
         self,
@@ -138,6 +288,7 @@ class SF2Song(Song):
         mult = validate_int(speed_multiplier, min_value=1, max_value=16, name="speed_multiplier")
         t_ticks = validate_int(tempo_ticks, min_value=1, max_value=127, name="tempo_ticks")
 
+        self._title: str = ""
         super().__init__()
         self._pal: bool = pal_flag
         self._sid_model: int = sid_m
@@ -151,6 +302,8 @@ class SF2Song(Song):
         self._orig_seq_snapshots: dict[int, tuple[Track, bytes]] = {}
         self._orig_aux_bytes: bytes = b""
         self._orig_aux_snapshot: SF2AuxiliaryData | None = None
+        self._orig_inst_rows: list[list[int]] = []
+        self._orig_inst_names: list[str] = []
 
         self.driver_descriptor: SF2DriverDescriptor = SF2DriverDescriptor()
         self.driver_common: SF2DriverCommon = SF2DriverCommon()
@@ -182,6 +335,8 @@ class SF2Song(Song):
         self._orig_seq_snapshots = parsed.orig_seq_snapshots
         self._orig_aux_bytes = parsed.orig_aux_bytes
         self._orig_aux_snapshot = parsed.orig_aux_snapshot
+        self._orig_inst_rows = [r[:] for r in parsed.orig_inst_rows]
+        self._orig_inst_names = list(parsed.orig_inst_names)
 
         self.driver_descriptor = parsed.descriptor
         self.driver_common = parsed.driver_common
@@ -199,9 +354,9 @@ class SF2Song(Song):
         self._speed_multiplier = speed_multiplier
 
         n_ch = parsed.music_data.track_count
-        self.system = _system_name(n_ch, self._sid_model)
+        self.system = _sf2_system_name(n_ch, self._sid_model)
         self.tracker = f"SID Factory II ({parsed.descriptor.driver_name})"
-        self.title = parsed.auxiliary.song_names[0] if parsed.auxiliary.song_names else ""
+        self._title = parsed.auxiliary.song_names[0] if parsed.auxiliary.song_names else ""
         self.author = ""
 
         base_hz = DEFAULT_SF2_PAL_HZ if self._pal else DEFAULT_SF2_NTSC_HZ
@@ -211,8 +366,8 @@ class SF2Song(Song):
         subs: list[Subsong] = []
         for s_idx, sub_ols in enumerate(self.order_lists):
             matrix, restart = _build_sf2_order_matrix(sub_ols, n_ch)
-            # Determine representative row count from first referenced sequence
-            rep_rows = DEFAULT_SF2_SEQUENCE_ROWS
+            # Determine representative row count from first referenced sequence (or slot 0 if order lists are empty)
+            rep_rows = self.sequences[0].n_rows if 0 in self.sequences else DEFAULT_SF2_SEQUENCE_ROWS
             for ol in sub_ols:
                 if ol.steps and ol.steps[0].sequence in self.sequences:
                     rep_rows = self.sequences[ol.steps[0].sequence].n_rows
@@ -242,6 +397,29 @@ class SF2Song(Song):
         self.current_subsong = min(parsed.auxiliary.selected_song, max(0, len(subs) - 1))
 
     @property
+    def title(self) -> str:
+        """Song title (synchronized with subsong 0's name in SF2 auxiliary metadata)."""
+        subs: list[Subsong] | None = getattr(self, "subsongs", None)
+        if subs:
+            return subs[0].name
+        return str(getattr(self, "_title", ""))
+
+    @title.setter
+    def title(self, value: str) -> None:
+        if not isinstance(value, str):
+            raise TypeError(f"Expected str for title, got {type(value).__name__}.")
+        self._title = value
+        subs = getattr(self, "subsongs", None)
+        if subs:
+            subs[0].name = value
+        aux = getattr(self, "auxiliary", None)
+        if aux is not None:
+            if aux.song_names:
+                aux.song_names[0] = value
+            elif value:
+                aux.song_names = [value]
+
+    @property
     def driver_name(self) -> str:
         """Embedded SF2 C64 driver name (from header block 1)."""
         return self.driver_descriptor.driver_name
@@ -259,6 +437,7 @@ class SF2Song(Song):
     @pal.setter
     def pal(self, value: bool) -> None:
         self._pal = validate_bool(value, name="pal")
+        self.auxiliary.region = SF2_REGION_PAL if self._pal else SF2_REGION_NTSC
         self._sync_subsong_timing()
 
     @property
@@ -269,7 +448,14 @@ class SF2Song(Song):
     @sid_model.setter
     def sid_model(self, value: int) -> None:
         self._sid_model = validate_int(value, min_value=0, max_value=1, name="sid_model")
-        self.system = _system_name(self.music_data.track_count, self._sid_model)
+        self.auxiliary.sid_model = self._sid_model
+        self.system = _sf2_system_name(self.music_data.track_count, self._sid_model)
+
+    def select_subsong(self, idx: int) -> Subsong:
+        """Switch active subsong and keep :attr:`auxiliary` ``selected_song`` synchronized."""
+        sub = super().select_subsong(idx)
+        self.auxiliary.selected_song = self.current_subsong
+        return sub
 
     @property
     def speed_multiplier(self) -> int:
@@ -357,6 +543,27 @@ class SF2Song(Song):
     def _shared_pool(self) -> dict[int, Track]:
         return self.sequences
 
+    def get_order_list(self, channel: int, *, subsong: int | None = None) -> SF2OrderList:
+        """Return the native :class:`SF2OrderList` for ``channel`` in ``subsong``."""
+        idx, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        return self.order_lists[idx][ch]
+
+    def set_order_list(
+        self,
+        channel: int,
+        order_list: SF2OrderList,
+        *,
+        subsong: int | None = None,
+    ) -> None:
+        """Replace the native :class:`SF2OrderList` for ``channel`` and sync ``subsong.orders``."""
+        idx, sub = self._resolve_subsong(subsong)
+        ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
+        if not isinstance(order_list, SF2OrderList):
+            raise TypeError(f"Expected SF2OrderList, got {type(order_list).__name__}.")
+        self.order_lists[idx][ch] = order_list.copy()
+        self.sync_orders_from_order_lists(subsong=idx)
+
     def sync_orders_from_order_lists(self, *, subsong: int | None = None) -> None:
         """Rebuild ``sub.orders`` and ``sub.restart_order`` from :attr:`order_lists`."""
         indices = range(len(self.subsongs)) if subsong is None else [self._resolve_subsong(subsong)[0]]
@@ -368,10 +575,17 @@ class SF2Song(Song):
             sub.restart_order = restart
 
     def sync_order_lists_from_orders(self, *, subsong: int | None = None) -> None:
-        """Rebuild :attr:`order_lists` from ``sub.orders`` and ``sub.restart_order``."""
+        """Rebuild :attr:`order_lists` from ``sub.orders`` when ``sub.orders`` was replaced externally.
+
+        When ``sub.orders`` is already the live synchronized matrix bound to
+        :attr:`order_lists`, unequal per-channel order list lengths are preserved
+        intact rather than padded to the longest channel.
+        """
         indices = range(len(self.subsongs)) if subsong is None else [self._resolve_subsong(subsong)[0]]
         for idx in indices:
             sub = self.subsongs[idx]
+            if isinstance(sub.orders, _SF2OrderMatrix) and sub.orders._channel_orders is self.order_lists[idx]:
+                continue
             new_ols: list[SF2OrderList] = []
             for ch in range(sub.n_channels):
                 steps: list[SF2OrderStep] = []
@@ -386,6 +600,38 @@ class SF2Song(Song):
                     loop_s = min(sub.restart_order, max(0, len(steps) - 1)) if steps else 0
                 new_ols.append(SF2OrderList(steps=steps, loop_step=loop_s))
             self.order_lists[idx] = new_ols
+            self.sync_orders_from_order_lists(subsong=idx)
+
+    def _clone_shared_track(
+        self,
+        subsong_idx: int,
+        old_tid: int,
+        target_refs: Sequence[tuple[int, int]],
+    ) -> Track | None:
+        """Clone a shared sequence for ``target_refs`` and update both :attr:`order_lists` and ``sub.orders``."""
+        src = self.sequences.get(old_tid)
+        if src is None:
+            return None
+        used: set[int] = set(self.sequences.keys())
+        for sub_ols in self.order_lists:
+            for ol in sub_ols:
+                for st in ol.steps:
+                    used.add(st.sequence)
+        new_tid: int | None = None
+        for cand in range(self.music_data.sequence_count):
+            if cand not in used:
+                new_tid = cand
+                break
+        if new_tid is None:
+            return None
+        cloned = src.copy()
+        self.sequences[new_tid] = cloned
+        sub_ols = self.order_lists[subsong_idx]
+        for o, ch in target_refs:
+            if 0 <= ch < len(sub_ols) and 0 <= o < len(sub_ols[ch].steps):
+                sub_ols[ch].steps[o].sequence = new_tid
+        self.sync_orders_from_order_lists(subsong=subsong_idx)
+        return cloned
 
     def _channel_order_track(self, sub: Subsong, order_idx: int, channel: int) -> int | None:
         s_idx = next((i for i, s in enumerate(self.subsongs) if s is sub), self.current_subsong)
@@ -398,8 +644,58 @@ class SF2Song(Song):
         s_idx = next((i for i, s in enumerate(self.subsongs) if s is sub), self.current_subsong)
         return max((len(ol.steps) for ol in self.order_lists[s_idx]), default=0)
 
-    def _on_order_matrix_mutated(self, subsong_idx: int) -> None:
-        self.sync_order_lists_from_orders(subsong=subsong_idx)
+    def _sync_for_diff(self) -> None:
+        for i in range(len(self.subsongs)):
+            self.sync_orders_from_order_lists(subsong=i)
+        self._sync_subsong_timing()
+        inst_tbl = self._get_instrument_table()
+        if inst_tbl is not None:
+            res_rows, res_texts = _resolve_sf2_instruments(self)
+            for i in range(min(len(res_rows), len(inst_tbl.rows))):
+                inst_tbl.rows[i][:] = res_rows[i]
+                if i < len(self.instruments):
+                    self.instruments[i].raw_bytes = inst_tbl.rows[i]
+            inst_tbl.row_texts = list(res_texts)
+            for i, inst in enumerate(self.instruments):
+                inst.name = res_texts[i] if i < len(res_texts) else ""
+            self._orig_inst_rows = [r[:] for r in res_rows]
+            self._orig_inst_names = [inst.name for inst in self.instruments]
+
+    def diff(
+        self,
+        other: Song,
+        *,
+        buffers: bool = True,
+        max_differences: int | None = None,
+    ) -> list[SongDifference]:
+        """Compare this song against ``other``, syncing derived views and canonicalizing gate states."""
+        self._sync_for_diff()
+        if isinstance(other, SF2Song):
+            other._sync_for_diff()
+            # Temporarily compare gate-canonicalized tracks if any sequence holds redundant row-0 'off' / gate-on 'keyon'
+            a_canon = {k: _canonicalize_sf2_track_gates(v) for k, v in self.sequences.items()}
+            b_canon = {k: _canonicalize_sf2_track_gates(v) for k, v in other.sequences.items()}
+            a_changed = any(a_canon[k] is not self.sequences[k] for k in a_canon)
+            b_changed = any(b_canon[k] is not other.sequences[k] for k in b_canon)
+            if a_changed or b_changed:
+                orig_a = dict(self.sequences)
+                orig_b = dict(other.sequences)
+                try:
+                    if a_changed:
+                        self.sequences.clear()
+                        self.sequences.update(a_canon)
+                    if b_changed:
+                        other.sequences.clear()
+                        other.sequences.update(b_canon)
+                    return super().diff(other, buffers=buffers, max_differences=max_differences)
+                finally:
+                    if a_changed:
+                        self.sequences.clear()
+                        self.sequences.update(orig_a)
+                    if b_changed:
+                        other.sequences.clear()
+                        other.sequences.update(orig_b)
+        return super().diff(other, buffers=buffers, max_differences=max_differences)
 
     @property
     def n_orders(self) -> int:
@@ -425,10 +721,11 @@ class SF2Song(Song):
             return None
         return validate_int(instrument, min_value=0, max_value=MAX_SF2_INSTRUMENTS - 1, name="instrument")
 
-    def _validate_volume_value(self, volume: object) -> int | None:
-        if volume is not None:
-            raise ValueError("SID Factory II sequences do not have a per-cell volume column.")
-        return None
+    def _validate_cell_before_store(self, cell: Cell) -> Cell:
+        norm_fxs = _validate_sf2_cell(cell.instrument, cell.effects, error_cls=ValueError)
+        if norm_fxs != cell.effects:
+            return Cell(cell.note, cell.instrument, None, norm_fxs)
+        return cell
 
     def _coerce_effect(self, effect: object) -> Effect | None:
         fx = super()._coerce_effect(effect)
@@ -445,13 +742,24 @@ class SF2Song(Song):
             return Effect("L", 0)
         raise ValueError(f"SID Factory II supports effect codes 'C' (C00..C3F) and 'L' (L00), got {fx.code!r}.")
 
+    def decode_effect(self, effect: Effect | str) -> EffectInfo:
+        """Decode an SF2 effect, resolving Driver 11 command opcodes and descriptions from the ``Commands`` table."""
+        fx = self._coerce_effect(effect)
+        if fx is None:
+            return EffectInfo(raw="", code="", param=None, x=None, y=None, name=None, value=None)
+        return decode_sf2_effect(
+            fx,
+            commands_table=self._get_commands_table(),
+            driver_version=self.driver_version,
+        )
+
     def _is_global_effect(self, effect: Effect) -> bool:
         if effect.code.upper() != "C" or effect.param is None:
             return False
         cmd_tbl = self._get_commands_table()
         if cmd_tbl is None or cmd_tbl.definition.column_count < 3:
             return False
-        if self.driver_descriptor.version_major != 11:
+        if not (self.driver_descriptor.version_major == 11 and self.driver_descriptor.version_minor >= 2):
             return False
         if 0 <= effect.param < len(cmd_tbl.rows):
             cmd_type = cmd_tbl.rows[effect.param][0] & 0x0F
@@ -460,9 +768,14 @@ class SF2Song(Song):
 
     def _channel_chip(self, subsong_idx: int, channel: int) -> str | None:
         sub = self.subsongs[subsong_idx]
+        sid_str = _sf2_sid_label(self._sid_model)
         if sub.n_channels > 3:
-            return f"SID #{(channel // 3) + 1}"
-        return "SID"
+            return f"{sid_str} #{(channel // 3) + 1}"
+        return sid_str
+
+    def _song_chips(self, subsong_indices: Sequence[int] | None = None) -> list[str]:
+        del subsong_indices
+        return _sf2_chips(self.music_data.track_count, self._sid_model)
 
     def _midi_channel_name(self, subsong_idx: int, ch: int, chip: str | None = None) -> str:
         del chip
@@ -580,7 +893,11 @@ class SF2Song(Song):
 
         # Global SF2 Tempo table state
         tempo_tbl = self.get_table("Tempo")
-        tempo_rows = [r[0] for r in tempo_tbl.rows] if (tempo_tbl is not None and tempo_tbl.rows) else [5, 0x7F]
+        tempo_rows = (
+            [r[0] if r else 0x7F for r in tempo_tbl.rows]
+            if (tempo_tbl is not None and tempo_tbl.rows)
+            else [5, 0x7F]
+        )
         n_tempo_rows = len(tempo_rows)
         tempo_start = self._initial_tempo_index(subsong_idx) % n_tempo_rows
         tempo_pos = tempo_start
@@ -589,6 +906,7 @@ class SF2Song(Song):
         cmd_tbl = self._get_commands_table()
         can_tempo_cmd = (
             self.driver_descriptor.version_major == 11
+            and self.driver_descriptor.version_minor >= 2
             and cmd_tbl is not None
             and cmd_tbl.definition.column_count >= 3
         )
@@ -802,10 +1120,23 @@ class SF2Song(Song):
             fresh.append(0)
         ch_orders = [SF2OrderList(steps=[SF2OrderStep(s)], loop_step=0) for s in fresh]
         self.order_lists.append(ch_orders)
-        self.auxiliary.song_names.append(name)
+        new_idx = len(self.subsongs)
+        # Initialize the new subsong's Init table row (tempo index + master volume) matching upstream SIDFactoryII
+        if init_tbl is not None and 0 <= new_idx < len(init_tbl.rows):
+            n_init_cols = init_tbl.definition.column_count
+            if new_idx > 0 and len(init_tbl.rows[new_idx - 1]) == n_init_cols:
+                copied_init = list(init_tbl.rows[new_idx - 1])
+                if n_init_cols >= 2 and copied_init[1] == 0:
+                    copied_init[1] = 0x0F
+                init_tbl.rows[new_idx] = copied_init
+            else:
+                row_init = [0] * n_init_cols
+                if n_init_cols >= 2:
+                    row_init[1] = 0x0F
+                init_tbl.rows[new_idx] = row_init
+        self.auxiliary.song_names = [s.name for s in self.subsongs] + [name]
         self.auxiliary.has_songs_block = True
         matrix, restart = _build_sf2_order_matrix(ch_orders, n_ch)
-        new_idx = len(self.subsongs)
         new_sub = Subsong(
             n_ch,
             n_rows=base.n_rows,
@@ -827,18 +1158,30 @@ class SF2Song(Song):
         return new_idx
 
     def remove_subsong(self, idx: int) -> None:
-        """Remove subsong ``idx`` and its corresponding :attr:`order_lists` entry."""
+        """Remove subsong ``idx``, shift ``Init`` table rows down, and refresh active metadata."""
         if len(self.subsongs) <= 1:
             raise ValueError("Cannot remove the last remaining subsong.")
         target = validate_int(idx, min_value=0, max_value=len(self.subsongs) - 1, name="idx")
         self.subsongs.pop(target)
         self.order_lists.pop(target)
-        if target < len(self.auxiliary.song_names):
-            self.auxiliary.song_names.pop(target)
+        init_tbl = self.get_table("Init")
+        if init_tbl is not None and target < len(init_tbl.rows):
+            n_after = len(self.subsongs)
+            for r_i in range(target, min(n_after, len(init_tbl.rows) - 1)):
+                init_tbl.rows[r_i] = list(init_tbl.rows[r_i + 1])
+            if n_after < len(init_tbl.rows):
+                init_tbl.rows[n_after] = [0] * init_tbl.definition.column_count
+        self.auxiliary.song_names = [s.name for s in self.subsongs]
+        self._title = self.subsongs[0].name
         if target < self.current_subsong:
             self.current_subsong -= 1
         elif self.current_subsong >= len(self.subsongs):
             self.current_subsong = len(self.subsongs) - 1
+        self.auxiliary.selected_song = self.current_subsong
+        self._orig_ol_snapshots = {
+            k: v for k, v in self._orig_ol_snapshots.items() if k[0] < target
+        }
+        self._sync_subsong_timing()
 
     def copy_track_from(
         self,
@@ -874,7 +1217,8 @@ class SF2Song(Song):
             note = self._validate_note_for_channel(cell.note, dst_sub, dst_ch)
             inst = self._validate_instrument_value(cell.instrument)
             fx_list = [self._coerce_effect(fx) for fx in cell.effects[:2]]
-            copied[r] = Cell(note, inst, None, fx_list)
+            norm_fx = _validate_sf2_cell(inst, fx_list, error_cls=ValueError)
+            copied[r] = Cell(note, inst, None, norm_fx)
         dst_sub.set_track(dst_ch, dst_idx, Track._from_cells(src_track.n_rows, copied, name=src_track.name))
 
     def remove_unused_tracks(self, *, subsong: int | None = None) -> dict[tuple[int | None, int], int]:
@@ -889,60 +1233,91 @@ class SF2Song(Song):
 
         ordered = sorted(used)
         remap: dict[int, int] = {old: new for new, old in enumerate(ordered)}
+        is_identity = all(old == new for old, new in remap.items())
         new_pool: dict[int, Track] = {}
         for old, new in remap.items():
             if old in self.sequences:
                 new_pool[new] = self.sequences[old]
         self.sequences.clear()
         self.sequences.update(new_pool)
-        self._orig_seq_snapshots.clear()
+        self._orig_seq_snapshots = {
+            new: self._orig_seq_snapshots[old]
+            for old, new in remap.items()
+            if old in self._orig_seq_snapshots
+        }
 
-        seen_steps: set[int] = set()
-        for s_idx, sub_ols in enumerate(self.order_lists):
-            for ol in sub_ols:
-                for step in ol.steps:
-                    sid = id(step)
-                    if sid not in seen_steps:
-                        seen_steps.add(sid)
-                        step.sequence = remap[step.sequence]
-            self.sync_orders_from_order_lists(subsong=s_idx)
+        if not is_identity:
+            seen_steps: set[int] = set()
+            for s_idx, sub_ols in enumerate(self.order_lists):
+                for ol in sub_ols:
+                    for step in ol.steps:
+                        sid = id(step)
+                        if sid not in seen_steps:
+                            seen_steps.add(sid)
+                            step.sequence = remap[step.sequence]
+                self.sync_orders_from_order_lists(subsong=s_idx)
 
         return {(None, old): new for old, new in remap.items()}
 
     def remove_unused_instruments(self) -> dict[int, int]:
-        """Compact unreferenced instruments across all subsongs into contiguous low slots."""
+        """Compact unreferenced instruments across all subsongs, keeping implicit slot 0 pinned."""
         used: set[int] = set()
         for s_idx in range(len(self.subsongs)):
             used.update(self.get_used_instruments(scope="order", order="sorted", subsong=s_idx))
 
         n_slots = len(self.instruments)
-        used_valid = sorted(i for i in used if 0 <= i < n_slots)
-        remap: dict[int, int] = {old: new for new, old in enumerate(used_valid)}
-
         inst_tbl = self._get_instrument_table()
         n_cols = inst_tbl.definition.column_count if inst_tbl is not None else 6
-        new_insts: list[SF2Instrument] = [self.instruments[old].copy() for old in used_valid]
+
+        # Real 6510 SF2 drivers initialize every voice to Instrument 0 at init;
+        # keep slot 0 pinned so another instrument is never shifted into slot 0.
+        if n_slots > 0:
+            used_nonzero = sorted(i for i in used if 1 <= i < n_slots)
+            remap: dict[int, int] = {}
+            if 0 in used:
+                remap[0] = 0
+            for idx_nz, old in enumerate(used_nonzero, start=1):
+                remap[old] = idx_nz
+            new_insts: list[SF2Instrument] = [self.instruments[0].copy()] + [
+                self.instruments[old].copy() for old in used_nonzero
+            ]
+        else:
+            remap = {}
+            new_insts = []
+
         while len(new_insts) < n_slots:
             new_insts.append(SF2Instrument(raw_bytes=[0] * n_cols, name=""))
+
         self.instruments = new_insts
         if inst_tbl is not None:
+            for i in range(min(inst_tbl.definition.row_count, len(self.instruments))):
+                row_vals = self.instruments[i].raw_bytes[:n_cols]
+                if len(row_vals) < n_cols:
+                    row_vals = row_vals + [0] * (n_cols - len(row_vals))
+                inst_tbl.rows[i] = list(row_vals)
+                self.instruments[i].raw_bytes = inst_tbl.rows[i]
             new_texts = [inst.name for inst in self.instruments]
-            inst_tbl.row_texts = new_texts if any(new_texts) else []
+            eff_texts = new_texts if any(new_texts) else []
+            inst_tbl.row_texts = list(eff_texts)
             tid = inst_tbl.definition.table_id
             if tid in self.auxiliary.table_texts and self.auxiliary.table_texts[tid]:
-                self.auxiliary.table_texts[tid][0] = list(new_texts)
-            elif any(new_texts):
-                self.auxiliary.table_texts[tid] = [list(new_texts)]
+                self.auxiliary.table_texts[tid][0] = list(eff_texts)
+            elif eff_texts:
+                self.auxiliary.table_texts[tid] = [list(eff_texts)]
+            self._orig_inst_rows = [r[:] for r in inst_tbl.rows]
+            self._orig_inst_names = [inst.name for inst in self.instruments]
 
-        self._remap_track_instruments(lambda ins: remap.get(ins))
-        self._orig_seq_snapshots.clear()
+        if any(old != new for old, new in remap.items()):
+            self._remap_track_instruments(lambda ins: remap.get(ins))
+            self._orig_seq_snapshots.clear()
         return remap
 
     def copy(self) -> SF2Song:
         """Return a deep independent copy of this :class:`SF2Song`."""
         clone = SF2Song.__new__(SF2Song)
+        clone._title = self.title
         Song.__init__(clone)
-        clone.title = self.title
+        clone._title = self.title
         clone.author = self.author
         clone.system = self.system
         clone.tracker = self.tracker
@@ -958,6 +1333,8 @@ class SF2Song(Song):
         clone._orig_seq_snapshots = {k: (v[0].copy(), v[1]) for k, v in self._orig_seq_snapshots.items()}
         clone._orig_aux_bytes = self._orig_aux_bytes
         clone._orig_aux_snapshot = None if self._orig_aux_snapshot is None else self._orig_aux_snapshot.copy()
+        clone._orig_inst_rows = [r[:] for r in self._orig_inst_rows]
+        clone._orig_inst_names = list(self._orig_inst_names)
 
         clone.driver_descriptor = self.driver_descriptor.copy()
         clone.driver_common = self.driver_common.copy()
@@ -966,14 +1343,23 @@ class SF2Song(Song):
         clone.table_list = [t.copy() for t in self.table_list]
         clone.tables = {t.definition.name: t for t in clone.table_list}
         clone.instruments = [i.copy() for i in self.instruments]
+        # Preserve shared list identity between clone.instruments[i].raw_bytes and clone's Instruments table
+        src_inst_tbl = self._get_instrument_table()
+        dst_inst_tbl = clone._get_instrument_table()
+        if src_inst_tbl is not None and dst_inst_tbl is not None:
+            for i in range(min(len(self.instruments), len(src_inst_tbl.rows), len(dst_inst_tbl.rows))):
+                if self.instruments[i].raw_bytes is src_inst_tbl.rows[i]:
+                    clone.instruments[i].raw_bytes = dst_inst_tbl.rows[i]
         clone.order_lists = [[ol.copy() for ol in sub_ols] for sub_ols in self.order_lists]
         clone.sequences = {k: v.copy() for k, v in self.sequences.items()}
         clone.auxiliary = self.auxiliary.copy()
 
         clone.subsongs = []
-        for sub in self.subsongs:
+        for s_idx, sub in enumerate(self.subsongs):
             sub_copy = sub.copy()
             sub_copy.tracks = [clone.sequences] * sub_copy.n_channels
+            if s_idx < len(clone.order_lists):
+                sub_copy.orders, _ = _build_sf2_order_matrix(clone.order_lists[s_idx], sub_copy.n_channels)
             clone.subsongs.append(sub_copy)
         clone.current_subsong = self.current_subsong
         return clone

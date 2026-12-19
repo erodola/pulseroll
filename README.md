@@ -92,7 +92,7 @@ original = song.copy()
 
 # Uniform (order_idx, row, channel) coordinates everywhere.
 # Note: effect widths are format-native — 4 chars ("CCxx") for fur/dmf/vt2/btm/aks,
-# 3 chars ("Cxx") for ftm/ahx/hvl/sng/rad/a2m/lsdj/uge.
+# 3 chars ("Cxx") for ftm/ahx/hvl/sng/sf2/rad/a2m/lsdj/uge.
 song.set_note(0, 0, 0, "C-4", instrument=0)
 song.set_effect(0, 0, 0, "0481", if_occupied="free_column")
 song.subsong.ensure_track(0, 0).set_note(4, "E-4", instrument=0)  # direct Track authoring
@@ -181,11 +181,11 @@ pulseroll diff before.fur after.fur
 - **Bounded progressive probing**: `detect_format()` and `probe_file()` peek `<= 4 KiB` on uncompressed `.fur`/`.dmf` and unrecognized files, stream compressed `.fur`/`.dmf` headers in 64 KiB chunks, and enforce strict 64 MiB read/decompression limits in O(1) RAM on regular files and seekable streams.
 - **Lazy sparse patterns & assets**: Patterns store only non-empty rows (`Track._from_cells()`), and PCM samples / wavetables remain undecoded (`_pending`) until `.data`, `.to_floats()`, or `.to_numpy()` is accessed — untouched modules round-trip raw binary payloads directly.
 - **Slotted models & fast copies**: Core cells, effects, tracks, order matrices, and views use `__slots__` with dedicated `__copy__` / `__deepcopy__` fast paths and sparse `diff()` traversal.
-- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 13 formats and 20 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
+- **Reproducible benchmarks**: Run `python benchmarks/micro.py` to measure median/p95 latency, `tracemalloc` peak KiB, and deterministic SHA-256 output digests across all 14 formats and 20 core operations (see [benchmarks/README.md](https://github.com/erodola/pulseroll/blob/main/benchmarks/README.md)).
 
 ## Verification & Compatibility
 
-`pulseroll` is implemented independently from binary and plain-text format specifications. Round-trip fidelity, structural diff invariance, edited round-trips, and 100% byte-for-byte save stability are continuously verified across real-world wild modules spanning all 13 supported formats (`tests/test_local_corpus.py`), alongside synthetic fuzzing, truncation, and red-team resource-amplification regression suites. Where external command-line players or validators are available, serialized output (both untouched and edited) and playback durations are additionally cross-checked as black-box interoperability oracles (including Furnace CLI, `hvl2wav`, `liblsdj`, Reality's validator/player, AdPlug, and `mido` SMF validation).
+`pulseroll` is implemented independently from binary and plain-text format specifications. Round-trip fidelity, structural diff invariance, edited round-trips, and 100% byte-for-byte save stability are continuously verified across real-world wild modules spanning all 14 supported formats (`tests/test_local_corpus.py`), alongside synthetic fuzzing, truncation, and red-team resource-amplification regression suites. Where external command-line players or validators are available, serialized output (both untouched and edited) and playback durations are additionally cross-checked as black-box interoperability oracles (including Furnace CLI, `hvl2wav`, `liblsdj`, Reality's validator/player, AdPlug, and `mido` SMF validation).
 
 ## API Stability
 

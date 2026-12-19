@@ -468,7 +468,10 @@ class _Serializer:
 
         try:
             chips = song._song_chips(sub_indices)
-            extra_song_fields = _diff._public_fields(song, skip=_SONG_EXPORT_SKIP)
+            extra_song_fields = _diff._public_fields(
+                song,
+                skip=_SONG_EXPORT_SKIP | getattr(song, "_EXPORT_SKIP", frozenset()),
+            )
             format_metadata = {
                 k: self.serialize_value(v, field_name=k) for k, v in extra_song_fields.items()
             }

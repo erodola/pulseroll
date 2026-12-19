@@ -1,6 +1,6 @@
 """Golden binary and text fixture tests across all 10 supported tracker formats.
 
-The compact test vectors under ``tests/fixtures/`` cover all 10 formats
+The compact test vectors under ``tests/fixtures/`` cover all 14 formats
 (Furnace, FamiTracker / 0CC / Dn-FamiTracker, AHX, HivelyTracker, DefleMask,
 Vortex Tracker II, GoatTracker 2, BambooTracker, Reality AdLib Tracker, and
 AdLib Tracker II). All fixtures are minimal, copyright-free synthetic vectors

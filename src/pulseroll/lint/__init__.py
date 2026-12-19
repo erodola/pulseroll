@@ -3,7 +3,7 @@
 Provides pluggable rule profiles for real-world chiptune hardware and homebrew
 sound drivers:
 
-- ``general`` — universal structural hygiene (all 13 formats)
+- ``general`` — universal structural hygiene (all 14 formats)
 - ``famitone2`` — Shiru's FamiTone2 NES driver (``text2data`` parity)
 - ``ggsound`` — Gradual Games Sound Engine / NESmaker (``ft_txt_to_asm.py`` parity)
 - ``famistudio`` — FamiStudio Sound Engine (NES)
@@ -13,6 +13,7 @@ sound drivers:
 - ``dmg_hardware`` — Game Boy DMG hardware limits
 - ``ym2612_psg`` — Mega Drive / Genesis YM2612 + SN76489 constraints
 - ``gt2_standard`` — GoatTracker 2 C64 playroutine (``gt2reloc`` parity)
+- ``sf2_standard`` — SID Factory II C64 driver limits (256B sequences/orderlists, 128 seqs, 32 insts, 64 cmds, tables)
 - ``sid_hardware`` — Commodore 64 MOS 6581 / 8580 SID constraints
 - ``arkos_psg`` — Arkos Tracker / AY-3-8912 / YM2149F multi-PSG budgets
 
@@ -44,6 +45,7 @@ from .nes import _check_famistudio, _check_famitone2, _check_ggsound, _check_nes
 from .psg import _check_arkos_psg
 from .sid import (
     _check_gt2_standard,
+    _check_sf2_standard,
     _check_sid_hardware,
     _gt2_packed_pattern_bytes as _gt2_packed_pattern_bytes,
 )
@@ -72,7 +74,7 @@ __all__ = [
 register_lint_target(
     "general",
     _check_general,
-    description="Universal structural hygiene across all 13 formats (unreachable orders, unused assets, speed-0 hazards, OOB instruments).",
+    description="Universal structural hygiene across all 14 formats (unreachable orders, unused assets, speed-0 hazards, OOB instruments).",
 )
 register_lint_target(
     "nes_hardware",
@@ -127,6 +129,12 @@ register_lint_target(
     _check_gt2_standard,
     description="GoatTracker 2 C64 playroutine (gt2reloc parity: table terminators/cmds/bounds, <=256B packed patterns, <=63 insts, hard-restart).",
     applicable_formats=("goattracker",),
+)
+register_lint_target(
+    "sf2_standard",
+    _check_sf2_standard,
+    description="SID Factory II C64 driver limits (<=256B packed sequences/orderlists, <=128 sequences, <=32 insts, <=64 commands, table bounds).",
+    applicable_formats=("sf2",),
 )
 register_lint_target(
     "sid_hardware",

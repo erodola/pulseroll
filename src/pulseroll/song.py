@@ -392,6 +392,10 @@ class Song(ABC):
         track = self._ensure_track(sub, ch, track_idx)
         return track.get_cell(r)
 
+    def _validate_cell_before_store(self, cell: Cell) -> Cell:
+        """Format hook to validate and canonicalize a complete :class:`Cell` before storing."""
+        return cell
+
     def set_cell(
         self,
         order_idx: int,
@@ -456,6 +460,7 @@ class Song(ABC):
             cell.volume = new_vol
         if new_effects is not UNSET:
             cell.effects = new_effects
+        cell = self._validate_cell_before_store(cell)
         track.set_cell(r, cell)
 
     def set_note(
@@ -473,15 +478,20 @@ class Song(ABC):
     ) -> None:
         """Write a note (and optionally instrument, volume, and one effect column) at ``(order_idx, row, channel)``."""
         if effect is not UNSET:
-            # Pre-validate effect/column/global-effect rules before committing note/instrument/volume.
+            # Pre-validate effect/column/global-effect/cell rules before committing note/instrument/volume.
             _, sub = self._resolve_subsong(subsong)
             o, r, ch, track_idx = self._validate_coords(sub, order_idx, row, channel)
             self._guard_mutable_track(sub, track_idx)
             col = validate_int(column, min_value=0, max_value=sub.effect_columns[ch] - 1, name="column")
             coerced = self._coerce_effect(effect)
+            tr = sub.get_track(ch, track_idx)
+            preview = (
+                tr.peek_cell(r).copy()
+                if (tr is not None and r < tr.n_rows)
+                else Cell()
+            )
             if coerced is not None:
-                tr = sub.get_track(ch, track_idx)
-                existing = None if (tr is None or r >= tr.n_rows) else tr.peek_cell(r).get_effect(col)
+                existing = preview.get_effect(col)
                 if (
                     existing is not None
                     and self._is_global_effect(existing)
@@ -491,6 +501,13 @@ class Song(ABC):
                         f"Refusing to overwrite global effect {self._format_effect(existing)!r} with {self._format_effect(coerced)!r}; "
                         "clear it explicitly or use if_occupied='free_column'/'free_channel'."
                     )
+            preview.note = self._validate_note_for_channel(note, sub, ch)
+            if instrument is not UNSET:
+                preview.instrument = self._validate_instrument_value(instrument)
+            if volume is not UNSET:
+                preview.volume = self._validate_volume_value(volume)
+            preview.set_effect(col, coerced)
+            self._validate_cell_before_store(preview)
         self.set_cell(
             order_idx,
             row,
@@ -606,6 +623,7 @@ class Song(ABC):
         target_track = self._ensure_track(sub, target_ch, target_track_idx)
         cell = target_track.peek_cell(r).copy()
         cell.set_effect(target_col, coerced)
+        cell = self._validate_cell_before_store(cell)
         target_track.set_cell(r, cell)
         return target_ch, target_col
 
@@ -666,19 +684,41 @@ class Song(ABC):
     ) -> None:
         """Clear all notes/instruments/volumes in ``channel`` across its order-referenced tracks."""
         preserve_flag = validate_bool(preserve_global_effects, name="preserve_global_effects")
-        _, sub = self._resolve_subsong(subsong)
+        sub_idx, sub = self._resolve_subsong(subsong)
         ch = validate_int(channel, min_value=0, max_value=sub.n_channels - 1, name="channel")
-        seen: set[int] = set()
-        for o in range(self._effective_n_orders(sub)):
+        eff_orders = self._effective_n_orders(sub)
+        refs_by_tid: dict[int, list[tuple[int, int]]] = {}
+        for o in range(eff_orders):
             track_idx = self._channel_order_track(sub, o, ch)
-            if track_idx is None or track_idx in seen:
+            if track_idx is None:
                 continue
-            seen.add(track_idx)
+            refs_by_tid.setdefault(track_idx, []).append((o, ch))
+
+        shared_elsewhere: set[int] = set()
+        if sub.shared_track_pool and sub.tracks:
+            pool_id = id(sub.tracks[0])
+            for s_i, s_obj in enumerate(self.subsongs):
+                if not s_obj.shared_track_pool or not s_obj.tracks or id(s_obj.tracks[0]) != pool_id:
+                    continue
+                s_eff = self._effective_n_orders(s_obj)
+                for o in range(s_eff):
+                    for other_ch in range(s_obj.n_channels):
+                        if s_i == sub_idx and other_ch == ch:
+                            continue
+                        t_other = self._channel_order_track(s_obj, o, other_ch)
+                        if t_other is not None:
+                            shared_elsewhere.add(t_other)
+
+        for track_idx, target_refs in refs_by_tid.items():
             if self._is_immutable_track(sub, track_idx):
                 continue
             track = sub.get_track(ch, track_idx)
             if track is None:
                 continue
+            if track_idx in shared_elsewhere:
+                cloned = self._clone_shared_track(sub_idx, track_idx, target_refs)
+                if cloned is not None:
+                    track = cloned
             for r, cell in list(track.iter_nonempty()):
                 if preserve_flag:
                     kept = [fx if (fx is not None and self._is_global_effect(fx)) else None for fx in cell.effects]
@@ -1643,7 +1683,7 @@ class Song(ABC):
         :meth:`get_duration`), incorporating grooves, tempo/speed/tick-rate changes,
         order jumps, pattern breaks, pattern loops, note delays, note cuts, delayed
         releases, echo-buffer notes, channel/order transposes, legato/portamento
-        continuations, and key-off events across all 10 formats.
+        continuations, and key-off events across all 14 formats.
 
         :param subsong: 0-based subsong index (defaults to :attr:`current_subsong`).
         :param max_loops: Number of steady-state loop iterations to simulate (default ``1``,

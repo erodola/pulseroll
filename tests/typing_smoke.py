@@ -135,6 +135,14 @@ from pulseroll import (
     RADSong,
     RowView,
     SBIInstrument,
+    DEFAULT_SF2_NTSC_HZ,
+    DEFAULT_SF2_PAL_HZ,
+    DEFAULT_SF2_SEQUENCE_ROWS,
+    MAX_SF2_COMMANDS,
+    MAX_SF2_INSTRUMENTS,
+    MAX_SF2_ORDERLIST_BYTES,
+    MAX_SF2_SEQUENCES,
+    MAX_SF2_SEQUENCE_EVENTS,
     SF2AuxiliaryData,
     SF2DriverCommon,
     SF2DriverDescriptor,
@@ -145,8 +153,14 @@ from pulseroll import (
     SF2Song,
     SF2Table,
     SF2TableDefinition,
+    SF2_LAYOUT_COLUMN_MAJOR,
+    SF2_LAYOUT_ROW_MAJOR,
     SF2_MAGIC,
     SF2_SID_8580,
+    SF2_TABLE_COMMANDS,
+    SF2_TABLE_GENERIC,
+    SF2_TABLE_INSTRUMENTS,
+    decode_sf2_effect,
     SampleBuffer,
     Song,
     SongDifference,
@@ -565,6 +579,13 @@ def main() -> None:
     )
     assert len(_sf2_types) == 9
     assert sf2_reloaded.get_duration() > 0.0
+    assert DEFAULT_SF2_PAL_HZ == 50.0 and DEFAULT_SF2_NTSC_HZ == 60.0 and DEFAULT_SF2_SEQUENCE_ROWS == 32
+    assert MAX_SF2_SEQUENCES == 128 and MAX_SF2_INSTRUMENTS == 32 and MAX_SF2_COMMANDS == 64
+    assert MAX_SF2_ORDERLIST_BYTES == 256 and MAX_SF2_SEQUENCE_EVENTS == 1024
+    assert SF2_TABLE_GENERIC == 0 and SF2_TABLE_INSTRUMENTS == 0x80 and SF2_TABLE_COMMANDS == 0x81
+    assert SF2_LAYOUT_ROW_MAJOR == 0 and SF2_LAYOUT_COLUMN_MAJOR == 1
+    assert decode_sf2_effect(Effect("C", 0)).code == "C"
+    assert lint_song(sf2_reloaded, target="sf2_standard").ok
 
 
 if __name__ == "__main__":
