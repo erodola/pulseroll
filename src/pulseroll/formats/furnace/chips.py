@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 __all__ = [
     "CHIP_TABLE",
@@ -265,6 +266,8 @@ def expand_legacy_chip(chip_id: int) -> tuple[tuple[int, int], ...]:
 @dataclass(slots=True)
 class FurnaceChip:
     """Configuration for one sound chip instance in a Furnace module."""
+
+    _FLOAT32_DIFF_FIELDS: ClassVar[frozenset[str]] = frozenset({"volume", "panning", "front_rear"})
 
     chip_id: int
     channels: int

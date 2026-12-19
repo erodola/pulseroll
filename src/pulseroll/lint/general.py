@@ -137,15 +137,6 @@ def _collect_referenced_samples(song: Song) -> tuple[set[int], bool]:
                 if inst_type in _FUR_SAMPLE_INST_TYPES and song.samples:
                     used.add(0)
 
-            # Furnace sample macros (macro code 10)
-            macros = getattr(inst, "macros", None)
-            if isinstance(macros, list):
-                for mac in macros:
-                    if getattr(mac, "code", None) == 10:
-                        for v in getattr(mac, "data", ()):
-                            if isinstance(v, int) and 0 <= v < 0xFFFF:
-                                used.add(v)
-
         # BambooTracker ADPCM (inst_type == 2) & Drumkit (inst_type == 3)
         if fmt == "btm":
             itype = getattr(inst, "inst_type", None)
@@ -207,7 +198,7 @@ def _check_general(song: Song, subsongs: Sequence[int]) -> list[LintDiagnostic]:
         valid_inst_slots = set(range(64))
     elif song.FORMAT_NAME in ("arkos", "sf2"):
         valid_inst_slots = set(range(len(song.instruments)))
-    elif song.instruments:
+    else:
         valid_inst_slots = {song._instrument_slot(i, inst) for i, inst in enumerate(song.instruments)}
 
     for sub_idx in subsongs:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy as _copy
 from dataclasses import dataclass, field
 
+from ..._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
 from ..._validation import parse_note, semitone_to_note, validate_format_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError
@@ -737,11 +738,19 @@ def build_lsdj_order_matrix(
     return OrderMatrix(4, rows, transposes=transposes), channel_steps
 
 
-def parse_lsdsng_bytes(data: bytes) -> LSDJProjectData:
+def parse_lsdsng_bytes(
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> LSDJProjectData:
     """Parse a single compressed ``.lsdsng`` project file."""
     if len(data) < LSDJ_LSDSNG_HEADER_SIZE + LSDJ_BLOCK_SIZE:
         raise TruncatedDataError(
             f"LSDJ .lsdsng file too short ({len(data)} bytes; minimum {LSDJ_LSDSNG_HEADER_SIZE + LSDJ_BLOCK_SIZE})."
+        )
+    if LSDJ_SONG_SIZE > max_decompressed_bytes:
+        raise FormatError(
+            f"LSDJ decompressed payload ({LSDJ_SONG_SIZE} bytes) exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
         )
     raw_name = data[:LSDJ_LSDSNG_NAME_LENGTH]
     if not _is_valid_project_name_bytes(raw_name):
@@ -772,6 +781,8 @@ def serialize_lsdsng_bytes(proj: LSDJProjectData) -> bytes:
 
 def parse_sav_bytes(
     data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> tuple[LSDJProjectData, list[LSDJProjectData], int | None, bytes]:
     """Parse a 128 KiB LSDJ ``.sav`` Game Boy SRAM flashcart bank.
 
@@ -805,6 +816,11 @@ def parse_sav_bytes(
         occupied_slots.add(owner)
 
     # Parse occupied archived project slots in ascending slot order (0..31)
+    if len(occupied_slots) * LSDJ_SONG_SIZE > max_decompressed_bytes:
+        raise FormatError(
+            f"LSDJ .sav archived decompressed payload ({len(occupied_slots) * LSDJ_SONG_SIZE} bytes) "
+            f"exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
+        )
     archived: list[LSDJProjectData] = []
     slot_names: dict[int, str] = {}
     slot_versions: dict[int, int] = {}
@@ -978,9 +994,18 @@ def is_damaged_lsdj(data: bytes) -> bool:
     return False
 
 
-def _probe_sav_lightweight(data: bytes) -> tuple[int | None, int, int, str]:
+def _probe_sav_lightweight(
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> tuple[int | None, int, int, str]:
     """Lightweight header/BAT/block-chain probe for 128 KiB ``.sav`` files (avoids full 32-song parse)."""
     active_slot, occupied_slots, bat = _validate_sav_header_and_bat(data)
+    if len(occupied_slots) * LSDJ_SONG_SIZE > max_decompressed_bytes:
+        raise FormatError(
+            f"LSDJ .sav archived decompressed payload ({len(occupied_slots) * LSDJ_SONG_SIZE} bytes) "
+            f"exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
+        )
     used_blocks = 0
     for slot in sorted(occupied_slots):
         # Verify block chain acyclicity, bounds, ownership, and uncompressed size without parsing song structs.
@@ -995,7 +1020,12 @@ def _probe_sav_lightweight(data: bytes) -> tuple[int | None, int, int, str]:
     return active_slot, len(occupied_slots), used_blocks, work_name
 
 
-def probe_lsdj(path: str, data: bytes) -> ProbeResult:
+def probe_lsdj(
+    path: str,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> ProbeResult:
     """Lightweight format probe for LSDJ ``.lsdsng`` and ``.sav`` files."""
     lower = path.lower()
     is_sav_candidate = (
@@ -1036,7 +1066,9 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
                 metadata={"container": "sav"},
             )
         try:
-            active_slot, project_count, used_blocks, work_name = _probe_sav_lightweight(data)
+            active_slot, project_count, used_blocks, work_name = _probe_sav_lightweight(
+                data, max_decompressed_bytes=max_decompressed_bytes
+            )
         except (FormatError, TruncatedDataError) as exc:
             return ProbeResult(
                 path=path,
@@ -1081,6 +1113,10 @@ def probe_lsdj(path: str, data: bytes) -> ProbeResult:
             raise FormatError("Invalid ASCII project name in LSDJ .lsdsng header.")
         name = _decode_name_bytes(raw_name)
         proj_ver = data[LSDJ_LSDSNG_NAME_LENGTH]
+        if LSDJ_SONG_SIZE > max_decompressed_bytes:
+            raise FormatError(
+                f"LSDJ decompressed payload ({LSDJ_SONG_SIZE} bytes) exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
+            )
         blocks_payload = data[LSDJ_LSDSNG_HEADER_SIZE:]
         song_mem = decompress_lsdsng_blocks(blocks_payload)
         if not _has_rb_marker(song_mem):

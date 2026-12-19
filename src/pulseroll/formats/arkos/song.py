@@ -303,6 +303,8 @@ class ArkosSong(Song):
         volume: int | None | Any = UNSET,
         effect: Effect | str | None | Any = UNSET,
         column: int = 0,
+        effect_column: int | None = None,
+        if_occupied: Literal["replace", "overwrite", "free_column", "free_channel", "raise", "error"] = "replace",
         subsong: int | None = None,
     ) -> None:
         """Set a note with edit-time parity for Arkos RST (``'off'``) cells."""
@@ -322,6 +324,8 @@ class ArkosSong(Song):
             volume=volume,
             effect=effect,
             column=column,
+            effect_column=effect_column,
+            if_occupied=if_occupied,
             subsong=subsong,
         )
 

@@ -200,16 +200,20 @@ def _parse_dmf_header_prefix(hdr: bytes) -> tuple[dict[str, object], str | None]
 _MAX_DMF_CELLS = 262_144
 
 
-def _stream_verify_dmf_zlib_bound(data: bytes) -> str | None:
-    """Verify compressed DMF zlib payload fits within ``DEFAULT_MAX_DECOMPRESSED_BYTES`` in 64 KiB RAM."""
+def _stream_verify_dmf_zlib_bound(
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> str | None:
+    """Verify compressed DMF zlib payload fits within ``max_decompressed_bytes`` in 64 KiB RAM."""
     decompressor = zlib.decompressobj()
     total = 0
     try:
         chunk = decompressor.decompress(data, 65536)
         while True:
             total += len(chunk)
-            if total > DEFAULT_MAX_DECOMPRESSED_BYTES:
-                return f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+            if total > max_decompressed_bytes:
+                return f"Decompressed zlib payload exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
             if not decompressor.unconsumed_tail:
                 break
             chunk = decompressor.decompress(decompressor.unconsumed_tail, 65536)
@@ -217,8 +221,8 @@ def _stream_verify_dmf_zlib_bound(data: bytes) -> str | None:
     except zlib.error as exc:
         return f"Invalid zlib stream: {exc}"
     total += len(tail)
-    if total > DEFAULT_MAX_DECOMPRESSED_BYTES:
-        return f"Decompressed zlib payload exceeds maximum allowed size ({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)."
+    if total > max_decompressed_bytes:
+        return f"Decompressed zlib payload exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
     if not decompressor.eof:
         return "Truncated zlib stream: unexpected end of compressed data."
     return None
@@ -243,7 +247,12 @@ def is_damaged_dmf(data: bytes) -> bool:
     return peek_magic_prefix(data, DMF_MAGIC, max_bytes=32) is not None
 
 
-def probe_dmf(path: str, data: bytes) -> ProbeResult:
+def probe_dmf(
+    path: str,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> ProbeResult:
     """Lightweight probe for a DefleMask ``.dmf`` module using bounded streaming verification."""
     warnings: list[str] = []
     errors: list[str] = []
@@ -262,7 +271,7 @@ def probe_dmf(path: str, data: bytes) -> ProbeResult:
         errors.append(err)
         return ProbeResult(path, "dmf", False, "DMFSong", tuple(warnings), tuple(errors), metadata)
     if compressed:
-        z_err = _stream_verify_dmf_zlib_bound(data)
+        z_err = _stream_verify_dmf_zlib_bound(data, max_decompressed_bytes=max_decompressed_bytes)
         if z_err is not None:
             errors.append(z_err)
             return ProbeResult(path, "dmf", False, "DMFSong", tuple(warnings), tuple(errors), metadata)
@@ -381,9 +390,14 @@ def _compute_dmf_timing(
     return hz, speeds
 
 
-def load_dmf_into(song: DMFSong, data: bytes) -> None:
+def load_dmf_into(
+    song: DMFSong,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> None:
     """Decode a compressed or uncompressed DefleMask ``.dmf`` payload into ``song``."""
-    raw, compressed = decompress_if_zlib(data, magic=DMF_MAGIC)
+    raw, compressed = decompress_if_zlib(data, magic=DMF_MAGIC, max_output_bytes=max_decompressed_bytes)
 
     r = BinaryReader(raw)
     magic = r.read_bytes(16)
@@ -854,7 +868,7 @@ def load_dmf_into(song: DMFSong, data: bytes) -> None:
         if byte_len > 0:
             check_alloc_bound(
                 cumulative_sample_bytes + byte_len,
-                max_bytes=DEFAULT_MAX_DECOMPRESSED_BYTES,
+                max_bytes=max_decompressed_bytes,
                 what="DMF sample data",
             )
             cumulative_sample_bytes += byte_len

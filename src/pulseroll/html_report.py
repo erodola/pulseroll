@@ -41,6 +41,10 @@ DEFAULT_HTML_MAX_TOTAL_NOTES = 32_000
 DEFAULT_HTML_MAX_PATTERN_CELLS = 50_000
 DEFAULT_HTML_MAX_HTML_BYTES = 16 * 1024 * 1024  # 16 MiB serialized UTF-8 cap
 _MAX_INSTRUMENT_CARDS = 512
+_MAX_ASSET_NAME_LEN = 256
+_MAX_ASSET_KIND_LEN = 96
+_MAX_LINT_TEXT_LEN = 1024
+_MAX_WAVETABLE_SPARKLINE_POINTS = 256
 
 _SVG_NS = "http://www.w3.org/2000/svg"
 _OFFLINE_CSP = (
@@ -55,7 +59,6 @@ class _ReportBudget:
 
     remaining_notes: int
     remaining_cells: int
-    remaining_steps: int
     max_html_bytes: int
     estimated_bytes: int = 0
 
@@ -90,6 +93,15 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 def _esc(val: Any) -> str:
     cleaned = _XML_INVALID_CTRL_RE.sub("", str(val))
     return html.escape(cleaned, quote=True)
+
+
+def _trunc_str(val: Any, max_len: int) -> str:
+    s = str(val)
+    return s if len(s) <= max_len else s[: max_len - 1] + "…"
+
+
+def _utf8_len(val: str) -> int:
+    return len(val.encode("utf-8", errors="replace"))
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -379,17 +391,32 @@ def _build_piano_roll_svg(
     return "".join(parts), True, rendered, total_count
 
 
-def _build_wavetable_sparkline(values: Sequence[int]) -> str:
+def _downsample_int_sequence(seq: Sequence[Any], max_points: int = _MAX_WAVETABLE_SPARKLINE_POINTS) -> list[int]:
+    n = len(seq)
+    if n <= max_points:
+        return [int(x) for x in seq]
+    if max_points <= 1:
+        return [int(seq[0])]
+    step = (n - 1) / (max_points - 1)
+    return [int(seq[round(i * step)]) for i in range(max_points)]
+
+
+def _build_wavetable_sparkline(
+    values: Sequence[int],
+    *,
+    max_points: int = _MAX_WAVETABLE_SPARKLINE_POINTS,
+) -> str:
     if not values:
         return ""
-    lo = min(values)
-    hi = max(values)
+    sampled = _downsample_int_sequence(values, max_points=max_points)
+    lo = min(sampled)
+    hi = max(sampled)
     span = max(1, hi - lo)
     w = 96.0
     h = 28.0
-    n = len(values)
+    n = len(sampled)
     pts: list[str] = []
-    for i, v in enumerate(values):
+    for i, v in enumerate(sampled):
         x = (i / max(1, n - 1)) * (w - 4.0) + 2.0
         y = h - 3.0 - ((v - lo) / span) * (h - 6.0)
         pts.append(f"{x:.1f},{y:.1f}")
@@ -400,24 +427,28 @@ def _build_wavetable_sparkline(values: Sequence[int]) -> str:
     )
 
 
-def _read_wavetable_samples_non_mutating(wt_obj: Any) -> list[int]:
+def _read_wavetable_samples_non_mutating(
+    wt_obj: Any,
+    *,
+    max_points: int = _MAX_WAVETABLE_SPARKLINE_POINTS,
+) -> list[int]:
     """Read wavetable samples without triggering lazy ``_pending`` mutation."""
     dec_view = getattr(wt_obj, "_decoded_view", None)
     if callable(dec_view):
         try:
             vals = dec_view()
-            return [int(x) for x in vals]
+            return _downsample_int_sequence(vals, max_points=max_points)
         except Exception:
             pass
     to_list = getattr(wt_obj, "to_list", None)
     if callable(to_list):
         try:
-            return [int(x) for x in to_list()]
+            return _downsample_int_sequence(to_list(), max_points=max_points)
         except Exception:
             pass
     data = getattr(wt_obj, "data", None)
     if data is not None:
-        return [int(x) for x in data]
+        return _downsample_int_sequence(data, max_points=max_points)
     return []
 
 
@@ -428,28 +459,32 @@ def _summarize_value(val: Any, *, max_len: int = 80) -> str:
         return "yes" if val else "no"
     if isinstance(val, (int, float)):
         return str(val)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return f"<{len(val)} bytes>"
     if isinstance(val, str):
         return val if len(val) <= max_len else val[: max_len - 1] + "…"
     if isinstance(val, list):
         if not val:
             return "[]"
-        if all(isinstance(x, (int, float)) for x in val):
-            preview = ",".join(str(x) for x in val[:10])
+        head = val[:10]
+        if all(isinstance(x, (int, float)) for x in head):
+            preview = ",".join(str(x) for x in head)
             return f"[{preview}{', …' if len(val) > 10 else ''}] ({len(val)})"
         return f"[{len(val)} items]"
     if isinstance(val, dict):
         if val.get("encoding") == "omitted":
             return f"<{val.get('byte_length', 0)} bytes>"
-        parts = [f"{k}={_summarize_value(v, max_len=24)}" for k, v in list(val.items())[:4]]
+        parts = [f"{_trunc_str(k, 24)}={_summarize_value(v, max_len=24)}" for k, v in list(val.items())[:4]]
         more = ", …" if len(val) > 4 else ""
         return "{" + ", ".join(parts) + more + "}"
-    return str(val)[:max_len]
+    return _trunc_str(val, max_len)
 
 
 def _extract_subsong_payload(
     song: Song,
     sub_idx: int,
     *,
+    is_first_subsong: bool,
     max_loops: int,
     max_seconds: float | None,
     max_steps: int,
@@ -460,10 +495,8 @@ def _extract_subsong_payload(
     effect_cache: dict[tuple[str, int | None], dict[str, Any]],
 ) -> dict[str, Any]:
     sub = song.subsongs[sub_idx]
-    eff_steps = max(1, min(max_steps, budget.remaining_steps))
-    loop_info = get_loop_info(song, subsong=sub_idx, max_steps=eff_steps)
-    budget.remaining_steps = max(1, budget.remaining_steps - max(1, loop_info.visited_rows))
-    unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=eff_steps)
+    loop_info = get_loop_info(song, subsong=sub_idx, max_steps=max_steps)
+    unreachable_spans = find_unreachable_orders(song, subsong=sub_idx, max_steps=max_steps)
     unreachable_set: set[int] = set()
     for sp in unreachable_spans:
         unreachable_set.update(sp.orders)
@@ -493,7 +526,7 @@ def _extract_subsong_payload(
                 subsong=sub_idx,
                 max_loops=max_loops,
                 max_seconds=max_seconds,
-                max_steps=eff_steps,
+                max_steps=max_steps,
                 legato_mode="split",
             ):
                 if ev.channel >= sub.n_channels and ev.channel not in extra_chips:
@@ -565,12 +598,16 @@ def _extract_subsong_payload(
                 labels=labels,
                 max_notes=svg_note_cap,
             )
+            budget.remaining_notes = max(0, budget.remaining_notes - rendered_notes)
             if notes_truncated or svg_total > rendered_notes:
                 notes_truncated = True
                 total_notes = None
             else:
                 total_notes = svg_total
-        budget.consume_bytes(len(pr_svg))
+        svg_utf8_len = _utf8_len(pr_svg)
+        # Subsongs 1..N-1 are embedded inside <script type="application/json">, where
+        # <, >, &, and " expand via JSON/HTML-safe escaping (~1.65x).
+        budget.consume_bytes(svg_utf8_len if is_first_subsong else int(svg_utf8_len * 1.65))
 
     orders_data: list[dict[str, Any]] = []
     tracks_data: dict[str, dict[str, Any]] = {}
@@ -592,7 +629,7 @@ def _extract_subsong_payload(
                 tid = song._channel_order_track(sub, o, ch)
                 tids.append(tid)
                 if supports_tr and o < len(sub.orders):
-                    transposes.append(sub.orders.get_transpose(o, ch))
+                    transposes.append(sub.orders.get_transpose(o, ch) if tid is not None else 0)
                 if tid is None:
                     tkeys.append(None)
                     continue
@@ -648,7 +685,7 @@ def _extract_subsong_payload(
                             fx_id = len(effects_catalog)
                             effect_id_map[fx_key] = fx_id
                             effects_catalog.append(fx_dict)
-                            budget.consume_bytes(len(fx_dict["description"]) + 48)
+                            budget.consume_bytes(_utf8_len(fx_dict["description"]) + 48)
                         fx_ids.append(fx_id)
                     cells_out.append(
                         [
@@ -678,9 +715,11 @@ def _extract_subsong_payload(
             )
             budget.consume_bytes(48 + sub.n_channels * 8)
 
+    sub_name = _trunc_str(sub.name or f"Subsong {sub_idx}", _MAX_ASSET_NAME_LEN)
+    budget.consume_bytes(_utf8_len(sub_name) * 2 + 128)
     return {
         "index": sub_idx,
-        "name": sub.name or f"Subsong {sub_idx}",
+        "name": sub_name,
         "n_channels": sub.n_channels,
         "n_orders": song._effective_n_orders(sub),
         "n_rows": sub.n_rows,
@@ -723,18 +762,24 @@ def _extract_subsong_payload(
     }
 
 
-def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
+def _render_static_order_table(
+    sub_payload: dict[str, Any],
+    *,
+    budget: _ReportBudget,
+    max_pattern_cells: int,
+) -> str:
     """Render static HTML for Order 0 so the pattern grid works even without JS."""
     orders = sub_payload["orders"]
     if not orders:
         return '<p class="muted">No playable orders in this subsong.</p>'
     ord0 = orders[0]
     channels = sub_payload["channels"]
+    n_ch = len(channels)
     tracks_map: dict[str, dict[str, Any]] = sub_payload.get("tracks", {})
     effects_catalog: Sequence[dict[str, Any]] = sub_payload.get("effects", ())
     tkeys: Sequence[str | None] = ord0.get("track_keys", ())
     rows_map: dict[int, list[dict[str, Any] | None]] = {}
-    for ch_i in range(len(channels)):
+    for ch_i in range(n_ch):
         tkey = tkeys[ch_i] if ch_i < len(tkeys) else None
         if not tkey:
             continue
@@ -744,33 +789,71 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
         for r, cell_obj in tdata.get("cells", ()):
             row_arr = rows_map.get(r)
             if row_arr is None:
-                row_arr = [None] * len(channels)
+                row_arr = [None] * n_ch
                 rows_map[r] = row_arr
             row_arr[ch_i] = cell_obj
     n_rows: int = ord0["n_rows"]
 
-    parts: list[str] = ['<table class="pat-table"><thead><tr><th class="row-col">ROW</th>']
+    head_parts: list[str] = ['<table class="pat-table"><thead><tr><th class="row-col">ROW</th>']
     for ch in channels:
         ch_i = ch["index"]
         tid = ord0["tracks"][ch_i] if ch_i < len(ord0["tracks"]) else None
         tid_s = f" #{tid:02X}" if isinstance(tid, int) else ""
         tr_s = ""
-        if ord0["transposes"] and ch_i < len(ord0["transposes"]) and ord0["transposes"][ch_i] != 0:
+        if (
+            isinstance(tid, int)
+            and ord0["transposes"]
+            and ch_i < len(ord0["transposes"])
+            and ord0["transposes"][ch_i] != 0
+        ):
             tr_s = f" ({ord0['transposes'][ch_i]:+d})"
-        parts.append(
+        head_parts.append(
             f'<th><span class="ch-dot" style="background:{_esc(ch["color"])}"></span>'
             f'{_esc(ch["label"])}<span class="muted">{_esc(tid_s + tr_s)}</span></th>'
         )
-    parts.append("</tr></thead><tbody>")
+    head_parts.append("</tr></thead><tbody>")
+    head_html = "".join(head_parts)
+    budget.consume_bytes(len(head_html.encode("utf-8")))
+    parts: list[str] = [head_html]
+
+    empty_cells_rendered = 0
+    skipped_empty_rows = 0
+    empty_row_cells_html = '<td class="cell-empty">··· ·· ··</td>' * n_ch
+
+    def _flush_skipped() -> None:
+        nonlocal skipped_empty_rows
+        if skipped_empty_rows <= 0:
+            return
+        span_attr = f' colspan="{max(1, n_ch)}"'
+        note_row = (
+            f'<tr class="beat-row"><td class="row-col">…</td>'
+            f'<td{span_attr} class="muted">{skipped_empty_rows} empty row(s) omitted '
+            f"(capped by max_pattern_cells).</td></tr>"
+        )
+        budget.consume_bytes(len(note_row.encode("utf-8")))
+        parts.append(note_row)
+        skipped_empty_rows = 0
 
     for r in range(n_rows):
-        row_cls = ' class="beat-row"' if r % 4 == 0 else ""
-        parts.append(f'<tr{row_cls}><td class="row-col">{r:02X}</td>')
         row_cells = rows_map.get(r)
-        for ch_i in range(len(channels)):
-            c = None if row_cells is None else row_cells[ch_i]
+        if row_cells is None:
+            if empty_cells_rendered + max(1, n_ch) > max_pattern_cells:
+                skipped_empty_rows += 1
+                continue
+            empty_cells_rendered += max(1, n_ch)
+            row_cls = ' class="beat-row"' if r % 4 == 0 else ""
+            row_html = f'<tr{row_cls}><td class="row-col">{r:02X}</td>{empty_row_cells_html}</tr>'
+            budget.consume_bytes(len(row_html.encode("utf-8")))
+            parts.append(row_html)
+            continue
+
+        _flush_skipped()
+        row_cls = ' class="beat-row"' if r % 4 == 0 else ""
+        row_parts: list[str] = [f'<tr{row_cls}><td class="row-col">{r:02X}</td>']
+        for ch_i in range(n_ch):
+            c = row_cells[ch_i]
             if c is None:
-                parts.append('<td class="cell-empty">··· ·· ··</td>')
+                row_parts.append('<td class="cell-empty">··· ·· ··</td>')
                 continue
             note_s = "+++" if c["n"] == "keyon" else (c["n"] or "···")
             inst_s = f"{c['i']:02X}" if isinstance(c["i"], int) else "··"
@@ -789,14 +872,20 @@ def _render_static_order_table(sub_payload: dict[str, Any]) -> str:
                 )
             fx_html = " ".join(fx_html_parts)
             note_cls = "c-note-off" if note_s in ("off", "cut", "release", "OFF", "===", "---") else "c-note"
-            parts.append(
+            row_parts.append(
                 f'<td><span class="{note_cls}">{_esc(note_s)}</span> '
                 f'<span class="c-inst">{_esc(inst_s)}</span> '
                 f'<span class="c-vol">{_esc(vol_s)}</span>'
                 f'{" " + fx_html if fx_html else ""}</td>'
             )
-        parts.append("</tr>")
-    parts.append("</tbody></table>")
+        row_parts.append("</tr>")
+        row_html = "".join(row_parts)
+        budget.consume_bytes(len(row_html.encode("utf-8")))
+        parts.append(row_html)
+    _flush_skipped()
+    tail_html = "</tbody></table>"
+    budget.consume_bytes(len(tail_html))
+    parts.append(tail_html)
     return "".join(parts)
 
 
@@ -808,15 +897,18 @@ def _render_asset_block(
     sample_dicts: Sequence[dict[str, Any]],
     used_set: set[int],
     *,
+    budget: _ReportBudget,
     inst_objs: Sequence[Any] | None = None,
 ) -> str:
     parts: list[str] = []
     if inst_dicts:
         if len(inst_dicts) > _MAX_INSTRUMENT_CARDS:
-            parts.append(
+            banner = (
                 f'<div class="notice-banner">Showing first {_MAX_INSTRUMENT_CARDS} of '
                 f'{len(inst_dicts)} instruments.</div>'
             )
+            budget.consume_bytes(len(banner))
+            parts.append(banner)
         parts.append('<div class="card-grid inst-grid">')
         for idx, idict in enumerate(inst_dicts[:_MAX_INSTRUMENT_CARDS]):
             if "_slot" in idict:
@@ -825,13 +917,14 @@ def _render_asset_block(
                 slot = song._instrument_slot(idx, inst_objs[idx])
             else:
                 slot = idx
-            name = str(idict.get("name") or f"Instrument {slot}")
-            kind = str(
+            name = _trunc_str(idict.get("name") or f"Instrument {slot}", _MAX_ASSET_NAME_LEN)
+            kind = _trunc_str(
                 idict.get("instrument_type")
                 or idict.get("kind")
                 or idict.get("type")
                 or idict.get("mode")
-                or song.FORMAT_NAME
+                or song.FORMAT_NAME,
+                _MAX_ASSET_KIND_LEN,
             )
             is_used = slot in used_set
             badge_cls = "badge-used" if is_used else "badge-unused"
@@ -845,11 +938,11 @@ def _render_asset_block(
                 if len(kv_rows) >= 12:
                     break
                 kv_rows.append(
-                    f'<tr><th>{_esc(k)}</th><td>{_esc(_summarize_value(v))}</td></tr>'
+                    f'<tr><th>{_esc(_trunc_str(k, 64))}</th><td>{_esc(_summarize_value(v))}</td></tr>'
                 )
             kv_html = f'<table class="kv-table">{"".join(kv_rows)}</table>' if kv_rows else ""
-            search_blob = f"{slot} {name} {kind}".lower()
-            parts.append(
+            search_blob = _trunc_str(f"{slot} {name} {kind}".lower(), _MAX_ASSET_NAME_LEN + _MAX_ASSET_KIND_LEN)
+            card_html = (
                 f'<article class="asset-card" data-used="{"1" if is_used else "0"}" '
                 f'data-search="{_esc(search_blob)}">'
                 f'<header class="asset-head">'
@@ -859,9 +952,13 @@ def _render_asset_block(
                 f'<span class="badge {badge_cls}">{badge_txt}</span>'
                 f"</header>{kv_html}</article>"
             )
+            budget.consume_bytes(len(card_html.encode("utf-8")))
+            parts.append(card_html)
         parts.append("</div>")
     else:
-        parts.append('<p class="muted">No instruments defined in this module.</p>')
+        empty_html = '<p class="muted">No instruments defined in this module.</p>'
+        budget.consume_bytes(len(empty_html))
+        parts.append(empty_html)
 
     # Wavetables section (non-mutating lazy reads for inline SVG sparklines)
     if wave_dicts or wave_objs:
@@ -874,34 +971,38 @@ def _render_asset_block(
                 if raw_vals:
                     spark = _build_wavetable_sparkline(raw_vals)
             wdict = wave_dicts[i] if i < len(wave_dicts) else {}
-            wname = str(wdict.get("name") or f"Wave {i:02X}")
+            wname = _trunc_str(wdict.get("name") or f"Wave {i:02X}", _MAX_ASSET_NAME_LEN)
             wlen = wdict.get("length") or wdict.get("width") or ""
             wmax = wdict.get("max_value") or wdict.get("height") or ""
             meta_txt = f"len={wlen} max={wmax}".strip() if (wlen or wmax) else ""
-            parts.append(
+            card_html = (
                 f'<article class="asset-card asset-compact">'
                 f'<header class="asset-head"><span class="asset-idx">W{i:02X}</span>'
                 f'<strong class="asset-name">{_esc(wname)}</strong></header>'
                 f'<div class="wt-row">{spark}<span class="muted">{_esc(meta_txt)}</span></div>'
                 f"</article>"
             )
+            budget.consume_bytes(len(card_html.encode("utf-8")))
+            parts.append(card_html)
         parts.append("</div>")
 
     # Samples section
     if sample_dicts:
         parts.append('<h3 class="sub-heading">Samples</h3><div class="card-grid">')
         for i, sdict in enumerate(sample_dicts[:128]):
-            sname = str(sdict.get("name") or f"Sample {i:02X}")
+            sname = _trunc_str(sdict.get("name") or f"Sample {i:02X}", _MAX_ASSET_NAME_LEN)
             kv_rows = []
             for k in ("sample_rate", "depth", "loop_start", "loop_end", "loop_mode", "byte_length", "data"):
                 if k in sdict and sdict[k] is not None:
                     kv_rows.append(f'<tr><th>{_esc(k)}</th><td>{_esc(_summarize_value(sdict[k]))}</td></tr>')
-            parts.append(
+            card_html = (
                 f'<article class="asset-card asset-compact">'
                 f'<header class="asset-head"><span class="asset-idx">S{i:02X}</span>'
                 f'<strong class="asset-name">{_esc(sname)}</strong></header>'
                 f'<table class="kv-table">{"".join(kv_rows)}</table></article>'
             )
+            budget.consume_bytes(len(card_html.encode("utf-8")))
+            parts.append(card_html)
         parts.append("</div>")
 
     return "".join(parts)
@@ -912,6 +1013,7 @@ def _render_instrument_cards(
     sub_indices: Sequence[int],
     *,
     single_subsong: int | None,
+    budget: _ReportBudget,
 ) -> str:
     # Multi-project LSDJ (.sav): each subsong owns its own independent instruments & wavetables.
     projects: Sequence[Any] | None = getattr(song, "_projects", None) if song.FORMAT_NAME == "lsdj" else None
@@ -938,6 +1040,7 @@ def _render_instrument_cards(
                 wave_objs,
                 [],
                 used_sub,
+                budget=budget,
                 inst_objs=inst_objs,
             )
             hidden_cls = " hidden" if pos > 0 else ""
@@ -991,32 +1094,38 @@ def _render_instrument_cards(
         song.wavetables,
         sample_dicts,
         used_set,
+        budget=budget,
         inst_objs=inst_objs_eff,
     )
 
 
-def _render_lint_panel(report: LintReport) -> str:
+def _render_lint_panel(report: LintReport, *, budget: _ReportBudget) -> str:
     status_cls = "badge-used" if report.ok else "badge-err"
     status_txt = "PASS" if report.ok else f"{len(report.errors)} ERROR(S)"
+    head_html = (
+        f'<section class="panel" id="lint-panel">'
+        f'<div class="panel-head"><h2>Driver &amp; Hardware Lint ({_esc(report.target)})</h2>'
+        f'<span class="badge {status_cls}">{_esc(status_txt)}</span></div>'
+    )
+    budget.consume_bytes(len(head_html.encode("utf-8")) + 64)
     rows: list[str] = []
     for d in report.diagnostics:
         sev_cls = {"error": "sev-err", "warning": "sev-warn", "info": "sev-info"}[d.severity]
         loc_txt = d.location.format() if d.location is not None else ""
-        sugg_html = f'<div class="lint-sugg">Suggestion: {_esc(d.suggestion)}</div>' if d.suggestion else ""
-        rows.append(
+        sugg_txt = _trunc_str(d.suggestion, _MAX_LINT_TEXT_LEN) if d.suggestion else ""
+        sugg_html = f'<div class="lint-sugg">Suggestion: {_esc(sugg_txt)}</div>' if sugg_txt else ""
+        msg_txt = _trunc_str(d.message, _MAX_LINT_TEXT_LEN)
+        item_html = (
             f'<li class="lint-item {sev_cls}">'
             f'<span class="badge {sev_cls}">{_esc(d.severity.upper())}</span> '
             f'<code>{_esc(d.code)}</code> '
             f'<span class="muted">({_esc(d.target)}{", " + _esc(loc_txt) if loc_txt else ""})</span> '
-            f'{_esc(d.message)}{sugg_html}</li>'
+            f'{_esc(msg_txt)}{sugg_html}</li>'
         )
+        budget.consume_bytes(len(item_html.encode("utf-8")))
+        rows.append(item_html)
     body = f'<ul class="lint-list">{"".join(rows)}</ul>' if rows else '<p class="muted">No diagnostics reported.</p>'
-    return (
-        f'<section class="panel" id="lint-panel">'
-        f'<div class="panel-head"><h2>Driver &amp; Hardware Lint ({_esc(report.target)})</h2>'
-        f'<span class="badge {status_cls}">{_esc(status_txt)}</span></div>'
-        f"{body}</section>"
-    )
+    return f"{head_html}{body}</section>"
 
 
 _EMBEDDED_CSS = """
@@ -1186,6 +1295,10 @@ _EMBEDDED_JS = """
   const prWarn = document.getElementById("pr-warn");
   const patWarn = document.getElementById("pat-warn");
   const prHost = document.getElementById("pr-host");
+  const initialSvg0 = prHost ? (function () {
+    const s = prHost.querySelector("svg");
+    return s ? s.cloneNode(true) : null;
+  })() : null;
   const chToggles = document.getElementById("ch-toggles");
   const ordStrip = document.getElementById("order-strip");
   const patHost = document.getElementById("pat-host");
@@ -1400,10 +1513,12 @@ _EMBEDDED_JS = """
       th.appendChild(document.createTextNode(ch.label));
       const tid = ord.tracks[ch.index];
       let meta = "";
-      if (typeof tid === "number") meta += " #" + tid.toString(16).toUpperCase().padStart(2, "0");
-      if (ord.transposes && ord.transposes[ch.index]) {
-        const tr = ord.transposes[ch.index];
-        meta += " (" + (tr > 0 ? "+" : "") + tr + ")";
+      if (typeof tid === "number") {
+        meta += " #" + tid.toString(16).toUpperCase().padStart(2, "0");
+        if (ord.transposes && ord.transposes[ch.index]) {
+          const tr = ord.transposes[ch.index];
+          meta += " (" + (tr > 0 ? "+" : "") + tr + ")";
+        }
       }
       if (meta) {
         const sm = document.createElement("span");
@@ -1518,22 +1633,30 @@ _EMBEDDED_JS = """
     if (fxBar) {
       fxBar.textContent = "Hover or click a highlighted effect badge in the grid below to inspect it.";
     }
-    if (prHost && typeof sub.piano_roll_svg === "string") {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(sub.piano_roll_svg, "image/svg+xml");
-      clearNode(prHost);
-      if (doc.documentElement && !doc.querySelector("parsererror") && doc.documentElement.tagName.toLowerCase() === "svg") {
-        doc.querySelectorAll("script,foreignObject").forEach(function (el) { el.remove(); });
-        doc.querySelectorAll("*").forEach(function (el) {
-          Array.from(el.attributes).forEach(function (attr) {
-            if (attr.name.toLowerCase().startsWith("on")) el.removeAttribute(attr.name);
+    if (prHost) {
+      if (typeof sub.piano_roll_svg === "string") {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(sub.piano_roll_svg, "image/svg+xml");
+        clearNode(prHost);
+        if (doc.documentElement && !doc.querySelector("parsererror") && doc.documentElement.tagName.toLowerCase() === "svg") {
+          doc.querySelectorAll("script,foreignObject").forEach(function (el) { el.remove(); });
+          doc.querySelectorAll("*").forEach(function (el) {
+            Array.from(el.attributes).forEach(function (attr) {
+              if (attr.name.toLowerCase().startsWith("on")) el.removeAttribute(attr.name);
+            });
           });
-        });
-        const imported = document.importNode(doc.documentElement, true);
-        prHost.appendChild(imported);
-        applyZoom(imported, activeZoom);
+          const imported = document.importNode(doc.documentElement, true);
+          prHost.appendChild(imported);
+          applyZoom(imported, activeZoom);
+        }
+        bindPianoRoll();
+      } else if (idx === 0 && initialSvg0) {
+        clearNode(prHost);
+        const cloned = initialSvg0.cloneNode(true);
+        prHost.appendChild(cloned);
+        applyZoom(cloned, activeZoom);
+        bindPianoRoll();
       }
-      bindPianoRoll();
     }
     document.querySelectorAll(".sub-assets").forEach(function (blk) {
       blk.classList.toggle("hidden", Number(blk.getAttribute("data-sub-pos")) !== idx);
@@ -1678,12 +1801,24 @@ def song_to_html(
     else:
         sub_indices = tuple(range(len(song.subsongs)))
 
+    doc_title = title if title is not None else (song.title or f"Untitled ({song.FORMAT_NAME})")
+    author = song.author or ""
+    chips = song._song_chips(sub_indices)
+    header_bytes = (
+        _utf8_len(_EMBEDDED_CSS)
+        + _utf8_len(_EMBEDDED_JS)
+        + _utf8_len(doc_title) * 3
+        + _utf8_len(author) * 2
+        + _utf8_len(song.tracker or "")
+        + sum(_utf8_len(str(c)) + 28 for c in chips)
+        + 1024
+    )
+
     budget = _ReportBudget(
         remaining_notes=max_total_notes,
         remaining_cells=max_pattern_cells,
-        remaining_steps=max(max_steps, min(max_steps * max(1, len(sub_indices)), max_steps * 4)),
         max_html_bytes=max_html_bytes,
-        estimated_bytes=len(_EMBEDDED_CSS) + len(_EMBEDDED_JS) + 1024,
+        estimated_bytes=header_bytes,
     )
     if budget.estimated_bytes > max_html_bytes:
         raise FormatError(f"HTML report exceeds max_html_bytes limit ({max_html_bytes} bytes).")
@@ -1693,6 +1828,7 @@ def song_to_html(
         _extract_subsong_payload(
             song,
             idx,
+            is_first_subsong=(pos == 0),
             max_loops=max_loops,
             max_seconds=max_seconds,
             max_steps=max_steps,
@@ -1702,18 +1838,14 @@ def song_to_html(
             budget=budget,
             effect_cache=effect_cache,
         )
-        for idx in sub_indices
+        for pos, idx in enumerate(sub_indices)
     ]
 
     lint_html = ""
     if include_lint is not None:
         lreport = lint_song(song, target=include_lint, subsong=subsong)
-        lint_html = _render_lint_panel(lreport)
-        budget.consume_bytes(len(lint_html))
+        lint_html = _render_lint_panel(lreport, budget=budget)
 
-    doc_title = title if title is not None else (song.title or f"Untitled ({song.FORMAT_NAME})")
-    author = song.author or ""
-    chips = song._song_chips(sub_indices)
     first_sub = sub_payloads[0] if sub_payloads else None
 
     chip_badges = "".join(f'<span class="badge">{_esc(c)}</span>' for c in chips)
@@ -1790,8 +1922,11 @@ def song_to_html(
 
     pat_panel_html = ""
     if include_patterns and first_sub is not None:
-        static_grid = _render_static_order_table(first_sub)
-        budget.consume_bytes(len(static_grid))
+        static_grid = _render_static_order_table(
+            first_sub,
+            budget=budget,
+            max_pattern_cells=max_pattern_cells,
+        )
         if first_sub.get("patterns_truncated"):
             pat_warn_html = (
                 '<div class="notice-banner" id="pat-warn">'
@@ -1816,8 +1951,8 @@ def song_to_html(
             song,
             sub_indices,
             single_subsong=sub_indices[0] if subsong is not None else None,
+            budget=budget,
         )
-        budget.consume_bytes(len(cards_html))
         inst_panel_html = (
             '<section class="panel" id="instruments-panel">'
             '<div class="panel-head"><h2>Instruments, Wavetables &amp; Samples</h2>'
@@ -1830,11 +1965,10 @@ def song_to_html(
 
     from . import __version__
 
-    # Avoid duplicating the SSR piano roll SVG inside JSON on single-subsong reports
+    # Avoid duplicating the SSR piano roll SVG for subsong 0 inside JSON; JS clones the initial <svg>.
     json_subsongs: list[dict[str, Any]] = []
-    single_sub_mode = len(sub_payloads) <= 1
-    for sp in sub_payloads:
-        if single_sub_mode:
+    for pos, sp in enumerate(sub_payloads):
+        if pos == 0:
             sp_json = {k: v for k, v in sp.items() if k != "piano_roll_svg"}
         else:
             sp_json = sp

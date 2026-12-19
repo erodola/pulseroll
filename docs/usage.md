@@ -87,12 +87,12 @@ song.remove_unused_instruments()
 
 ### `if_occupied` Modes & Global-Effect Overwrite Protection
 
-`Song.set_effect(order_idx, row, channel, effect, *, column=0, if_occupied="replace", subsong=None)` supports four collision policies when the target effect column is already occupied:
+`Song.set_effect(order_idx, row, channel, effect, *, column=0, if_occupied="replace", subsong=None)` and `Song.set_note(..., effect=..., effect_column=None, if_occupied="replace")` support four collision policies when the target effect column is already occupied:
 
-- `"replace"` (default): overwrites the target column, **unless** it holds a global timing/flow-control effect (such as `0Bxx`/`0Dxx`/`0Fxx`/`FFxx` in Furnace or `Bxx`/`Cxx`/`Dxx`/`Fxx` in FamiTracker) and the replacement is from a different effect family — in which case `ValueError` is raised to prevent accidental timing corruption.
+- `"replace"` (or `"overwrite"` in `set_note`, default): overwrites the target column, **unless** it holds a global timing/flow-control effect (such as `0Bxx`/`0Dxx`/`0Fxx`/`FFxx` in Furnace or `Bxx`/`Cxx`/`Dxx`/`Fxx` in FamiTracker) and the replacement is from a different effect family — in which case `ValueError` is raised to prevent accidental timing corruption.
 - `"free_column"`: searches for the next empty effect column on the same channel (within `subsong.effect_columns[channel]`) and raises `ValueError` if none is free.
 - `"free_channel"`: searches across channels on the same row for a free effect column (useful when placing global speed/jump commands).
-- `"raise"`: always raises `ValueError` if the target column is occupied.
+- `"raise"` (or `"error"` in `set_note`): always raises `ValueError` if the target column is occupied.
 
 ## Per-Format Creation & Editing Quick Reference
 
@@ -117,7 +117,98 @@ All 14 `Song` subclasses can be constructed directly from scratch with format-na
 
 > **Pre-populated vs empty instrument banks:** `VT2Song` (31 fixed slots), `LSDJSong` (64 fixed slots), `UGESong` (45 fixed slots: 3 banks × 15, indexed bank-locally `0..14` in `set_note()`), `ArkosSong` (1 reserved RST slot at index `0`), and `SF2Song` (32 fixed driver-table slots) pre-populate `song.instruments` on construction. All other formats start with `instruments=[]` and expect you to append instruments before referencing them.
 
-### From-Scratch Authoring Examples (Arkos Tracker 3, BambooTracker, Vortex Tracker II)
+### From-Scratch Authoring Examples (Furnace, Arkos Tracker 3, BambooTracker, Vortex Tracker II, SID Factory II)
+
+**Furnace (`.fur`)** — build a multi-chip Sega Mega Drive (`YM2612 + SN76489`) song with 4-op FM (`FMFeature` / `FMOperator`), signed PSG macros (`FUR_MACRO_WS_I8`), PCM drum samples (`FurnaceSample` / `SampleMapFeature`), per-chip volume ceilings (`0..127` on YM2612, `0..15` on SN76489), and SN76489's `+24` semitone octave convention:
+
+```python
+from pulseroll import (
+    FUR_CHIP_SN76489,
+    FUR_CHIP_YM2612,
+    FUR_INST_AMIGA,
+    FUR_INST_FM,
+    FUR_INST_STD,
+    FUR_MACRO_ARP,
+    FUR_MACRO_VOL,
+    FUR_MACRO_WS_I8,
+    FMFeature,
+    FMOperator,
+    FurnaceInstrument,
+    FurnaceMacro,
+    FurnaceSample,
+    FurnaceSong,
+    SampleMapFeature,
+    as_pcm,
+    lint_song,
+)
+
+# Mega Drive layout: channels 0..5 = YM2612 (CH6 doubles as DAC via 1701), channels 6..9 = SN76489
+fur = FurnaceSong(
+    chips=[FUR_CHIP_YM2612, FUR_CHIP_SN76489],
+    n_rows=16,
+    tick_hz=60.0,
+    speeds=[6],
+    title="MD Synth Demo",
+)
+
+# 0: YM2612 4-op FM Bass (tl is attenuation: 0 = loudest, 127 = silent)
+fur.instruments.append(
+    FurnaceInstrument(
+        name="FM Bass",
+        type=FUR_INST_FM,
+        fm=FMFeature(
+            alg=4,
+            fb=5,
+            operators=[
+                FMOperator(mult=1, tl=22, ar=31, dr=10, sl=3, rr=7),
+                FMOperator(mult=2, tl=0, ar=31, dr=8, sl=2, rr=7),
+                FMOperator(mult=1, tl=28, ar=31, dr=12, sl=4, rr=7),
+                FMOperator(mult=1, tl=0, ar=31, dr=6, sl=2, rr=7),
+            ],
+        ),
+    )
+)
+
+# 1: SN76489 PSG Arp (use FUR_MACRO_WS_I8 for signed/negative macro values;
+# default flags=0 also auto-promotes when values fall outside 0..255)
+fur.instruments.append(
+    FurnaceInstrument(
+        name="PSG Arp",
+        type=FUR_INST_STD,
+        macros=[
+            FurnaceMacro(code=FUR_MACRO_VOL, data=[15, 13, 10, 7, 4, 0]),
+            FurnaceMacro(code=FUR_MACRO_ARP, flags=FUR_MACRO_WS_I8, loop=0, data=[0, -12, 7]),
+        ],
+    )
+)
+
+# 2: PCM Kick sample on YM2612 CH6 DAC (NumPy users can also call FurnaceSample.from_numpy(...))
+fur.samples.append(
+    FurnaceSample(
+        name="Kick",
+        c4_rate=22050,
+        compat_rate=22050,
+        depth=16,
+        data=as_pcm([0, 26000, 18000, -14000, 8000, -4000, 0]),
+    )
+)
+fur.instruments.append(
+    FurnaceInstrument(
+        name="PCM Kick",
+        type=FUR_INST_AMIGA,
+        sample_map=SampleMapFeature(init_sample=0),
+    )
+)
+
+# YM2612 FM volume is 0..127; hard panning uses 08F0 / 080F / 08FF
+fur.set_note(0, 0, 0, "C-2", instrument=0, volume=120, effect="08FF")
+# YM2612 CH6 (channel 5): enable DAC mode with 1701 before triggering PCM kick
+fur.set_note(0, 0, 5, "C-4", instrument=2, volume=127, effect="1701")
+# SN76489 PSG volume is 0..15; tone channels sound +24 semitones above tracker notation (C-3 -> MIDI 72)
+fur.set_note(0, 0, 6, "C-3", instrument=1, volume=15)
+
+assert lint_song(fur, ["general", "ym2612_psg"]).ok
+```
 
 **Arkos Tracker 3 (`.aks`)** — configure `ArkosPSGConfig`, PSG cells with `link="softwareOnly"`, and Digidrum `event_tracks`:
 

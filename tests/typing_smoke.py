@@ -49,6 +49,8 @@ from pulseroll import (
     Cell,
     CellView,
     CompactReport,
+    DEFAULT_MAX_ZIP_CD_BYTES,
+    DEFAULT_MAX_ZIP_ENTRIES,
     DICT_SCHEMA_VERSION,
     DMFC64Params,
     DMFFMOperator,
@@ -81,6 +83,10 @@ from pulseroll import (
     FUR_INST_NES,
     FUR_MACRO_ARP,
     FUR_MACRO_VOL,
+    FUR_MACRO_WS_I8,
+    FUR_MACRO_WS_I16,
+    FUR_MACRO_WS_I32,
+    FUR_MACRO_WS_U8,
     FormatError,
     FurnaceChip,
     FurnaceInstrument,
@@ -586,6 +592,15 @@ def main() -> None:
     assert SF2_LAYOUT_ROW_MAJOR == 0 and SF2_LAYOUT_COLUMN_MAJOR == 1
     assert decode_sf2_effect(Effect("C", 0)).code == "C"
     assert lint_song(sf2_reloaded, target="sf2_standard").ok
+
+    # v1.8.4 exports & Song.set_note collision policy smoke
+    assert DEFAULT_MAX_ZIP_CD_BYTES == 2 * 1024 * 1024 and DEFAULT_MAX_ZIP_ENTRIES == 1024
+    assert FUR_MACRO_WS_U8 == 0x00 and FUR_MACRO_WS_I8 == 0x40 and FUR_MACRO_WS_I16 == 0x80 and FUR_MACRO_WS_I32 == 0xC0
+    fur_v184 = FurnaceSong(n_rows=8, tick_hz=62.4)
+    fur_v184.subsong.effect_columns[0] = 2
+    fur_v184.set_effect(0, 0, 0, "0F06", column=0)
+    fur_v184.set_note(0, 0, 0, "C-4", instrument=0, effect="08FF", if_occupied="free_column")
+    fur_v184.set_note(0, 1, 0, "E-4", instrument=0, effect="0481", effect_column=1)
 
 
 if __name__ == "__main__":

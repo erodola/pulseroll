@@ -109,6 +109,7 @@ def register() -> None:
             check_valid=is_valid_dmf,
             check_damaged=is_damaged_dmf,
             probe=probe_dmf,
+            probe_bounded=lambda path, data, cap: probe_dmf(path, data, max_decompressed_bytes=cap),
             factory=DMFSong,
             header_bounded=True,
             binary_prefixes=(b".DelekDefleMask.",),

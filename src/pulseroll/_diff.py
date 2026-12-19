@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import math
+import struct
 from typing import TYPE_CHECKING, Any
 
 from ._validation import validate_bool, validate_optional_int
@@ -30,6 +31,16 @@ _SUBSONG_DIFF_SKIP: frozenset[str] = frozenset({
     "tracks",
     "shared_track_pool",
 })
+
+
+def _same_f32(a: float, b: float) -> bool:
+    """Return True if two finite floats encode to the exact same IEEE 754 float32."""
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
+    try:
+        return struct.pack("<f", a) == struct.pack("<f", b)
+    except OverflowError:
+        return False
 
 
 class _DiffLimitReached(Exception):
@@ -114,10 +125,22 @@ class _DiffCollector:
         b: dict[str, Any],
         *,
         prefix: str = "",
+        float32_fields: frozenset[str] = frozenset(),
     ) -> None:
         for name in list(a) + [k for k in b if k not in a]:
             label = f"{prefix}.{name}" if prefix else name
-            self.compare_value(section, index, label, a.get(name, _MISSING), b.get(name, _MISSING))
+            va = a.get(name, _MISSING)
+            vb = b.get(name, _MISSING)
+            if (
+                name in float32_fields
+                and isinstance(va, (int, float))
+                and not isinstance(va, bool)
+                and isinstance(vb, (int, float))
+                and not isinstance(vb, bool)
+                and _same_f32(float(va), float(vb))
+            ):
+                continue
+            self.compare_value(section, index, label, va, vb)
 
     def _compare_buffer(self, section: str, index: tuple[int, ...], field: str, a: Any, b: Any) -> None:
         if len(a) != len(b):
@@ -199,11 +222,11 @@ class _DiffCollector:
                 return
         if type(a) is type(b) and not isinstance(a, (int, float, str, bool, type(None), type)):
             obj_skip: frozenset[str] = getattr(a, "_DIFF_SKIP", frozenset())
+            obj_f32: frozenset[str] = getattr(a, "_FLOAT32_DIFF_FIELDS", frozenset())
             fa = _public_fields(a, obj_skip)
             fb = _public_fields(b, obj_skip)
             if fa or fb:
-                for key in list(fa) + [k for k in fb if k not in fa]:
-                    self.compare_value(section, index, f"{field}.{key}", fa.get(key, _MISSING), fb.get(key, _MISSING))
+                self.compare_fields(section, index, fa, fb, prefix=field, float32_fields=obj_f32)
                 return
         if a != b:
             self.add(section, index, field, a, b)
@@ -256,10 +279,11 @@ class _DiffCollector:
                     self.compare_value(section, (idx,), section, ia, ib)
                 elif type(ia) is type(ib):
                     item_skip: frozenset[str] = getattr(ia, "_DIFF_SKIP", frozenset())
+                    item_f32: frozenset[str] = getattr(ia, "_FLOAT32_DIFF_FIELDS", frozenset())
                     fa = _public_fields(ia, item_skip)
                     fb = _public_fields(ib, item_skip)
                     if fa or fb:
-                        self.compare_fields(section, (idx,), fa, fb)
+                        self.compare_fields(section, (idx,), fa, fb, float32_fields=item_f32)
                     elif ia != ib:
                         self.add(section, (idx,), "value", ia, ib)
                 elif ia != ib:
@@ -281,20 +305,30 @@ def diff_songs(
     found = _DiffCollector(limit, buffers_flag)
     try:
         skip_song = _SONG_DIFF_SKIP | getattr(a, "_DIFF_SKIP", frozenset())
-        found.compare_fields("song", (), _public_fields(a, skip_song), _public_fields(b, skip_song))
+        f32_song: frozenset[str] = getattr(a, "_FLOAT32_DIFF_FIELDS", frozenset())
+        found.compare_fields(
+            "song",
+            (),
+            _public_fields(a, skip_song),
+            _public_fields(b, skip_song),
+            float32_fields=f32_song,
+        )
 
         seen_shared_pairs: set[tuple[int, int]] = set()
         sub_skip = _SUBSONG_DIFF_SKIP | getattr(a, "_SUBSONG_DIFF_SKIP", frozenset())
+        sub_f32_song: frozenset[str] = getattr(a, "_SUBSONG_FLOAT32_DIFF_FIELDS", frozenset())
         for s_idx in range(max(len(a.subsongs), len(b.subsongs))):
             if s_idx >= len(a.subsongs) or s_idx >= len(b.subsongs):
                 found.add("subsong", (s_idx,), "present", s_idx < len(a.subsongs), s_idx < len(b.subsongs))
                 continue
             sa, sb = a.subsongs[s_idx], b.subsongs[s_idx]
+            f32_sub = sub_f32_song | getattr(sa, "_FLOAT32_DIFF_FIELDS", frozenset())
             found.compare_fields(
                 "subsong",
                 (s_idx,),
                 _public_fields(sa, sub_skip),
                 _public_fields(sb, sub_skip),
+                float32_fields=f32_sub,
             )
             # Order matrices
             oa, ob = sa.orders, sb.orders

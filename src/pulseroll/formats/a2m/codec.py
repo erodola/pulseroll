@@ -7,7 +7,7 @@ import zlib
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from ..._binary import BinaryWriter
+from ..._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, BinaryWriter
 from ..._validation import note_to_semitone, semitone_to_note, validate_bool, validate_int
 from ...effects import Effect
 from ...errors import FormatError, TruncatedDataError, UnsupportedFormatError
@@ -582,16 +582,30 @@ def _parse_a2m_patterns(
     pat_blocks: list[bytes],
     *,
     raw_orders: list[int] | None = None,
+    max_decompressed_bytes: int | None = None,
 ) -> tuple[list[dict[int, Track]], dict[int, set[tuple[int, int]]]]:
     tracks: list[dict[int, Track]] = [{} for _ in range(n_channels)]
     fixed_notes: dict[int, set[tuple[int, int]]] = {}
+    rem_budget = max_decompressed_bytes
+
+    def _depack_pat(comp: bytes, fixed_cap: int) -> bytes:
+        nonlocal rem_budget
+        blk_cap = fixed_cap if rem_budget is None else min(fixed_cap, rem_budget)
+        if blk_cap < 0:
+            raise FormatError("A2M decompressed pattern data exceeds max_decompressed_bytes limit.")
+        out = _depack_block(ffver, comp, blk_cap)
+        if rem_budget is not None:
+            rem_budget -= len(out)
+            if rem_budget < 0:
+                raise FormatError("A2M decompressed pattern data exceeds max_decompressed_bytes limit.")
+        return out
 
     if ffver <= 4:
         # First pass: unpack raw v1-v4 pattern events with ADSR toggle sentinels (-1, 0|1)
         # raw_pats[pat_idx][(r, ch)] = (note_s, is_fixed, ins_val, m_def, m_val)
         raw_pats: dict[int, dict[tuple[int, int], tuple[str, bool, int | None, int, int]]] = {}
         for blk_i, comp in enumerate(pat_blocks):
-            raw = _depack_block(ffver, comp, _V1_4_PAT_BLOCK_SIZE)
+            raw = _depack_pat(comp, _V1_4_PAT_BLOCK_SIZE)
             if len(raw) < _V1_4_PAT_BLOCK_SIZE:
                 raw = raw + bytes(_V1_4_PAT_BLOCK_SIZE - len(raw))
             for p_off in range(16):
@@ -673,7 +687,7 @@ def _parse_a2m_patterns(
 
     if ffver <= 8:
         for blk_i, comp in enumerate(pat_blocks):
-            raw = _depack_block(ffver, comp, _V5_8_PAT_BLOCK_SIZE)
+            raw = _depack_pat(comp, _V5_8_PAT_BLOCK_SIZE)
             if len(raw) < _V5_8_PAT_BLOCK_SIZE:
                 raw = raw + bytes(_V5_8_PAT_BLOCK_SIZE - len(raw))
             for p_off in range(8):
@@ -715,7 +729,7 @@ def _parse_a2m_patterns(
     # v9..v14: 8 patterns x 20 channels x 256 rows x 6 bytes
     total_cells = 0
     for blk_i, comp in enumerate(pat_blocks):
-        raw = _depack_block(ffver, comp, _V9_14_PAT_BLOCK_SIZE)
+        raw = _depack_pat(comp, _V9_14_PAT_BLOCK_SIZE)
         if len(raw) < _V9_14_PAT_BLOCK_SIZE:
             raw = raw + bytes(_V9_14_PAT_BLOCK_SIZE - len(raw))
         mv = memoryview(raw)
@@ -914,20 +928,33 @@ def _validate_block_header(ffver: int, block: bytes, max_output: int) -> None:
             raise TruncatedDataError("Truncated aPLib block in A2M module.")
 
 
-def probe_a2m(path: str, data: bytes) -> ProbeResult:
+def probe_a2m(
+    path: str,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> ProbeResult:
     """Structural probe for AdLib Tracker II (``.a2m`` v1–v14) modules."""
     try:
         ffver, npatt, stored_crc, _, active_blocks, _ = _parse_a2m_header(data)
-        max_sd = _OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE
+        max_sd = min(_OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE, max_decompressed_bytes)
         sd_raw = _depack_block(ffver, active_blocks[0], max_sd)
         sd = _probe_a2m_songdata(ffver, sd_raw)
+        rem_budget = max_decompressed_bytes - len(sd_raw)
         max_pat = (
             _V1_4_PAT_BLOCK_SIZE
             if ffver <= 4
             else (_V5_8_PAT_BLOCK_SIZE if ffver <= 8 else _V9_14_PAT_BLOCK_SIZE)
         )
         for pat_blk in active_blocks[1:]:
-            _validate_block_header(ffver, pat_blk, max_pat)
+            blk_cap = min(max_pat, rem_budget)
+            if blk_cap < 0:
+                raise FormatError("A2M decompressed pattern data exceeds max_decompressed_bytes limit.")
+            _validate_block_header(ffver, pat_blk, blk_cap)
+            if ffver in (12, 13, 14) and len(pat_blk) >= 5:
+                rem_budget -= struct.unpack_from("<I", pat_blk, 1)[0]
+            elif ffver in (4, 8):
+                rem_budget -= len(pat_blk)
     except UnsupportedFormatError as exc:
         meta: dict[str, object] = {}
         if len(data) >= 15:
@@ -1046,12 +1073,18 @@ class _A2MOrderMatrix(OrderMatrix):
         return dst
 
 
-def load_a2m_into(song: A2MSong, data: bytes) -> None:
+def load_a2m_into(
+    song: A2MSong,
+    data: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> None:
     """Parse an AdLib Tracker II ``.a2m`` (v1–v14) binary buffer into ``song``."""
     ffver, npatt, _, _, active_blocks, _ = _parse_a2m_header(data)
-    max_sd = _OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE
+    max_sd = min(_OLD_SONGDATA_SIZE if ffver <= 8 else _NEW_SONGDATA_V14_SIZE, max_decompressed_bytes)
     sd_raw = _depack_block(ffver, active_blocks[0], max_sd)
     sd = _parse_a2m_songdata(ffver, sd_raw)
+    rem_budget = max_decompressed_bytes - len(sd_raw)
 
     n_channels = int(sd["n_channels"])  # type: ignore[call-overload]
     patt_len = int(sd["patt_len"])  # type: ignore[call-overload]
@@ -1080,7 +1113,13 @@ def load_a2m_into(song: A2MSong, data: bytes) -> None:
     assert isinstance(reserved_data, bytes)
 
     tracks, fixed_notes = _parse_a2m_patterns(
-        ffver, npatt, n_channels, patt_len, active_blocks[1:], raw_orders=raw_orders
+        ffver,
+        npatt,
+        n_channels,
+        patt_len,
+        active_blocks[1:],
+        raw_orders=raw_orders,
+        max_decompressed_bytes=rem_budget,
     )
 
     # Trim trailing 0x80 end-of-song padding while keeping at least 1 order

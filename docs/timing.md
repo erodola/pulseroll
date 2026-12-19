@@ -56,6 +56,40 @@ assert events[0].note == "C-4" and events[0].midi_note == 72  # NES 2A03 Pulse s
 assert events[0].end_reason == "key_off"
 ```
 
+### Sticky vs. Row-Local Effects During Playback
+
+`NoteEvent.effects` records the effects written on the **note-triggering row** only. Many tracker effects, however, are either **sticky channel state** (such as panning `08xy`, YM2612 DAC mode `17xx`, or continuous vibrato `04xy` / portamento `03xx` that persist across subsequent notes until reset) or **row-local modulations** placed on continuation rows without a new note trigger (such as volume slides `0Axy` or mid-note pitch bends).
+
+To reconstruct complete per-row automation alongside resolved note lifetimes (for custom synthesizers, visualizations, or hardware register analysis), combine `song.iter_playback_rows(include_cells=True)` with `song.iter_note_events()` in a two-pass workflow:
+
+```python
+from pulseroll import FUR_CHIP_YM2612, FurnaceSong
+
+md = FurnaceSong(chips=[FUR_CHIP_YM2612], n_rows=8, tick_hz=60.0, speeds=[6])
+md.set_note(0, 0, 0, "C-4", instrument=0, volume=120, effect="08F0")  # sticky hard-left pan
+md.set_effect(0, 2, 0, "0482")                                       # continuation-row vibrato
+md.set_note(0, 4, 0, "E-4", instrument=0, volume=120)                # inherits 08F0 pan
+
+# Pass 1: walk every simulated row with cells to track sticky channel state & mid-note effects
+sticky_pan: dict[int, int] = {}
+row_automation: list[tuple[float, int, str]] = []
+for pb in md.iter_playback_rows(include_cells=True):
+    assert pb.cells is not None
+    for ch, cell in enumerate(pb.cells):
+        for fx in cell.effects:
+            if fx is None:
+                continue
+            if fx.code == "08" and fx.param is not None:
+                sticky_pan[ch] = fx.param
+            row_automation.append((pb.start_sec, ch, fx.raw()))
+
+# Pass 2: resolve sounding notes with durations & acoustic MIDI pitches
+notes = list(md.iter_note_events(max_loops=1))
+assert sticky_pan[0] == 0xF0
+assert any(raw == "0482" for _, _, raw in row_automation)
+assert len(notes) == 2
+```
+
 ---
 
 ## Exact Loop Timing & Hidden Subsong Discovery

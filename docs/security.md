@@ -24,8 +24,9 @@ considerations.
 - **XML hardening (`.aks`):** Arkos Tracker XML parsing uses Expat directly with
   `StartDoctypeDeclHandler`, `EntityDeclHandler`, `UnparsedEntityDeclHandler`, and
   `ExternalEntityRefHandler` disabled, rejecting `<!DOCTYPE>` and `<!ENTITY>` declarations
-  across UTF-8, UTF-16, and UTF-32 encodings and forbidding external entity or network
-  resolution.
+  across all XML encodings supported by Expat (UTF-8, UTF-16, US-ASCII, and ISO-8859-1;
+  unsupported encodings such as UTF-32 are rejected outright) and forbidding external entity
+  or network resolution.
 - **CLI terminal sanitization:** Text and `--json` outputs from the `pulseroll` CLI escape
   or strip ANSI/C0/DEL/C1 terminal control sequences so untrusted module metadata cannot
   inject terminal escape sequences.
