@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, BinaryIO
 
 from . import _containers, _io
-from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES
+from ._binary import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INPUT_BYTES
 from .errors import FormatError, UnsupportedFormatError
 
 if TYPE_CHECKING:
@@ -318,6 +318,7 @@ def _detect_format_stream(
     *,
     name: str,
     limit: int,
+    raw_limit: int,
     restore_position: bool,
 ) -> str | None:
     matched_bounded: list[_FormatSpec] = []
@@ -333,7 +334,7 @@ def _detect_format_stream(
         stream,
         name=name,
         limit=limit,
-        read_cap=max(_MAX_PROBE_READ_BYTES, limit),
+        read_cap=raw_limit,
         restore_position=restore_position,
         classifier=_is_probable_module_prefix,
         known_extensions=_known_module_extensions(),
@@ -366,33 +367,43 @@ def detect_format(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
     filename: str | os.PathLike[str] | None = None,
-    max_decompressed_bytes: int = 64 * 1024 * 1024,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_input_bytes: int | None = None,
 ) -> str | None:
     """Detect chip-tracker module format from a path or readable binary stream.
 
     Transparently inspects single-module ``.gz``, ``.bz2``, ``.xz``/``.lzma``,
-    and ``.zip`` containers within ``max_decompressed_bytes``. A seekable stream
-    is restored to its original position. For a stream, an explicit ``filename``
-    hint takes precedence over ``stream.name``.
+    and ``.zip`` containers within ``max_input_bytes`` (64 MiB default) and
+    ``max_decompressed_bytes`` (64 MiB default). A seekable stream is restored
+    to its original position. For a stream, an explicit ``filename`` hint takes
+    precedence over ``stream.name``.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+    raw_limit = _MAX_PROBE_READ_BYTES if max_input_bytes is None else _containers.validate_max_input_bytes(max_input_bytes)
     name = _io.detection_name(source, filename)
 
     if not _io.is_reader(source):
         path = _io._validate_path_source(source)
         with open(path, "rb", buffering=_INITIAL_PEEK_BYTES) as handle:
-            return _detect_format_stream(handle, name=name, limit=limit, restore_position=False)
-    return _detect_format_stream(source, name=name, limit=limit, restore_position=True)
+            return _detect_format_stream(handle, name=name, limit=limit, raw_limit=raw_limit, restore_position=False)
+    return _detect_format_stream(source, name=name, limit=limit, raw_limit=raw_limit, restore_position=True)
 
 
 def detect_format_from_bytes(
     data: bytes | bytearray | memoryview,
     *,
     filename: str | os.PathLike[str] | None = None,
-    max_decompressed_bytes: int = 64 * 1024 * 1024,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
 ) -> str | None:
     """Detect chip-tracker module format from raw in-memory bytes (including compressed containers)."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+    raw_limit = _containers.validate_max_input_bytes(max_input_bytes)
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}.")
+    raw_len = data.nbytes if isinstance(data, memoryview) else len(data)
+    if raw_len > raw_limit:
+        return None
     return _detect_format_from_data(_io.coerce_filename(filename), _io.as_payload(data), max_decompressed_bytes=limit)
 
 
@@ -402,9 +413,10 @@ def _probe_stream(
     display: str,
     name: str,
     limit: int,
+    raw_limit: int,
     restore_position: bool,
 ) -> ProbeResult:
-    read_cap = max(_MAX_PROBE_READ_BYTES, limit)
+    read_cap = raw_limit
     matched_bounded: list[_FormatSpec] = []
 
     def _accept(prefix: bytes) -> bool:
@@ -480,33 +492,65 @@ def probe_file(
     source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | BinaryIO,
     *,
     filename: str | os.PathLike[str] | None = None,
-    max_decompressed_bytes: int = 64 * 1024 * 1024,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_input_bytes: int | None = None,
 ) -> ProbeResult:
     """Inspect a module file or binary stream without performing a full load.
 
     Transparently inspects single-module ``.gz``, ``.bz2``, ``.xz``/``.lzma``,
-    and ``.zip`` containers within ``max_decompressed_bytes``, preserving stream
-    position on seekable streams.
+    and ``.zip`` containers within ``max_input_bytes`` (64 MiB default) and
+    ``max_decompressed_bytes`` (64 MiB default), preserving stream position on
+    seekable streams.
     """
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+    raw_limit = _MAX_PROBE_READ_BYTES if max_input_bytes is None else _containers.validate_max_input_bytes(max_input_bytes)
     name = _io.detection_name(source, filename)
     if _io.is_reader(source):
         display = _io.stream_name(source, filename)
-        return _probe_stream(source, display=display, name=name, limit=limit, restore_position=True)
+        return _probe_stream(
+            source,
+            display=display,
+            name=name,
+            limit=limit,
+            raw_limit=raw_limit,
+            restore_position=True,
+        )
 
     path = _io._validate_path_source(source)
     display = os.fsdecode(path)
     with open(path, "rb", buffering=_INITIAL_PEEK_BYTES) as handle:
-        return _probe_stream(handle, display=display, name=name, limit=limit, restore_position=False)
+        return _probe_stream(
+            handle,
+            display=display,
+            name=name,
+            limit=limit,
+            raw_limit=raw_limit,
+            restore_position=False,
+        )
 
 
 def probe_bytes(
     data: bytes | bytearray | memoryview,
     *,
     filename: str | os.PathLike[str] | None = None,
-    max_decompressed_bytes: int = 64 * 1024 * 1024,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
 ) -> ProbeResult:
     """Inspect an in-memory module payload (including compressed containers) without performing a full load."""
     limit = _containers.validate_max_decompressed_bytes(max_decompressed_bytes)
+    raw_limit = _containers.validate_max_input_bytes(max_input_bytes)
     name = _io.coerce_filename(filename)
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}.")
+    raw_len = data.nbytes if isinstance(data, memoryview) else len(data)
+    if raw_len > raw_limit:
+        return ProbeResult(
+            path=name,
+            detected_format=None,
+            supported=False,
+            loader=None,
+            warnings=(),
+            errors=(f"Module file exceeds maximum allowed size ({raw_limit} bytes).",),
+            metadata={},
+        )
     return _probe_data(name, _io.as_payload(data), name, max_decompressed_bytes=limit)

@@ -859,12 +859,20 @@ class BTMInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> BTMInstrument:
         """Parse a :class:`BTMInstrument` from in-memory ``.bti`` bytes (including compressed containers)."""
         from ...instruments import _unwrap_instrument_bytes
         from .patch import parse_bti
 
-        return parse_bti(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+        return parse_bti(
+            _unwrap_instrument_bytes(
+                data,
+                filename=filename,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_input_bytes=max_input_bytes,
+            )
+        )
 
     @classmethod
     def from_file(
@@ -873,12 +881,18 @@ class BTMInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> BTMInstrument:
         """Load a :class:`BTMInstrument` from a standalone ``.bti`` path or stream (including compressed containers)."""
         from ...instruments import _read_instrument_source_bytes
         from .patch import parse_bti
 
-        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        raw, _, _ = _read_instrument_source_bytes(
+            source,
+            filename=filename,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_raw_bytes=max_input_bytes,
+        )
         return parse_bti(raw)
 
 

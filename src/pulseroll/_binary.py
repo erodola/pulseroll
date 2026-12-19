@@ -13,7 +13,8 @@ from .types import RawBlock as RawBlock
 
 __all__: list[str] = []
 
-DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB default safety cap
+DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB default decompression safety cap
+DEFAULT_MAX_INPUT_BYTES = 64 * 1024 * 1024         # 64 MiB default raw-input safety cap
 _MAX_ZLIB_PEEK_INPUT_BYTES = 64 * 1024             # bounded input slice for header peeking
 _DEFAULT_MAX_PADDED_FRAMES = 0x40000               # cap on zero-padded truncated sample lengths
 

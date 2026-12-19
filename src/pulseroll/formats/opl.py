@@ -279,11 +279,19 @@ class SBIInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> SBIInstrument:
         """Parse an :class:`SBIInstrument` from in-memory ``.sbi`` bytes (including compressed containers)."""
         from ..instruments import _unwrap_instrument_bytes
 
-        return parse_sbi(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+        return parse_sbi(
+            _unwrap_instrument_bytes(
+                data,
+                filename=filename,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_input_bytes=max_input_bytes,
+            )
+        )
 
     @classmethod
     def from_file(
@@ -292,11 +300,17 @@ class SBIInstrument:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> SBIInstrument:
         """Load an :class:`SBIInstrument` from a path or readable binary stream (including compressed containers)."""
         from ..instruments import _read_instrument_source_bytes
 
-        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        raw, _, _ = _read_instrument_source_bytes(
+            source,
+            filename=filename,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_raw_bytes=max_input_bytes,
+        )
         return parse_sbi(raw)
 
 
@@ -403,11 +417,19 @@ class IBKBank:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> IBKBank:
         """Parse an :class:`IBKBank` from in-memory ``.ibk`` bytes (including compressed containers)."""
         from ..instruments import _unwrap_instrument_bytes
 
-        return parse_ibk(_unwrap_instrument_bytes(data, filename=filename, max_decompressed_bytes=max_decompressed_bytes))
+        return parse_ibk(
+            _unwrap_instrument_bytes(
+                data,
+                filename=filename,
+                max_decompressed_bytes=max_decompressed_bytes,
+                max_input_bytes=max_input_bytes,
+            )
+        )
 
     @classmethod
     def from_file(
@@ -416,11 +438,17 @@ class IBKBank:
         *,
         filename: str | os.PathLike[str] | None = None,
         max_decompressed_bytes: int = 64 * 1024 * 1024,
+        max_input_bytes: int = 64 * 1024 * 1024,
     ) -> IBKBank:
         """Load an :class:`IBKBank` from a path or readable binary stream (including compressed containers)."""
         from ..instruments import _read_instrument_source_bytes
 
-        raw, _, _ = _read_instrument_source_bytes(source, filename=filename, max_decompressed_bytes=max_decompressed_bytes)
+        raw, _, _ = _read_instrument_source_bytes(
+            source,
+            filename=filename,
+            max_decompressed_bytes=max_decompressed_bytes,
+            max_raw_bytes=max_input_bytes,
+        )
         return parse_ibk(raw)
 
 

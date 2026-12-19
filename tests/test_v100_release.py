@@ -94,4 +94,7 @@ def test_112_4_register_absent_from_format_all_and_oversized_uncompressed_fur_pr
     assert tag is None and err is not None and "exceeds safety limit" in err
     pr = probe_bytes(huge, filename="huge.fur")
     assert pr.supported is False
-    assert any("exceeds safety limit" in e for e in pr.errors)
+    assert any("exceeds maximum allowed size" in e for e in pr.errors)
+    pr_fur = probe_bytes(huge, filename="huge.fur", max_input_bytes=len(huge))
+    assert pr_fur.supported is False
+    assert any("exceeds safety limit" in e for e in pr_fur.errors)

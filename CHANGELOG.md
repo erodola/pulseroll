@@ -4,6 +4,28 @@ All notable changes to `pulseroll` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-12-19
+
+Defensive security & availability hardening across untrusted binary inputs (`#268`) and offline HTML report generation (`#269`).
+
+### Added
+- **Configurable raw-input byte limit (`max_input_bytes` / `DEFAULT_MAX_INPUT_BYTES`, `#268`)**:
+  - Exposed and enforced a consistent `max_input_bytes` cap (`64 MiB` default, semantically distinct from `max_decompressed_bytes`) across `load_song`, `load_song_from_bytes`, `Song.from_file`, `Song.from_bytes`, `Song._read_source_bytes`, `probe_file`, `probe_bytes`, `detect_format`, `detect_format_from_bytes`, `load_instrument`, `load_instrument_from_bytes`, `probe_instrument`, `probe_instrument_bytes`, `detect_instrument_format`, `detect_instrument_format_from_bytes`, and all standalone patch `from_file`/`from_bytes` loaders, rejecting oversized paths, seekable/non-seekable streams, and in-memory buffers before unbounded reads or copies.
+- **Aggregate HTML report resource budgets & offline CSP (`#269`)**:
+  - Added configurable aggregate HTML report limits (`max_total_notes`, `max_pattern_cells`, `max_html_bytes`, exported defaults `DEFAULT_HTML_MAX_*`, and CLI flags `--max-total-notes`, `--max-pattern-cells`, `--max-html-bytes`) across `song_to_html()`, `export_html_report()`, `Song.to_html()`, `Song.save_html()`, and `pulseroll html`.
+  - Added a strict zero-network `<meta http-equiv="Content-Security-Policy">` header (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`) to every generated HTML report.
+- **Security & threat model documentation (`#268`, `#269`)**:
+  - Added `docs/security.md` documenting the threat model, host isolation guarantees, raw-input vs. decompression limits, pre-index ZIP validation, HTML report XSS/CSP protections, and operational recommendations.
+
+### Fixed
+- **Pre-index ZIP/ZIP64 central-directory validation (`#268`)**:
+  - Added `_validate_zip_central_directory()` in `_containers.py` to validate EOCD, ZIP64 EOCD Locator/Record, central-directory byte size (`2 MiB` cap), and actual `PK\x01\x02` record count (`1,024` entry cap, never trusting forged `entries_total`) **before** `zipfile.ZipFile` eagerly indexes the archive.
+  - Fixed small-limit enforcement in `_containers.py` and `_io.py` on non-seekable streams and progressive peeks where `max_raw_bytes` / `max_total_bytes` is smaller than the initial peek window.
+- **HTML report shared-pattern deduplication & bounded incremental note collection (`#269`)**:
+  - Deduplicated shared tracks (`sub.tracks`) and decoded effect descriptors (`sub.effects`) once per subsong in the embedded JSON payload while preserving order-specific transposes, track headers, and interactive effect inspection.
+  - Replaced eager `list(song.iter_note_events(...))` materialization with bounded incremental sampling that stops early at the configured note budget and reports unknown totals (`N+`) honestly in truncation banners.
+  - Hardened `_esc()` and `_safe_json_for_script()` against unpaired Unicode surrogates and added JS color-regex validation and defense-in-depth SVG sanitization on multi-subsong switching.
+
 ## [1.8.2] - 2026-12-19
 
 Post-v1.8.1 live-6510 & SID Factory II (`.sf2`) audit fixes (`#270`).
